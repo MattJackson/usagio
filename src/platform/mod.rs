@@ -123,9 +123,10 @@ pub(crate) trait Platform: Send + Sync + 'static {
         url: &str,
         slug: &str,
         key: &str,
+        prefill_email: Option<&str>,
         progress: std::sync::Arc<crate::login::Progress>,
     ) -> Result<()> {
-        sign_in::open(title, url, slug, key, progress)
+        sign_in::open(title, url, slug, key, prefill_email, progress)
     }
 
     /// Ask `question` in a warning dialog with `buttons` and wait for the
