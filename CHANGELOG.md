@@ -5,6 +5,13 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.12] - 2026-12-04
+
+### Changed
+
+- Confirmation dialogs are shown through the platform layer instead of an OS check in the menu code. No behaviour change: the macOS dialog still runs off the main thread (1.1.7). This restores the rule the `strict_cfg` test enforces, which had been failing since 1.1.7.
+- A test that still expected a lapsed account to show no "updated …" line (1.1.9 added one) now matches the app.
+
 ## [1.1.11] - 2026-12-04
 
 ### Fixed
