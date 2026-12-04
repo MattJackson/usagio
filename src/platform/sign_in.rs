@@ -631,6 +631,30 @@ mod imp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ctrl_w_closes_and_nothing_else_does() {
+        assert!(is_close_shortcut(true, 'w'));
+        assert!(is_close_shortcut(true, 'W'));
+        assert!(!is_close_shortcut(false, 'w'));
+        assert!(!is_close_shortcut(true, 'q'));
+        // Windows asks through the page: the script sends the handler's message.
+        assert!(close_shortcut_script().contains(&format!("\"{CLOSE_MESSAGE}\"")));
+    }
+
+    #[test]
+    fn the_prefill_script_carries_the_email_safely_or_is_empty() {
+        assert_eq!(prefill_script(None), "");
+        assert_eq!(prefill_script(Some("not-an-email")), "");
+        let s = prefill_script(Some("dev@example.com"));
+        assert!(s.contains("const want = \"dev@example.com\";"), "{s}");
+        // Quotes can't break out of the string literal.
+        let s = prefill_script(Some("a\"};alert(1);//@x.com"));
+        assert!(
+            s.contains(r#"const want = "a\"};alert(1);//@x.com";"#),
+            "{s}"
+        );
+    }
+
     fn hex(id: &[u8; 16]) -> String {
         id.iter().map(|b| format!("{b:02x}")).collect()
     }
