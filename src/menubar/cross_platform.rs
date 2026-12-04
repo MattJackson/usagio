@@ -167,6 +167,13 @@ fn build_account_submenu_item(sec: &ProviderSection, a: &AcctView) -> PMenuItem 
             true,
         ));
     }
+    if rows.account_row {
+        items.push(action(
+            format!("account:{}:{}", sec.provider_id, a.key),
+            "Open account…",
+            true,
+        ));
+    }
     if rows.renew_row {
         items.push(action(
             format!("renew:{}:{}", sec.provider_id, a.key),

@@ -933,6 +933,8 @@ fn empty_in_row(
 pub(crate) struct AccountSubmenuRows {
     /// Offer switching only for an inactive account with a subscription.
     pub(super) switch_row: bool,
+    /// "Open account…" — the vendor's account page in this account's window.
+    pub(super) account_row: bool,
     /// "Renew login…" — usagio can run this provider's login itself.
     pub(super) renew_row: bool,
     pub(super) remove_row: bool,
@@ -943,6 +945,7 @@ pub(crate) struct AccountSubmenuRows {
 pub(super) fn account_submenu_rows(sec: &ProviderSection, a: &AcctView) -> AccountSubmenuRows {
     AccountSubmenuRows {
         switch_row: sec.supports_switching && !a.active && !a.no_subscription,
+        account_row: a.account_page,
         renew_row: a.renewable,
         remove_row: sec.supports_remove,
         // Only offer the claim when spending a grant would clear something in
@@ -1032,7 +1035,10 @@ pub(super) fn menu_signature(snap: &Snapshot) -> String {
             if let Some(left) = login_expiring_in(a, now) {
                 s.push_str(&format!("renew={}|", login_left_label(left)));
             }
-            s.push_str(&format!("rn={}|err={:?}|", a.renewable, a.error));
+            s.push_str(&format!(
+                "rn={}|err={:?}|rf={:?}|",
+                a.renewable, a.error, a.renew_failed
+            ));
             for w in &a.windows {
                 s.push_str(&format!(
                     "{}={}:r={}|",
