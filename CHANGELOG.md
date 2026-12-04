@@ -5,6 +5,13 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.10] - 2026-12-04
+
+### Fixed
+
+- Renewing a login now shows at once: the account's old error clears and it is refetched straight away, even when it's at its limit. Before, a used-up account (one waiting for its reset) kept its `⚠ error` until that reset, as if the renewal hadn't worked, because a locked account isn't polled and only a successful fetch cleared the error.
+- A Claude sign-in no longer fails with "couldn't read the signed-in account's profile" when the connection drops right after you sign in. The sign-in code is already used by then, so the failure meant going through the sign-in page again; usagio now asks for the profile up to three times (after 1s and 3s) when the connection drops or the server errors.
+
 ## [1.1.9] - 2026-11-19
 
 ### Changed
