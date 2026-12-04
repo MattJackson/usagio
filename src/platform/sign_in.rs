@@ -107,9 +107,66 @@ pub(super) fn open(
     url: &str,
     slug: &str,
     key: &str,
+    prefill_email: Option<&str>,
     progress: Arc<Progress>,
 ) -> Result<()> {
-    imp::open(title, url, slug, key, progress)
+    imp::open(title, url, slug, key, prefill_email, progress)
+}
+
+/// Init script for every sign-in and account window: fill the page's email
+/// box with `email` once (React-controlled inputs need the native value
+/// setter and an `input` event), never over what's already there or what the
+/// user cleared. Empty without an email.
+fn prefill_script(email: Option<&str>) -> String {
+    let Some(email) = email.filter(|e| e.contains('@')) else {
+        return String::new();
+    };
+    let want = serde_json::to_string(email).unwrap_or_default();
+    format!(
+        r#"(() => {{
+  const want = {want};
+  const sel = 'input[type=email], input[name=email], input[name=username], input[autocomplete=email], input[autocomplete=username]';
+  const fill = () => {{
+    const el = document.querySelector(sel);
+    if (!el || el.value || el.dataset.usagioFilled) return;
+    el.dataset.usagioFilled = '1';
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, want);
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  }};
+  const start = () => {{
+    new MutationObserver(fill).observe(document.documentElement, {{ childList: true, subtree: true }});
+    fill();
+  }};
+  if (document.documentElement) start(); else document.addEventListener('DOMContentLoaded', start);
+}})();"#
+    )
+}
+
+/// The IPC message the page sends for Ctrl+W (Windows; see `imp::open`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const CLOSE_MESSAGE: &str = "usagio:close";
+
+/// Init script: Ctrl+W asks the window to close (Windows, where WebView2
+/// keeps keystrokes from the native window).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn close_shortcut_script() -> String {
+    format!(
+        r#"document.addEventListener('keydown', (e) => {{
+  if ((e.ctrlKey || e.metaKey) && (e.key === 'w' || e.key === 'W')) {{
+    e.preventDefault();
+    window.ipc.postMessage({msg});
+  }}
+}}, true);"#,
+        msg = serde_json::to_string(CLOSE_MESSAGE).unwrap_or_default()
+    )
+}
+
+/// Ctrl+W (the primary modifier + W) closes a sign-in or account window, as
+/// its close button does. macOS gets ⌘W from the window's Close menu item.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_close_shortcut(primary_modifier: bool, key: char) -> bool {
+    primary_modifier && key.eq_ignore_ascii_case(&'w')
 }
 
 /// Open `url` in the user's default browser.
@@ -273,6 +330,21 @@ mod imp {
         edit_item.setSubmenu(Some(&edit));
         let main = NSMenu::new(mtm);
         main.addItem(&edit_item);
+        // ⌘W closes the window like its close button (a renew is cancelled).
+        let window_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Window"));
+        // SAFETY: standard responder-chain action with a nil target.
+        let close = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str("Close"),
+                Some(sel!(performClose:)),
+                &NSString::from_str("w"),
+            )
+        };
+        window_menu.addItem(&close);
+        let window_item = NSMenuItem::new(mtm);
+        window_item.setSubmenu(Some(&window_menu));
+        main.addItem(&window_item);
         app.setMainMenu(Some(&main));
     }
 
@@ -281,6 +353,7 @@ mod imp {
         url: &str,
         slug: &str,
         key: &str,
+        prefill_email: Option<&str>,
         progress: Arc<Progress>,
     ) -> Result<()> {
         let mtm =
@@ -311,6 +384,7 @@ mod imp {
         let store = crate::login::store_id(slug, key);
         let webview = WebViewBuilder::new()
             .with_url(url)
+            .with_initialization_script(super::prefill_script(prefill_email))
             .with_data_store_identifier(store)
             .build(&handle)
             .context("creating the sign-in web view")?;
@@ -384,6 +458,7 @@ mod imp {
         url: &str,
         slug: &str,
         key: &str,
+        prefill_email: Option<&str>,
         progress: Arc<Progress>,
     ) -> Result<()> {
         if !gtk::is_initialized_main_thread() {
@@ -409,6 +484,7 @@ mod imp {
         let mut context = WebContext::new(Some(store));
         let webview = match WebViewBuilder::new_with_web_context(&mut context)
             .with_url(url)
+            .with_initialization_script(super::prefill_script(prefill_email))
             .build_gtk(&container)
             .context("creating the sign-in web view")
         {
@@ -432,6 +508,16 @@ mod imp {
                 glib::Propagation::Proceed
             });
         }
+        // Ctrl+W closes the window like its close button (a renew is cancelled).
+        window.connect_key_press_event(|w, ev| {
+            let ctrl = ev.state().contains(gtk::gdk::ModifierType::CONTROL_MASK);
+            let key = ev.keyval().to_unicode().unwrap_or_default();
+            if super::is_close_shortcut(ctrl, key) {
+                w.close();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
         let slot = RefCell::new(Some((window, webview, context)));
         glib::timeout_add_local(Duration::from_millis(POLL_MS), move || {
             if !progress.is_finished() && !closed.get() {
@@ -470,9 +556,9 @@ mod imp {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, LoadCursorW, RegisterClassW,
-        SetForegroundWindow, SetTimer, ShowWindow, CW_USEDEFAULT, IDC_ARROW, SW_SHOW,
-        WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, LoadCursorW, PostMessageW,
+        RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, CW_USEDEFAULT, IDC_ARROW,
+        SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
     use wry::{WebContext, WebView, WebViewBuilder};
 
@@ -516,6 +602,7 @@ mod imp {
         url: &str,
         slug: &str,
         key: &str,
+        prefill_email: Option<&str>,
         progress: Arc<Progress>,
     ) -> Result<()> {
         static REGISTER: Once = Once::new();
@@ -553,6 +640,17 @@ mod imp {
             let mut context = WebContext::new(Some(crate::login::store_dir(slug, key)?));
             let webview = match WebViewBuilder::new_with_web_context(&mut context)
                 .with_url(url)
+                .with_initialization_script(super::prefill_script(prefill_email))
+                // WebView2 keeps keystrokes from the window, so the page asks for
+                // Ctrl+W and the window closes as its close button does.
+                .with_initialization_script(super::close_shortcut_script())
+                .with_ipc_handler(move |req: wry::http::Request<String>| {
+                    if req.body() == super::CLOSE_MESSAGE {
+                        // SAFETY: posting to our own live window; a stale handle
+                        // only makes the call fail.
+                        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                    }
+                })
                 .build(&HwndHandle(hwnd))
             {
                 Ok(w) => w,
@@ -630,6 +728,30 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_w_closes_and_nothing_else_does() {
+        assert!(is_close_shortcut(true, 'w'));
+        assert!(is_close_shortcut(true, 'W'));
+        assert!(!is_close_shortcut(false, 'w'));
+        assert!(!is_close_shortcut(true, 'q'));
+        // Windows asks through the page: the script sends the handler's message.
+        assert!(close_shortcut_script().contains(&format!("\"{CLOSE_MESSAGE}\"")));
+    }
+
+    #[test]
+    fn the_prefill_script_carries_the_email_safely_or_is_empty() {
+        assert_eq!(prefill_script(None), "");
+        assert_eq!(prefill_script(Some("not-an-email")), "");
+        let s = prefill_script(Some("dev@example.com"));
+        assert!(s.contains("const want = \"dev@example.com\";"), "{s}");
+        // Quotes can't break out of the string literal.
+        let s = prefill_script(Some("a\"};alert(1);//@x.com"));
+        assert!(
+            s.contains(r#"const want = "a\"};alert(1);//@x.com";"#),
+            "{s}"
+        );
+    }
 
     fn hex(id: &[u8; 16]) -> String {
         id.iter().map(|b| format!("{b:02x}")).collect()
