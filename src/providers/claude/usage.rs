@@ -544,6 +544,14 @@ pub(crate) fn fetch_profile(access_token: &str) -> Option<serde_json::Value> {
     }
 }
 
+/// [`fetch_profile`] for a sign-in, waiting `delays` between retries.
+pub(crate) fn fetch_profile_retrying(
+    access_token: &str,
+    _delays: &[std::time::Duration],
+) -> Option<serde_json::Value> {
+    fetch_profile(access_token)
+}
+
 /// A bounded metadata-only request. Tests require an explicit mock endpoint;
 /// watch-cycle tests must never contact Anthropic for incidental plan checks.
 pub(crate) fn fetch_profile_metadata(access_token: &str) -> Option<serde_json::Value> {

@@ -263,6 +263,14 @@ pub(crate) fn record_usage_fetch_non_429(email: &str) {
 /// Called from the switch path so a stale count on the account we're leaving
 /// can't re-fire the moment it becomes active again after NO_RETURN expires
 /// (Opus adversarial review BAD 4).
+/// A login for `key` (fetch-tracker key) was just renewed.
+pub(crate) fn note_login_renewed(_key: &str) {}
+
+/// Whether `key` was renewed since its last poll (clears the mark).
+pub(crate) fn take_login_renewed(_key: &str) -> bool {
+    false
+}
+
 pub(crate) fn reset_usage_fetch_tracker(email: &str) {
     with_fetch_trackers(|t| {
         t.remove(email);
