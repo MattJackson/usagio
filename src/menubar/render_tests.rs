@@ -275,6 +275,38 @@ fn an_expiring_login_asks_for_a_renewal() {
 }
 
 #[test]
+fn a_failed_renew_stays_on_the_row_while_the_login_still_needs_one() {
+    let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
+    with_now(now, || {
+        let mut a = acct("dev@example.com", Some(10.0), Some(20.0), false);
+        a.renewable = true;
+        a.login_expires_at = Some(now + chrono::Duration::hours(50));
+        a.renew_failed = Some("couldn't read the signed-in account's profile".into());
+        let (t, colors) = trailing_for_account(&a, bands(), now);
+        assert_eq!(t, "⚠ renew failed");
+        assert_eq!(colors[0].2, Severity::Red);
+        let rows = submenu_info_rows(&claude_section(), &a);
+        assert_eq!(
+            rows[0],
+            "⚠ Renew failed: couldn't read the signed-in account's profile — try Renew login… again",
+            "{rows:?}"
+        );
+        assert!(rows[1].starts_with("Login expires in 2d"), "{rows:?}");
+        // A dead login too.
+        a.login_expires_at = None;
+        a.needs_relogin = true;
+        assert_eq!(trailing_for_account(&a, bands(), now).0, "⚠ renew failed");
+        // A healthy login lost nothing by a failed renew: usage as usual.
+        a.needs_relogin = false;
+        a.login_expires_at = Some(now + chrono::Duration::days(20));
+        assert_eq!(trailing_for_account(&a, bands(), now).0, "10% / 20%");
+        assert!(!submenu_info_rows(&claude_section(), &a)
+            .iter()
+            .any(|r| r.contains("Renew failed")));
+    });
+}
+
+#[test]
 fn a_dead_renewable_login_points_at_renew_not_the_cli() {
     let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
     let mut a = acct("dev@example.com", Some(10.0), Some(20.0), false);
