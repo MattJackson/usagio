@@ -894,24 +894,8 @@ fn confirm_answer(result: rfd::MessageDialogResult, button: &str) -> Option<bool
 /// confirm a destructive action.
 fn ask_blocking(question: &str, button: &str) -> bool {
     let buttons = rfd::MessageButtons::OkCancelCustom(button.to_string(), "Cancel".to_string());
-    // macOS: the async dialog shows its alert on rfd's own thread. The sync
-    // `show()` would hop back onto the main thread and freeze it again.
-    #[cfg(target_os = "macos")]
-    let result = block_on(
-        rfd::AsyncMessageDialog::new()
-            .set_title("usagio")
-            .set_description(question)
-            .set_level(rfd::MessageLevel::Warning)
-            .set_buttons(buttons)
-            .show(),
-    );
-    #[cfg(not(target_os = "macos"))]
-    let result = rfd::MessageDialog::new()
-        .set_title("usagio")
-        .set_description(question)
-        .set_level(rfd::MessageLevel::Warning)
-        .set_buttons(buttons)
-        .show();
+    // The platform picks the dialog: macOS must not block its main thread.
+    let result = crate::platform().ask_confirm(question, buttons);
     // Both buttons are custom, so a non-button result means the dialog was
     // dismissed without one (Esc or close on Windows) or could not be shown at
     // all (Linux without zenity). Still fail closed, and say nothing changed
@@ -926,30 +910,6 @@ fn ask_blocking(question: &str, button: &str) -> bool {
         );
         false
     })
-}
-
-/// Run `fut` to completion on this thread, parking between polls. Enough for
-/// the one future it drives (rfd's dialog answer, completed by rfd's own
-/// thread), so no async runtime is pulled in for it.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn block_on<F: std::future::Future>(fut: F) -> F::Output {
-    use std::sync::Arc;
-    use std::task::{Context, Poll, Wake, Waker};
-    struct Unpark(std::thread::Thread);
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    let mut fut = std::pin::pin!(fut);
-    loop {
-        if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
-            return v;
-        }
-        std::thread::park();
-    }
 }
 
 /// Serializes the tests that drain the shared UI task queue.

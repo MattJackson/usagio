@@ -128,6 +128,21 @@ pub(crate) trait Platform: Send + Sync + 'static {
         sign_in::open(title, url, slug, key, progress)
     }
 
+    /// Ask `question` in a warning dialog with `buttons` and wait for the
+    /// answer. Worker threads only. The default is rfd's blocking dialog.
+    fn ask_confirm(
+        &self,
+        question: &str,
+        buttons: rfd::MessageButtons,
+    ) -> rfd::MessageDialogResult {
+        rfd::MessageDialog::new()
+            .set_title("usagio")
+            .set_description(question)
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(buttons)
+            .show()
+    }
+
     /// Open `url` in the user's default browser.
     fn open_url(&self, url: &str) -> Result<()> {
         sign_in::open_url(url)
@@ -898,4 +913,29 @@ pub(crate) fn daemon_instance_alive(pid: u32, expected_start: &str) -> Result<bo
 #[cfg(not(unix))]
 pub(crate) fn graceful_daemon_signal(_pid: u32, _expected_start: &str) -> Result<bool> {
     Ok(false)
+}
+
+/// Run `fut` to completion on this thread, parking between polls. Enough for
+/// the one future it drives (rfd's dialog answer, completed by rfd's own
+/// thread), so no async runtime is pulled in for it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+    struct Unpark(std::thread::Thread);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+            return v;
+        }
+        std::thread::park();
+    }
 }
