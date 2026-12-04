@@ -482,6 +482,44 @@ fn codex_locked_accounts_wait_for_their_reset_unless_stale_or_forced() {
 }
 
 #[test]
+fn a_renewed_locked_account_is_fetched_on_the_next_poll() {
+    let e = uniq("renewed-locked");
+    let one = || {
+        fetches(Fx::new(
+            vec![account_with_cache(&e, Some(cu_locked(5 * 3600)))],
+            None,
+        ))
+    };
+    assert_eq!(one(), 0, "locked: skipped");
+    note_refresh_error(&e, Some("usage fetch failed: auth error".into()));
+    record_inactive_fetch_failure(&e, Utc::now().timestamp());
+    note_login_renewed(&e);
+    // The renewal clears the old error and backoff at once...
+    assert_eq!(last_refresh_error(&e), None);
+    assert_eq!(get_usage_fetch_tracker(&e).backoff_until_ts, None);
+    // ...and the next poll fetches it despite the lock, once.
+    assert_eq!(one(), 1, "renewed: fetched");
+    clear_inactive_fetch_backoff(&e);
+    assert_eq!(one(), 0, "then the lock is trusted again");
+    reset_usage_fetch_tracker(&e);
+}
+
+#[test]
+fn a_renewed_locked_codex_account_is_fetched_and_its_old_error_cleared() {
+    let k = uniq("codex-renewed");
+    let tracker = fetch_tracker_key("codex", &k);
+    assert_eq!(codex_one(&k, cu_locked(5 * 3600), false, false), 0);
+    note_refresh_error(&tracker, Some("usage fetch failed: auth error".into()));
+    record_inactive_fetch_failure(&tracker, Utc::now().timestamp());
+    note_login_renewed(&tracker);
+    assert_eq!(last_refresh_error(&tracker), None);
+    assert_eq!(codex_one(&k, cu_locked(5 * 3600), false, false), 1);
+    clear_inactive_fetch_backoff(&tracker);
+    assert_eq!(codex_one(&k, cu_locked(5 * 3600), false, false), 0);
+    reset_usage_fetch_tracker(&tracker);
+}
+
+#[test]
 fn codex_inactive_accounts_wait_out_their_floor_and_failure_backoff() {
     let k = uniq("codex-floor");
     let tracker = fetch_tracker_key("codex", &k);

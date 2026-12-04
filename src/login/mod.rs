@@ -650,6 +650,14 @@ pub(crate) fn start(
             crate::cli::capture::persist_login(provider, captured, target.new_store())
         })();
         worker.finished.store(true, Ordering::SeqCst);
+        if let Ok(r) = &result {
+            // Show the new login at once: clear the old token's error and
+            // have the next poll fetch the account even if it's locked.
+            crate::poll::trackers::note_login_renewed(&crate::poll::trackers::fetch_tracker_key(
+                provider.provider_id(),
+                &r.key,
+            ));
+        }
         crate::logging::log(&match &result {
             Ok(r) => format!(
                 "event=login_renewed provider={} account={} made_live={}",
