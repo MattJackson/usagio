@@ -10,7 +10,7 @@ use crate::poll::trackers::{
     active_fetch_in_backoff, claim_subscription_check, get_usage_fetch_tracker, note_polled_active,
     note_refresh_error, record_fetch_attempt_failed, record_inactive_fetch_failure,
     record_usage_fetch_429, record_usage_fetch_non_429, record_usage_fetch_success,
-    take_login_renewed, INACTIVE_FETCH_FLOOR_SECS,
+    take_any_renewal, INACTIVE_FETCH_FLOOR_SECS,
 };
 use crate::providers::claude::{oauth, usage};
 use crate::providers::CLAUDE_SLUG;
@@ -145,7 +145,7 @@ pub(crate) fn refresh_usage_cache_with(force: bool, defer_active: bool) -> Refre
             continue;
         }
         // A just-renewed login is fetched now, like a manual refresh.
-        let force = force || take_login_renewed(email);
+        let force = take_any_renewal(&state, email) || force;
         // A lapsed subscription never calls the usage endpoint (every call is
         // a 403/429 that burns the tenant's request budget). It only gets a
         // profile re-check every SUBSCRIPTION_RECHECK_SECS (or on a forced

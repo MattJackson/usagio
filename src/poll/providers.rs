@@ -13,7 +13,7 @@ use crate::poll::trackers::{
     claim_subscription_check, fetch_tracker_key, get_usage_fetch_tracker,
     note_polled_provider_active, note_refresh_error, record_fetch_attempt_failed,
     record_inactive_fetch_failure, record_usage_fetch_429, record_usage_fetch_non_429,
-    record_usage_fetch_success, take_login_renewed, INACTIVE_FETCH_FLOOR_SECS,
+    record_usage_fetch_success, take_any_renewal, INACTIVE_FETCH_FLOOR_SECS,
 };
 use crate::providers::require;
 use crate::providers::trait_def::{PlanStatus, ProviderError};
@@ -106,7 +106,7 @@ pub(crate) fn refresh_provider_usage_caches_with(
                 continue;
             }
             // A just-renewed login is fetched now, like a manual refresh.
-            let force = force || take_login_renewed(&fetch_tracker_key(slug, &key));
+            let force = take_any_renewal(&state, &fetch_tracker_key(slug, &key)) || force;
             if let Err(e) = lifecycle::validate_stored_identity(provider.as_ref(), &acct) {
                 logging::log(&format!(
                     "event=credential_identity_mismatch provider={slug} account={key} reason={e}"
