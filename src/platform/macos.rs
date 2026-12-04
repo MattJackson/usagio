@@ -52,6 +52,22 @@ impl MacOsPlatform {
 }
 
 impl Platform for MacOsPlatform {
+    /// The async dialog shows its alert on rfd's own thread. The sync `show()`
+    /// would hop back onto the main thread and freeze it (1.1.7).
+    fn ask_confirm(
+        &self,
+        question: &str,
+        buttons: rfd::MessageButtons,
+    ) -> rfd::MessageDialogResult {
+        super::block_on(
+            rfd::AsyncMessageDialog::new()
+                .set_title("usagio")
+                .set_description(question)
+                .set_level(rfd::MessageLevel::Warning)
+                .set_buttons(buttons)
+                .show(),
+        )
+    }
     fn menu(&self) -> &dyn MenuBackend {
         &self.menu
     }

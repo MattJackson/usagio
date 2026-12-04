@@ -738,5 +738,5 @@ fn block_on_waits_for_a_future_completed_by_another_thread() {
             w.wake();
         }
     });
-    assert_eq!(block_on(Answer(slot)), 7);
+    assert_eq!(crate::platform::block_on(Answer(slot)), 7);
 }
