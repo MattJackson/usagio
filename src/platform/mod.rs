@@ -919,7 +919,6 @@ pub(crate) fn graceful_daemon_signal(_pid: u32, _expected_start: &str) -> Result
 /// the one future it drives (rfd's dialog answer, completed by rfd's own
 /// thread), so no async runtime is pulled in for it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn block_on<F: std::future::Future>(fut: F) -> F::Output {
     use std::sync::Arc;
     use std::task::{Context, Poll, Wake, Waker};
