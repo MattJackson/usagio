@@ -258,6 +258,81 @@ fn fetch_profile_uses_only_the_test_mock() {
     assert_eq!(actual, Some(expected));
 }
 
+/// A profile server whose first `drops` connections are closed before any
+/// reply (a dropped connection), then answers 200 with `body`.
+fn spawn_flaky_profile_server(
+    drops: usize,
+    body: String,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            if n < drops {
+                drop(stream);
+                continue;
+            }
+            let mut reader = BufReader::new(&stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    (format!("http://{addr}"), hits)
+}
+
+#[test]
+fn a_sign_in_profile_read_survives_dropped_connections() {
+    let _cfg = crate::store::ScopedConfigDir::new();
+    let expected = sample_profile();
+    let (url, hits) = spawn_flaky_profile_server(2, expected.to_string());
+    crate::endpoints::set_test_override(
+        crate::endpoints::Endpoint::ClaudeProfile,
+        Some(&format!("{url}/api/oauth/profile")),
+    );
+    let none = [std::time::Duration::ZERO; 2];
+    let actual = fetch_profile_retrying("test-access", &none);
+    crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeProfile, None);
+    assert_eq!(actual, Some(expected));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_sign_in_profile_read_gives_up_after_its_retries_and_never_retries_a_refusal() {
+    let _cfg = crate::store::ScopedConfigDir::new();
+    let none = [std::time::Duration::ZERO; 2];
+    let (url, hits) = spawn_flaky_profile_server(usize::MAX, String::new());
+    crate::endpoints::set_test_override(
+        crate::endpoints::Endpoint::ClaudeProfile,
+        Some(&format!("{url}/api/oauth/profile")),
+    );
+    assert!(fetch_profile_retrying("test-access", &none).is_none());
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    // A refusal is an answer, not a dropped connection: asked once.
+    let (url, hits) = crate::test_support::spawn_mock_usage_server(401, "{}".into());
+    crate::endpoints::set_test_override(
+        crate::endpoints::Endpoint::ClaudeProfile,
+        Some(&format!("{url}/api/oauth/profile")),
+    );
+    assert!(fetch_profile_retrying("test-access", &none).is_none());
+    crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeProfile, None);
+    assert_eq!(crate::test_support::hit_count(&hits), 1);
+}
+
 #[test]
 fn fetch_error_display_texts() {
     assert_eq!(

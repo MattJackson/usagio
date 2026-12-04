@@ -525,8 +525,15 @@ pub(crate) fn fetch_email(access_token: &str) -> Option<String> {
 
 /// Fetch the raw profile JSON (`account`, `organization`, ...).
 pub(crate) fn fetch_profile(access_token: &str) -> Option<serde_json::Value> {
+    read_profile(access_token).ok()
+}
+
+/// One profile read: the body, or whether the failure was a dropped
+/// connection or server error (worth asking again) rather than an answer.
+fn read_profile(access_token: &str) -> Result<serde_json::Value, bool> {
     // Tests must never contact Anthropic: no mock URL means no request.
-    let url = crate::endpoints::mocked_url(crate::endpoints::Endpoint::ClaudeProfile)?;
+    let url =
+        crate::endpoints::mocked_url(crate::endpoints::Endpoint::ClaudeProfile).ok_or(false)?;
     let resp = super::http_agent()
         .get(&url)
         .set("Authorization", &format!("Bearer {access_token}"))
@@ -534,12 +541,39 @@ pub(crate) fn fetch_profile(access_token: &str) -> Option<serde_json::Value> {
         .set("anthropic-version", "2023-06-01")
         .call();
     match resp {
-        Ok(r) => r.into_json().ok(),
+        Ok(r) => r.into_json().map_err(|_| false),
         Err(e) => {
             // Never log the request (it carries the bearer token); ureq's
             // error text names only the URL and status.
             crate::logging::log(&format!("event=profile_fetch result=err:{e}"));
-            None
+            Err(match e {
+                ureq::Error::Transport(_) => true,
+                ureq::Error::Status(code, _) => code >= 500,
+            })
+        }
+    }
+}
+
+/// Pauses between a sign-in's profile reads.
+pub(crate) const SIGN_IN_PROFILE_RETRY_DELAYS: [std::time::Duration; 2] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(3),
+];
+
+/// [`fetch_profile`] for a sign-in, asked again after each of `delays` when
+/// the connection drops or the server errors. The sign-in code is already
+/// spent by then, so one dropped connection would fail the whole renewal and
+/// send the user through the sign-in page again.
+pub(crate) fn fetch_profile_retrying(
+    access_token: &str,
+    delays: &[std::time::Duration],
+) -> Option<serde_json::Value> {
+    let mut delays = delays.iter();
+    loop {
+        match read_profile(access_token) {
+            Ok(v) => return Some(v),
+            Err(true) => std::thread::sleep(*delays.next()?),
+            Err(false) => return None,
         }
     }
 }

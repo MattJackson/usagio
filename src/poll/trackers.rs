@@ -263,6 +263,40 @@ pub(crate) fn record_usage_fetch_non_429(email: &str) {
 /// Called from the switch path so a stale count on the account we're leaving
 /// can't re-fire the moment it becomes active again after NO_RETURN expires
 /// (Opus adversarial review BAD 4).
+/// Fetch-tracker keys whose login was renewed since their last poll.
+static RENEWED_LOGINS: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+    std::sync::Mutex::new(None);
+
+/// A login for `key` (fetch-tracker key) was just renewed: drop the error and
+/// failure backoff its old token earned, and have the next poll fetch it once
+/// whatever its schedule says. A locked account would otherwise keep showing
+/// the old error until its reset, as if the renewal hadn't worked.
+pub(crate) fn note_login_renewed(key: &str) {
+    note_refresh_error(key, None);
+    with_fetch_trackers(|t| {
+        if let Some(entry) = t.get_mut(key) {
+            entry.consecutive_429s = 0;
+            entry.consecutive_failures = 0;
+            entry.backoff_until_ts = None;
+            entry.last_attempt_failed = false;
+        }
+    });
+    RENEWED_LOGINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(key.to_string());
+}
+
+/// Whether `key` was renewed since its last poll (clears the mark).
+pub(crate) fn take_login_renewed(key: &str) -> bool {
+    RENEWED_LOGINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .is_some_and(|s| s.remove(key))
+}
+
 pub(crate) fn reset_usage_fetch_tracker(email: &str) {
     with_fetch_trackers(|t| {
         t.remove(email);

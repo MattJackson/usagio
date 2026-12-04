@@ -253,7 +253,8 @@ impl LoginFlow for ClaudeProvider {
             .get("access_token")
             .and_then(Value::as_str)
             .ok_or_else(|| ProviderError::Other("sign-in returned no access token".into()))?;
-        let profile = usage::fetch_profile(access).ok_or_else(|| {
+        let profile = usage::fetch_profile_retrying(access, &usage::SIGN_IN_PROFILE_RETRY_DELAYS)
+            .ok_or_else(|| {
             ProviderError::Other("couldn't read the signed-in account's profile".into())
         })?;
         login_capture(
