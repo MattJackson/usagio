@@ -650,24 +650,41 @@ pub(crate) fn start(
             crate::cli::capture::persist_login(provider, captured, target.new_store())
         })();
         worker.finished.store(true, Ordering::SeqCst);
-        if let Ok(r) = &result {
-            // Show the new login at once: clear the old token's error and
-            // have the next poll fetch the account even if it's locked.
-            crate::poll::trackers::note_login_renewed(&crate::poll::trackers::fetch_tracker_key(
-                provider.provider_id(),
-                &r.key,
-            ));
+        let slug = provider.provider_id();
+        match &result {
+            Ok(r) => {
+                // Show the new login at once: clear the old token's error and
+                // have the next poll (in this process or the menu-bar app's)
+                // fetch the account even if it's locked.
+                let key = crate::poll::trackers::fetch_tracker_key(slug, &r.key);
+                crate::poll::trackers::note_login_renewed(&key);
+                if let Err(e) = crate::poll::trackers::persist_login_renewed(&key) {
+                    crate::logging::log(&format!(
+                        "event=renewal_mark_failed provider={slug} account={} reason={e:#}",
+                        r.key
+                    ));
+                }
+            }
+            // A renew that failed on its own (not closed or replaced by the
+            // user) stays on the account's row until a sign-in succeeds.
+            Err(e) if !worker.is_superseded() && !worker.cancelled.load(Ordering::SeqCst) => {
+                if let Some(key) = target.expected() {
+                    crate::poll::trackers::note_login_failed(
+                        &crate::poll::trackers::fetch_tracker_key(slug, key),
+                        Some(format!("{e:#}")),
+                    );
+                }
+            }
+            Err(_) => {}
         }
         crate::logging::log(&match &result {
             Ok(r) => format!(
-                "event=login_renewed provider={} account={} made_live={}",
-                provider.provider_id(),
-                r.key,
-                r.made_live
+                "event=login_renewed provider={slug} account={} made_live={}",
+                r.key, r.made_live
             ),
             Err(e) => format!(
-                "event=login_failed provider={} reason={e:#}",
-                provider.provider_id()
+                "event=login_failed provider={slug} account={} reason={e:#}",
+                target.expected().unwrap_or("-")
             ),
         });
         // A flow replaced by a newer sign-in ends quietly: its failure

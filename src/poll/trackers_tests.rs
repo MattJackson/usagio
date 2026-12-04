@@ -385,6 +385,18 @@ fn codex_gate_split(
     active: Option<&str>,
     force: bool,
 ) -> (usize, usize) {
+    let (token, usage, _) = codex_gate_with(accounts, active, force, |_| {});
+    (token, usage)
+}
+
+/// [`codex_gate_split`] with `seed` applied to the saved state first, also
+/// returning the state the pass left behind.
+fn codex_gate_with(
+    accounts: Vec<crate::store::ProviderAccount>,
+    active: Option<&str>,
+    force: bool,
+    seed: impl FnOnce(&mut State),
+) -> (usize, usize, State) {
     let _cfg = crate::store::ScopedConfigDir::new();
     let (token_url, token_hits) = spawn_mock_usage_server(500, String::new());
     let (usage_url, usage_hits) = spawn_mock_usage_server(500, String::new());
@@ -393,6 +405,7 @@ fn codex_gate_split(
         st.upsert_provider_account("codex", a);
     }
     st.provider_accounts_mut("codex").active = active.map(str::to_string);
+    seed(&mut st);
     st.save().unwrap();
     crate::env_lock::scoped_env_var(
         "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
@@ -406,7 +419,11 @@ fn codex_gate_split(
             crate::endpoints::set_test_override(crate::endpoints::Endpoint::CodexUsage, None);
         },
     );
-    (hit_count(&token_hits), hit_count(&usage_hits))
+    (
+        hit_count(&token_hits),
+        hit_count(&usage_hits),
+        State::load().unwrap(),
+    )
 }
 
 /// Total requests (token + usage) made by one pass: either proves the account
@@ -517,6 +534,56 @@ fn a_renewed_locked_codex_account_is_fetched_and_its_old_error_cleared() {
     clear_inactive_fetch_backoff(&tracker);
     assert_eq!(codex_one(&k, cu_locked(5 * 3600), false, false), 0);
     reset_usage_fetch_tracker(&tracker);
+}
+
+#[test]
+fn a_renewal_saved_by_another_process_is_fetched_once_and_forgotten() {
+    // `usagio renew` runs beside the menu-bar app: its renewal reaches the
+    // poller through state.json, not this process's memory.
+    let k = uniq("codex-renewed-elsewhere");
+    let tracker = fetch_tracker_key("codex", &k);
+    note_refresh_error(&tracker, Some("usage fetch failed: auth error".into()));
+    let acct = || vec![codex_account(&k, Some(cu_locked(5 * 3600)))];
+    let marked = |st: &mut State| {
+        st.renewed_logins.insert(tracker.clone());
+    };
+    let (token, usage, after) = codex_gate_with(acct(), None, false, marked);
+    assert_eq!(
+        token + usage,
+        1,
+        "renewed elsewhere: fetched despite the lock"
+    );
+    assert!(after.renewed_logins.is_empty(), "the mark is taken");
+    // The old error is gone (the mock's failed token refresh may leave its own).
+    assert_ne!(
+        last_refresh_error(&tracker).as_deref(),
+        Some("usage fetch failed: auth error")
+    );
+    reset_usage_fetch_tracker(&tracker);
+}
+
+#[test]
+fn a_renewal_mark_is_taken_even_by_a_forced_poll() {
+    let k = uniq("codex-renewed-forced");
+    let tracker = fetch_tracker_key("codex", &k);
+    let marked = |st: &mut State| {
+        st.renewed_logins.insert(tracker.clone());
+    };
+    let acct = vec![codex_account(&k, Some(cu_locked(5 * 3600)))];
+    let (_, _, after) = codex_gate_with(acct, None, true, marked);
+    assert!(after.renewed_logins.is_empty());
+    reset_usage_fetch_tracker(&tracker);
+}
+
+#[test]
+fn a_failed_renew_is_remembered_until_a_sign_in_succeeds() {
+    let k = fetch_tracker_key("codex", &uniq("codex-renew-failed"));
+    assert_eq!(login_failure(&k), None);
+    note_login_failed(&k, Some("connection dropped".into()));
+    assert_eq!(login_failure(&k).as_deref(), Some("connection dropped"));
+    note_login_renewed(&k);
+    assert_eq!(login_failure(&k), None);
+    assert!(take_login_renewed(&k));
 }
 
 #[test]
