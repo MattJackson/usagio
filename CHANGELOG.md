@@ -5,6 +5,16 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.13] - 2026-12-04
+
+### Added
+
+- "Open account…" in each Claude and Codex account's menu opens that account's page (Claude: usage settings; Codex: ChatGPT account settings) in its own usagio window, using the cookie store the account signs in with, so several accounts can be open side by side, each signed in as itself. Claude opens signed in already. ChatGPT keeps a web session separate from the Codex sign-in, so it asks for one email code the first time per account and stays signed in after; the OpenAI session that sign-in leaves also lets later Codex renews of that account skip their code. Closing the window changes nothing in usagio. Where no usagio window can be shown, the page opens in the default browser.
+
+### Fixed
+
+- A failed renew (1.1.11) now redraws the menu straight away; the menu's change check didn't include it, so it could wait for an unrelated change.
+
 ## [1.1.12] - 2026-12-04
 
 ### Changed

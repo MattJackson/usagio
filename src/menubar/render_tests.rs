@@ -307,6 +307,33 @@ fn a_failed_renew_stays_on_the_row_while_the_login_still_needs_one() {
 }
 
 #[test]
+fn open_account_is_offered_where_the_provider_has_an_account_page() {
+    let mut a = acct("dev@example.com", Some(10.0), Some(20.0), false);
+    assert!(!account_submenu_rows(&claude_section(), &a).account_row);
+    a.account_page = true;
+    assert!(account_submenu_rows(&claude_section(), &a).account_row);
+    // Claude and Codex both have one, on the vendor's own site.
+    for (slug, host) in [
+        ("claude", "https://claude.ai/"),
+        ("codex", "https://chatgpt.com/"),
+    ] {
+        let url = crate::providers::get(slug)
+            .and_then(|p| p.login_flow())
+            .and_then(|f| f.account_page_url())
+            .unwrap_or_default();
+        assert!(url.starts_with(host), "{slug}: {url:?}");
+    }
+}
+
+#[test]
+fn a_failed_renew_redraws_the_menu() {
+    let mut a = acct("a@x", Some(10.0), Some(20.0), true);
+    let before = menu_signature(&one_section_snap(acct("a@x", Some(10.0), Some(20.0), true)));
+    a.renew_failed = Some("connection dropped".into());
+    assert_ne!(menu_signature(&one_section_snap(a)), before);
+}
+
+#[test]
 fn a_dead_renewable_login_points_at_renew_not_the_cli() {
     let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
     let mut a = acct("dev@example.com", Some(10.0), Some(20.0), false);

@@ -71,6 +71,42 @@ fn begin_renew(slug: &str, key: &str) {
     }
 }
 
+/// "Open account…": the vendor's account page in the window store this
+/// account signs in with ([`renew_login_store`]), so it shows this account,
+/// already signed in where the vendor keeps one web session (Claude). ChatGPT
+/// asks for one email code the first time; the OpenAI session that leaves
+/// also lets later Codex renews skip their code. Nothing in usagio changes,
+/// and the window stays until closed. The default browser where no window
+/// can be shown (it can't keep accounts apart).
+pub(super) fn handle_open_account(slug: &str, key: &str) {
+    let Some(provider) = providers::get(slug) else {
+        return;
+    };
+    let Some(url) = provider.login_flow().and_then(|f| f.account_page_url()) else {
+        return;
+    };
+    let email = crate::providers::trait_def::key_email(key);
+    let store = State::load()
+        .ok()
+        .map(|st| renew_login_store(&st, slug, key))
+        .unwrap_or_else(|| email.to_string());
+    let platform = crate::platform();
+    if platform.sign_in_window_available() {
+        // Never finishes: the window lives until the user closes it.
+        let progress = std::sync::Arc::new(crate::login::Progress::default());
+        let title = format!("{email} — {} account", provider.display_name());
+        match platform.open_sign_in_window(&title, url, slug, &store, progress) {
+            Ok(()) => return,
+            Err(e) => crate::logging::log(&format!(
+                "event=account_window_failed provider={slug} reason={e:#}; using browser"
+            )),
+        }
+    }
+    if let Err(e) = platform.open_url(url) {
+        notify(&format!("Couldn't open the account page: {e:#}"));
+    }
+}
+
 /// "Sign in to a new <Provider> account…": the same login as Renew, in a
 /// fresh sign-in window store, adding whichever account signs in (never
 /// switching to it). The account remembers that store for its renewals.
