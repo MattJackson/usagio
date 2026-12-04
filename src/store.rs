@@ -747,6 +747,11 @@ pub(crate) struct State {
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub(crate) history_aliases:
         std::collections::HashMap<String, std::collections::BTreeMap<String, String>>,
+    /// Fetch-tracker keys of logins renewed since their last poll (written by
+    /// any process: `usagio renew` included). The poller fetches each once
+    /// and drops it, so a renewal shows at once even on a locked account.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) renewed_logins: std::collections::BTreeSet<String>,
     /// Emails this in-memory state has explicitly requested be dropped via
     /// `remove()`. NOT serialized — transient authorization consumed by
     /// `save_state_safe`, so `save()` can distinguish "the caller meant to
@@ -1129,6 +1134,7 @@ impl State {
                 })
                 .unwrap_or_default(),
             history_aliases: parse_field_or_warn(v, "history_aliases"),
+            renewed_logins: parse_field_or_warn(v, "renewed_logins"),
             pending_removals: HashSet::new(),
             pending_provider_removals: HashSet::new(),
         };

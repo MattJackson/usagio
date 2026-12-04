@@ -1,7 +1,8 @@
 name: CI
 
 # Tiered, one run per stage (PRs only — branch pushes re-ran the same tree):
-#   PR -> dev : fast lane — fmt + clippy + debug build on all three OSes.
+#   PR -> dev : fast lane — fmt + clippy + debug build on all three OSes,
+#               plus the unit tests on macOS (a red test must not wait for qa).
 #   PR -> qa  : full lane — release build, tests, runtime smoke tests.
 #   PR -> main: none — main only promotes what qa signed off on; the real
 #               release build runs on the version tag (release.yml).
@@ -158,7 +159,9 @@ jobs:
         # side-effect tests are currently NOT run in CI either: the
         # `--ignored` step below is disabled (`if: false`). TODO(v0.5.1): investigate hermetic Windows
         # unit-test runtime for menubar-dependent code paths.
-        if: env.FULL == 'true' && (matrix.os != 'windows-latest')
+        # Fast lane: macOS only (the shipped platform), so a broken test is
+        # caught at dev instead of slipping through to the qa promotion.
+        if: matrix.os != 'windows-latest' && (env.FULL == 'true' || matrix.os == 'macos-latest')
         run: cargo test --tests --all-features -- --test-threads=1
 
       - name: macOS privacy responsibility and launchd cleanup regressions

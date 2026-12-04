@@ -75,6 +75,9 @@ pub(super) struct AcctView {
     pub(super) login_expires_at: Option<DateTime<Utc>>,
     /// usagio can run this provider's login itself ("Renew login…").
     pub(super) renewable: bool,
+    /// Why this account's last renew attempt (in this app) failed; cleared by a
+    /// successful sign-in. Shown while the login still needs renewing.
+    pub(super) renew_failed: Option<String>,
     /// The account's own burn rates (auto-swap v2's rate model), for the
     /// binding-window display. Filled for active accounts only.
     pub(super) rate: crate::autoswap::AccountRate,
@@ -384,6 +387,7 @@ fn acctview_from_row(
         // Filled in by `build_snapshot`, which has the stored credential.
         login_expires_at: None,
         renewable: false,
+        renew_failed: None,
         rate: Default::default(),
         trigger: TRIGGER_PCT,
     }
@@ -461,6 +465,11 @@ pub(super) fn build_snapshot() -> Snapshot {
             }
             a.trigger = threshold;
             a.renewable = renewable;
+            if renewable {
+                a.renew_failed = crate::poll::trackers::login_failure(
+                    &crate::poll::trackers::fetch_tracker_key(slug, &a.key),
+                );
+            }
             if slug == CLAUDE_SLUG {
                 a.login_expires_at = st
                     .find(&a.key)

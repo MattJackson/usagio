@@ -5,6 +5,18 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.11] - 2026-12-04
+
+### Fixed
+
+- A renew that fails now stays on the account's row as `⚠ renew failed`, with the reason in its menu (`⚠ Renew failed: … — try Renew login… again`), until a sign-in succeeds. Before, the failure only flashed a notification and the row went on asking for a renewal as if none had been tried. Closing the sign-in window yourself isn't a failure and shows nothing.
+- `usagio renew` in a terminal now shows in the running menu-bar app at once, like a renew from the menu: the renewal is recorded in `state.json`, so the app's next poll clears the account's old error and fetches it even when it's at its limit.
+- The `login_failed` log line now names the account being renewed.
+
+### Changed
+
+- CI runs the unit tests on macOS for pull requests into `dev`, so a broken test is caught there instead of at the `qa` promotion.
+
 ## [1.1.10] - 2026-12-04
 
 ### Fixed
