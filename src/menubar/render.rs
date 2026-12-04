@@ -212,6 +212,14 @@ fn login_expiring_in(a: &AcctView, now: DateTime<Utc>) -> Option<chrono::Duratio
     (left <= chrono::Duration::seconds(crate::login::RENEW_WINDOW_SECS)).then_some(left)
 }
 
+/// Why the last renew failed, while the login still needs one (expired,
+/// rejected, or inside the renew window). A failed renew of a healthy login
+/// changes nothing, so it isn't shown.
+fn renew_failed_now(a: &AcctView, now: DateTime<Utc>) -> Option<&str> {
+    let needs_renewal = a.needs_relogin || login_expiring_in(a, now).is_some();
+    a.renew_failed.as_deref().filter(|_| needs_renewal)
+}
+
 /// A login whose expiry has already passed (it can't be renewed in place by
 /// a refresh any more; the renew flow is the only way back).
 fn login_expired(left: chrono::Duration) -> bool {
@@ -304,6 +312,13 @@ fn trailing_usage_for_account(
             return (cd, colors);
         }
         let t = a.plan.clone().unwrap_or_else(|| "Free".to_string());
+        let len = u16len(&t);
+        return (t, vec![(0, len, Severity::Red)]);
+    }
+    // A renew that failed while the login still needs one: say so, or the row
+    // reads as if the attempt never happened.
+    if renew_failed_now(a, now).is_some() {
+        let t = "⚠ renew failed".to_string();
         let len = u16len(&t);
         return (t, vec![(0, len, Severity::Red)]);
     }
@@ -761,6 +776,12 @@ pub(super) fn submenu_info_items(sec: &ProviderSection, a: &AcctView) -> Vec<(St
     // Auth trouble is the account's headline state — spell out the reason and
     // the fix before any (now-frozen) usage numbers. Mirrors the `⚠` trailing
     // that `trailing_for_account` puts on the row header.
+    if let Some(why) = renew_failed_now(a, now_utc()) {
+        rows.push((
+            format!("⚠ Renew failed: {why} — try Renew login… again"),
+            true,
+        ));
+    }
     if a.needs_relogin {
         if a.renewable {
             rows.push(("⚠ Login expired — Renew login… below".to_string(), true));

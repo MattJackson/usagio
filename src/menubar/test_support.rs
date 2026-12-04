@@ -86,6 +86,7 @@ pub(super) fn acct(
         reported: ReportedUsage::default(),
         login_expires_at: None,
         renewable: false,
+        renew_failed: None,
         rate: Default::default(),
         trigger: TRIGGER_PCT,
     }

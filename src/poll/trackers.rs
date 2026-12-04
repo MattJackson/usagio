@@ -260,18 +260,13 @@ pub(crate) fn record_usage_fetch_non_429(email: &str) {
     });
 }
 
-/// Called from the switch path so a stale count on the account we're leaving
-/// can't re-fire the moment it becomes active again after NO_RETURN expires
-/// (Opus adversarial review BAD 4).
-/// Fetch-tracker keys whose login was renewed since their last poll.
+/// Fetch-tracker keys whose login was renewed in this process since their
+/// last poll.
 static RENEWED_LOGINS: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
     std::sync::Mutex::new(None);
 
-/// A login for `key` (fetch-tracker key) was just renewed: drop the error and
-/// failure backoff its old token earned, and have the next poll fetch it once
-/// whatever its schedule says. A locked account would otherwise keep showing
-/// the old error until its reset, as if the renewal hadn't worked.
-pub(crate) fn note_login_renewed(key: &str) {
+/// Drop the error and failure backoff an old token earned for `key`.
+fn clear_renewed_fetch_state(key: &str) {
     note_refresh_error(key, None);
     with_fetch_trackers(|t| {
         if let Some(entry) = t.get_mut(key) {
@@ -281,6 +276,15 @@ pub(crate) fn note_login_renewed(key: &str) {
             entry.last_attempt_failed = false;
         }
     });
+}
+
+/// A login for `key` (fetch-tracker key) was just renewed: drop the error and
+/// failure backoff its old token earned, and have the next poll fetch it once
+/// whatever its schedule says. A locked account would otherwise keep showing
+/// the old error until its reset, as if the renewal hadn't worked.
+pub(crate) fn note_login_renewed(key: &str) {
+    clear_renewed_fetch_state(key);
+    note_login_failed(key, None);
     RENEWED_LOGINS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -288,7 +292,8 @@ pub(crate) fn note_login_renewed(key: &str) {
         .insert(key.to_string());
 }
 
-/// Whether `key` was renewed since its last poll (clears the mark).
+/// Whether `key` was renewed in this process since its last poll (clears
+/// the mark).
 pub(crate) fn take_login_renewed(key: &str) -> bool {
     RENEWED_LOGINS
         .lock()
@@ -297,6 +302,80 @@ pub(crate) fn take_login_renewed(key: &str) -> bool {
         .is_some_and(|s| s.remove(key))
 }
 
+/// Why the last renew of each fetch-tracker key failed in this process, shown
+/// on its row until a sign-in succeeds. In-memory: a failed `usagio renew`
+/// already says why in the terminal.
+static LOGIN_FAILURES: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
+    std::sync::Mutex::new(None);
+
+/// Record (`Some`) or clear (`None`) the failure of `key`'s last renew.
+pub(crate) fn note_login_failed(key: &str, reason: Option<String>) {
+    let mut g = LOGIN_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    match reason {
+        Some(r) => {
+            m.insert(key.to_string(), r);
+        }
+        None => {
+            m.remove(key);
+        }
+    }
+}
+
+/// Why `key`'s last renew failed, if it did and nothing has signed in since.
+pub(crate) fn login_failure(key: &str) -> Option<String> {
+    LOGIN_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(key).cloned())
+}
+
+/// Record a renewal of `key` in `state.json` too, so the polling process sees
+/// one made by another (`usagio renew` beside the menu-bar app).
+pub(crate) fn persist_login_renewed(key: &str) -> anyhow::Result<()> {
+    crate::state_ops::with_state_lock(|_| {
+        let mut st = crate::store::State::load()?;
+        if st.renewed_logins.insert(key.to_string()) {
+            st.save()?;
+        }
+        Ok(())
+    })
+}
+
+/// Whether `snapshot` (this poll's state) records a renewal of `key`; if so,
+/// drop the record and the old token's error and backoff.
+pub(crate) fn take_persisted_renewal(snapshot: &crate::store::State, key: &str) -> bool {
+    if !snapshot.renewed_logins.contains(key) {
+        return false;
+    }
+    let dropped = crate::state_ops::with_state_lock(|_| {
+        let mut st = crate::store::State::load()?;
+        if st.renewed_logins.remove(key) {
+            st.save()?;
+        }
+        Ok(())
+    });
+    if let Err(e) = dropped {
+        crate::logging::log(&format!(
+            "event=renewal_mark_drop_failed key={key} reason={e:#}"
+        ));
+    }
+    clear_renewed_fetch_state(key);
+    true
+}
+
+/// Whether the next poll must fetch `key` because its login was renewed, in
+/// this process or another. Takes both marks, so one renewal forces one fetch.
+pub(crate) fn take_any_renewal(snapshot: &crate::store::State, key: &str) -> bool {
+    let here = take_login_renewed(key);
+    let elsewhere = take_persisted_renewal(snapshot, key);
+    here || elsewhere
+}
+
+/// Called from the switch path so a stale count on the account we're leaving
+/// can't re-fire the moment it becomes active again after NO_RETURN expires
+/// (Opus adversarial review BAD 4).
 pub(crate) fn reset_usage_fetch_tracker(email: &str) {
     with_fetch_trackers(|t| {
         t.remove(email);
