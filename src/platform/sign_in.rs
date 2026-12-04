@@ -646,9 +646,9 @@ mod imp {
                 .with_initialization_script(super::close_shortcut_script())
                 .with_ipc_handler(move |req: wry::http::Request<String>| {
                     if req.body() == super::CLOSE_MESSAGE {
-                        // SAFETY: posting to our own live window; a stale handle
-                        // only makes the call fail.
-                        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                        // Inside `open`'s unsafe block: posting to our own window; a
+                        // stale handle only makes the call fail.
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
                 })
                 .build(&HwndHandle(hwnd))
