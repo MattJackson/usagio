@@ -78,6 +78,9 @@ pub(super) struct AcctView {
     /// Why this account's last renew attempt (in this app) failed; cleared by a
     /// successful sign-in. Shown while the login still needs renewing.
     pub(super) renew_failed: Option<String>,
+    /// The provider has an account page usagio can open in this account's own
+    /// sign-in window store ("Open account…").
+    pub(super) account_page: bool,
     /// The account's own burn rates (auto-swap v2's rate model), for the
     /// binding-window display. Filled for active accounts only.
     pub(super) rate: crate::autoswap::AccountRate,
@@ -388,6 +391,7 @@ fn acctview_from_row(
         login_expires_at: None,
         renewable: false,
         renew_failed: None,
+        account_page: false,
         rate: Default::default(),
         trigger: TRIGGER_PCT,
     }
@@ -459,12 +463,17 @@ pub(super) fn build_snapshot() -> Snapshot {
         // and the rendered `account_order` are always identical.
         accounts.sort_by(|a, b| account_priority_cmp(a, b, now));
         let renewable = provider.login_flow().is_some();
+        let account_page = provider
+            .login_flow()
+            .and_then(|f| f.account_page_url())
+            .is_some();
         for a in &mut accounts {
             if a.active && a.has_data {
                 a.rate = cached_rates(slug, &a.key, now);
             }
             a.trigger = threshold;
             a.renewable = renewable;
+            a.account_page = account_page;
             if renewable {
                 a.renew_failed = crate::poll::trackers::login_failure(
                     &crate::poll::trackers::fetch_tracker_key(slug, &a.key),

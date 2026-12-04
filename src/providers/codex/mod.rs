@@ -508,6 +508,12 @@ impl LoginCapture for CodexProvider {
 }
 
 impl LoginFlow for CodexProvider {
+    /// ChatGPT has its own web session: the first open asks for one email
+    /// code, and the OpenAI session it leaves also lets later renews skip theirs.
+    fn account_page_url(&self) -> Option<&'static str> {
+        Some("https://chatgpt.com/#settings/Account")
+    }
+
     fn login_spec(&self) -> crate::providers::trait_def::LoginSpec {
         use crate::providers::trait_def::{LoginSpec, TokenRequestStyle};
         LoginSpec {

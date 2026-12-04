@@ -4,7 +4,9 @@ use super::backup::{handle_backup_restore_dialog, handle_backup_save};
 use super::poller::{
     request_poll_now, run_cycle_checked, shared_swap_guard, LoopOpts, ENGINE_DISPLAY_ONLY,
 };
-use super::signin::{handle_renew, handle_sign_in, sweep_sign_in_stores_later};
+use super::signin::{
+    handle_open_account, handle_renew, handle_sign_in, sweep_sign_in_stores_later,
+};
 use crate::cli::capture::{capture_current, capture_current_generic};
 use crate::notifications::notify;
 use crate::picking::optimize_now;
@@ -77,6 +79,7 @@ pub(super) fn handle_click(id: &str) {
         ("switch", Some(slug), Some(key)) => handle_switch(slug, key),
         ("remove", Some(slug), Some(key)) => handle_remove(slug, key),
         ("renew", Some(slug), Some(key)) => handle_renew(slug, key),
+        ("account", Some(slug), Some(key)) => handle_open_account(slug, key),
         ("claim", Some(slug), Some(key)) => handle_claim(slug, key),
         ("signin", Some(slug), None) => handle_sign_in(slug),
         ("backup", Some("save"), None) => handle_backup_save(),

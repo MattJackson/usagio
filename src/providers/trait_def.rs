@@ -825,6 +825,12 @@ pub(crate) trait LoginFlow: Send + Sync {
     /// provider (never trusted from the window) plus the credential blob the
     /// vendor CLI would have written.
     fn complete_login(&self, token_response: &Value) -> PResult<CapturedAccount>;
+
+    /// The vendor's account page for "Open account…", opened in the account's
+    /// own sign-in window store (so it shows that account, signed in).
+    fn account_page_url(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// The stored credential blob's token lifecycle.
