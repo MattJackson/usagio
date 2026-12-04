@@ -5,6 +5,13 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.14] - 2026-12-04
+
+### Added
+
+- ⌘W on macOS (a Close item in the window's menu) and Ctrl+W on Linux and Windows close usagio's sign-in and "Open account…" windows, as their close button does; closing a renew window cancels that renew.
+- Those windows fill the account's email into the sign-in page's email box (ChatGPT, OpenAI, Claude) once per page, never over what's already typed, so a first ChatGPT sign-in from "Open account…" is Continue plus the emailed code. "Sign in to a new account…" has no account yet and fills nothing.
+
 ## [1.1.13] - 2026-12-04
 
 ### Added

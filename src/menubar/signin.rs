@@ -65,6 +65,7 @@ fn begin_renew(slug: &str, key: &str) {
             ),
             slug,
             &store,
+            Some(crate::providers::trait_def::key_email(key)),
             &s,
         ),
         Err(e) => notify(&format!("Renew failed: {e:#}")),
@@ -95,7 +96,7 @@ pub(super) fn handle_open_account(slug: &str, key: &str) {
         // Never finishes: the window lives until the user closes it.
         let progress = std::sync::Arc::new(crate::login::Progress::default());
         let title = format!("{email} — {} account", provider.display_name());
-        match platform.open_sign_in_window(&title, url, slug, &store, progress) {
+        match platform.open_sign_in_window(&title, url, slug, &store, Some(email), progress) {
             Ok(()) => return,
             Err(e) => crate::logging::log(&format!(
                 "event=account_window_failed provider={slug} reason={e:#}; using browser"
@@ -142,6 +143,7 @@ fn begin_sign_in(slug: &str) {
             &format!("Sign in to {} — usagio", provider.display_name()),
             slug,
             &store,
+            None,
             &s,
         ),
         Err(e) => notify(&format!("Sign-in failed: {e:#}")),
@@ -150,7 +152,14 @@ fn begin_sign_in(slug: &str) {
 
 /// Show a started login in the sign-in window, or the default browser where
 /// no window can be shown here. UI thread only.
-fn show_sign_in(title: &str, slug: &str, store: &str, started: &crate::login::Started) {
+/// `prefill`: the email to fill into the sign-in page (the account being renewed).
+fn show_sign_in(
+    title: &str,
+    slug: &str,
+    store: &str,
+    prefill: Option<&str>,
+    started: &crate::login::Started,
+) {
     let platform = crate::platform();
     present_sign_in(
         slug,
@@ -162,6 +171,7 @@ fn show_sign_in(title: &str, slug: &str, store: &str, started: &crate::login::St
                 &started.url,
                 slug,
                 store,
+                prefill,
                 std::sync::Arc::clone(&started.progress),
             )
         }),
