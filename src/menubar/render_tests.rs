@@ -1440,16 +1440,18 @@ fn account_extra_info_rows_footer_and_burn_rate() {
     locked.windows[1].pct = Some(100.0);
     assert_eq!(account_extra_info_rows(&sec, &locked), ["updated 1m ago"]);
 
-    // No fetched data / no windows / lapsed plan → nothing to add.
+    // No fetched data / no windows → nothing to add.
     let mut no_data = mk();
     no_data.has_data = false;
     assert!(account_extra_info_rows(&sec, &no_data).is_empty());
     let mut no_windows = mk();
     no_windows.windows.clear();
     assert!(account_extra_info_rows(&sec, &no_windows).is_empty());
+    // A lapsed plan burns nothing: no forecast, only how old its reading is
+    // (1.1.9 shows a lapsed account's last week like any other).
     let mut lapsed = mk();
     lapsed.no_subscription = true;
-    assert!(account_extra_info_rows(&sec, &lapsed).is_empty());
+    assert_eq!(account_extra_info_rows(&sec, &lapsed), ["updated 1m ago"]);
 }
 
 #[test]
