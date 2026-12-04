@@ -229,6 +229,12 @@ impl LoginCapture for ClaudeProvider {
 }
 
 impl LoginFlow for ClaudeProvider {
+    /// claude.ai keeps its session in the same store as the sign-in, so this
+    /// opens signed in.
+    fn account_page_url(&self) -> Option<&'static str> {
+        Some("https://claude.ai/settings/usage")
+    }
+
     /// Claude Code's own `/login` (claude.ai account), run by usagio.
     fn login_spec(&self) -> LoginSpec {
         LoginSpec {
