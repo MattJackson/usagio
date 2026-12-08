@@ -5,6 +5,21 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - Unreleased
+
+### Added
+
+- Antigravity (Google's `agy` CLI, Gemini on Google AI Pro/Ultra) as a provider: capture its login, see each account's Gemini quota (polled with each account's own token, so inactive accounts stay current), switch accounts by rewriting agy's keychain login, and refresh logins. Refreshing needs `agy` installed.
+- `usagio report --provider <slug>` picks which provider's accounts the report covers (default: the first provider with history).
+
+### Changed
+
+- Every provider now runs through one code path. Claude used its own (account storage, polling, switching, token refresh, plan/profile refresh); it now uses the same one as Codex and the rest, with Claude-only behaviour (profile refresh, prepaid balance, reset claims) behind provider hooks.
+- `state.json` moves to schema 3: Claude's accounts move from the top-level list into `providers.claude`, like every other provider's. The move happens once, on first run; older usagio versions can't read the new file.
+- Threshold, pace and reset-back notifications, the usage history and swap counts now cover every provider, not only Claude. History lines carry a `provider` field.
+- Claude's Opus weekly limit shows as a per-model limit ("Opus 7d") with the others, instead of its own column.
+- `usagio list` shows one section per provider. `switch`, `capture` and `renew` with no account or provider use the first registered provider that applies (Claude).
+
 ## [1.1.14] - 2026-12-04
 
 ### Added
