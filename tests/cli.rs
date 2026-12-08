@@ -74,11 +74,12 @@ const OLD_SHAPE: &str = r#"{
 fn account_emails_lower(home: &TempDir) -> Vec<String> {
     let s = fs::read_to_string(state_path(home)).unwrap();
     let v: serde_json::Value = serde_json::from_str(&s).unwrap();
-    v["accounts"]
+    // Saved as schema v3: Claude's accounts live under providers.claude.
+    v["providers"]["claude"]["accounts"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|a| a["email"].as_str().unwrap().to_lowercase())
+        .map(|a| a["key"].as_str().unwrap().to_lowercase())
         .collect()
 }
 
@@ -111,7 +112,7 @@ fn help_subcommand_matches_flag() {
         .stdout(predicate::str::contains(
             "usage & automatic account switching",
         ))
-        .stdout(predicate::str::contains("codex:email"))
+        .stdout(predicate::str::contains("<provider>:email"))
         .get_output()
         .stdout
         .clone();
@@ -246,7 +247,7 @@ fn rm_ambiguous_prefix_errors() {
         .args(["rm", "dev"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("ambiguous"));
+        .stderr(predicate::str::contains("matches more than one account"));
 }
 
 #[test]
