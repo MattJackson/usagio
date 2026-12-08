@@ -108,10 +108,9 @@ pub(crate) fn refresh_provider_usage_caches_with(
             let is_active = active_key
                 .as_deref()
                 .is_some_and(|a| a.eq_ignore_ascii_case(&key));
-            // A flagged account has no usable token, except the ACTIVE one of a
-            // provider whose vendor CLI rotates it: the adoption above is what
-            // clears the flag, and its reading must stay current.
-            if acct.needs_relogin && !(is_active && active_refresh) {
+            // A flagged account has no usable token. The active account's flag
+            // was already cleared above if the vendor CLI holds a working login.
+            if acct.needs_relogin {
                 continue;
             }
             // A just-renewed login is fetched now, like a manual refresh.

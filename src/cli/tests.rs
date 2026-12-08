@@ -6,8 +6,9 @@ use crate::history::history_path;
 use crate::providers::CLAUDE_SLUG;
 use crate::store::State;
 use crate::test_support::{
-    account_with_cache, claude_account, claude_expired, codex_account, cu, mock_claude_blob,
-    prime_active_account, row_full, seed_claude_state, spawn_mock_token_server,
+    account_with_cache, claude_account, claude_account_with_identity, claude_expired,
+    codex_account, cu, mock_claude_blob, prime_active_account, row_full, seed_claude_state,
+    spawn_mock_token_server,
 };
 use crate::usage_log;
 use chrono::{Duration, Utc};
@@ -209,7 +210,7 @@ fn cli_output_probe() {
                 st.upsert_provider_account(CLAUDE_SLUG, claude_expired("duo@e.com"));
                 st.provider_accounts_mut(CLAUDE_SLUG).active = Some("duo@e.com".to_string());
                 st.save().unwrap();
-                let mut slot = claude_account("duo@e.com", 3_600_000);
+                let mut slot = claude_account_with_identity("duo@e.com", 3_600_000);
                 slot.secret_blob = mock_claude_blob("slot-at", "slot-rt", 9_999_999_999_999);
                 slot.access_token = "slot-at".into();
                 slot.refresh_token = "slot-rt".into();

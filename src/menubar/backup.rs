@@ -128,8 +128,9 @@ fn handle_backup_restore_dialog_with(dialog: &dyn crate::platform::FileDialog) {
             return;
         }
     };
-    if value.get("accounts").is_none() {
-        notify("Restore failed: not a usagio state file (missing 'accounts')");
+    // v3 files keep every account under `providers`; v1/v2 also had `accounts`.
+    if value.get("providers").is_none() && value.get("accounts").is_none() {
+        notify("Restore failed: not a usagio state file (no accounts)");
         return;
     }
     if json_contains_redacted(&value) {

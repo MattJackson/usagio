@@ -413,6 +413,9 @@ fn commit_provider_switch_guarded(
 /// (`ensure_provider_fresh` never POSTs for a vendor-owned login).
 fn prepare_target(provider: &dyn Provider, key: &str) -> Result<()> {
     let slug = provider.provider_id();
+    if State::load()?.find_provider_account(slug, key).is_none() {
+        bail!("no {slug} account matches '{key}'");
+    }
     if let Err(e) = lifecycle::ensure_fresh_with_fallback(provider, key) {
         if lifecycle::is_auth_error(&e) {
             let hint = provider

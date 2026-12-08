@@ -1189,7 +1189,10 @@ fn save_state_safe(state: &State) -> Result<()> {
                 on_disk.get("schema_version").and_then(|x| x.as_u64())
                     == Some(u64::from(STATE_SCHEMA_VERSION))
                     && serde_json::to_value(State::from_value(&on_disk)).ok()
-                        == serde_json::to_value(state).ok()
+                        == serde_json::to_value(state).ok().map(|mut v| {
+                            v["schema_version"] = STATE_SCHEMA_VERSION.into();
+                            v
+                        })
             })
     }) {
         return Ok(());
@@ -1494,7 +1497,8 @@ pub(crate) fn redact_state_for_dump(state: &State) -> serde_json::Value {
         })
         .collect();
     serde_json::json!({
-        "schema_version": state.schema_version,
+        // Always the current schema: a `State::default()` holds 0.
+        "schema_version": STATE_SCHEMA_VERSION,
         "providers": providers,
         "autoswap_disabled": state.autoswap_disabled,
         "trigger_pct": state.trigger_pct,
