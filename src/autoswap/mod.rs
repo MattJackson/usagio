@@ -266,6 +266,21 @@ struct Diag {
     hard_runway: f64,
     rate_session: Option<f64>,
     rate_weekly: Option<f64>,
+    /// Every candidate, best first, with what decided its rank.
+    cands: Vec<CandDiag>,
+}
+
+/// One candidate's ranking inputs, for the decision log.
+#[derive(Debug, Clone, PartialEq)]
+struct CandDiag {
+    key: String,
+    tier: Tier,
+    ready_basis: bool,
+    verified: bool,
+    post_leave_ok: bool,
+    trigger_latched: bool,
+    weekly_reset: Option<DateTime<Utc>>,
+    soft_runway: f64,
 }
 
 /// `decide`'s result.
@@ -705,6 +720,20 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
         hard_runway: d.act.hard_runway,
         rate_session: act_in.rate.session,
         rate_weekly: act_in.rate.weekly,
+        cands: d
+            .sorted(|_| true)
+            .into_iter()
+            .map(|c| CandDiag {
+                key: c.key.clone(),
+                tier: c.tier,
+                ready_basis: c.ready_basis,
+                verified: c.verified,
+                post_leave_ok: c.post_leave_ok,
+                trigger_latched: c.trigger_latched,
+                weekly_reset: c.weekly_reset,
+                soft_runway: c.soft_runway,
+            })
+            .collect(),
     };
     let (action, reason, need_reading, blocked_target, stuck) = match out {
         Out::Stay(r) => (Action::Stay, r, Vec::new(), None, false),

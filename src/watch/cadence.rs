@@ -18,7 +18,12 @@ pub(crate) const WATCH_INTERVAL_SECS: u64 = 180;
 /// Upper bound for the poll interval when backing off after a 429.
 const WATCH_MAX_INTERVAL_SECS: u64 = 1200;
 /// Swap away from the active account when it reaches this utilization.
-pub(crate) const TRIGGER_PCT: f64 = 95.0;
+/// 99, the first reading that counts as used up ([`BLOCKED_PCT`]): with
+/// near-limit reads every 30 s an account is used to the end, and the move
+/// happens before a request is refused.
+///
+/// [`BLOCKED_PCT`]: crate::autoswap::policy::BLOCKED_PCT
+pub(crate) const TRIGGER_PCT: f64 = 99.0;
 
 /// The ACTIVE account's `Row::max_pct()` (session OR weekly, whichever is
 /// tighter), or `None` if there's no active account or it has no data yet —

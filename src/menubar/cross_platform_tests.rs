@@ -143,13 +143,24 @@ fn menu_tree_checks_the_current_autoswap_threshold_and_tray_mode() {
         Some("codex".to_string()),
     );
     snap.autoswap = true;
-    snap.threshold = 85.0;
+    snap.threshold = 99.0;
     let tree = cross_platform::menu_tree_from_snapshot(&snap);
     let settings = find_submenu(&tree.items, "Settings");
     let auto = find_submenu(settings, "Auto-swap");
-    assert!(checked_of(auto, "autoswap:85"));
-    for id in ["autoswap:off", "autoswap:70", "autoswap:95", "autoswap:98"] {
-        assert!(!checked_of(auto, id), "{id} must not be checked");
+    assert!(checked_of(auto, "autoswap:on"));
+    assert!(!checked_of(auto, "autoswap:off"));
+    assert!(
+        auto.iter().any(|item| matches!(item, crate::platform::MenuItem::Action { id, label, .. } if id == "autoswap:on" && label == "On (switch at 99%)")),
+        "the one On mode names the 99% trigger"
+    );
+    for t in ["70", "85", "95", "98"] {
+        let id = format!("autoswap:{t}");
+        assert!(
+            !auto.iter().any(
+                |item| matches!(item, crate::platform::MenuItem::Action { id: i, .. } if *i == id)
+            ),
+            "{id} is gone"
+        );
     }
     let tray = find_submenu(settings, "Tray Icon");
     assert!(checked_of(tray, "trayicon:codex"));
@@ -167,7 +178,7 @@ fn menu_tree_checks_the_current_autoswap_threshold_and_tray_mode() {
     ));
     assert!(!checked_of(
         find_submenu(settings, "Auto-swap"),
-        "autoswap:85"
+        "autoswap:on"
     ));
     assert!(checked_of(
         find_submenu(settings, "Tray Icon"),

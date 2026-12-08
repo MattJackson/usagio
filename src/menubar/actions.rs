@@ -23,7 +23,7 @@ use crate::watch::cycle::SwapGuards;
 // ---------------------------------------------------------------------------
 
 /// Parsed click id: `action[:slug[:key]]`. `slug`/`key` are `None` for global
-/// actions (`quit`, `autoswap:toggle`, `autoswap:off`, `autoswap:95`,
+/// actions (`quit`, `autoswap:toggle`, `autoswap:off`, `autoswap:on`,
 /// `autoswap:now`, `notifications:threshold` / `:resetback` / `:pace`,
 /// `backup:save`, `backup:restore`, `refresh:now`, `noop`, `capture` — the
 /// plain-capture id used only by the submenu title itself, never a click).
@@ -76,11 +76,7 @@ pub(super) fn handle_click(id: &str) {
                 })
             }
         }
-        ("autoswap", Some(t), None) => {
-            if let Ok(v) = t.parse::<f64>() {
-                set_autoswap_threshold(v);
-            }
-        }
+        ("autoswap", Some("on"), None) => set_autoswap(true),
         ("notifications", Some(trigger @ ("threshold" | "resetback" | "pace")), None) => {
             toggle_notification_trigger(trigger)
         }
@@ -816,19 +812,6 @@ fn toggle_notification_trigger(trigger: &str) {
     });
     if let Err(e) = r {
         notify(&format!("Could not save notification setting: {e}"));
-    }
-}
-
-/// Set the swap threshold AND enable auto-swap.
-fn set_autoswap_threshold(v: f64) {
-    let r = with_state_lock(|_| {
-        let mut st = State::load()?;
-        st.trigger_pct = Some(v);
-        st.autoswap_disabled = false;
-        st.save()
-    });
-    if let Err(e) = r {
-        notify(&format!("Could not save threshold: {e}"));
     }
 }
 

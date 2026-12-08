@@ -574,6 +574,16 @@ fn log_decision_ndjson(
         "runway": if d.diag.soft_runway.is_finite() { Some(d.diag.soft_runway) } else { None },
         "rates": { "session": d.diag.rate_session, "weekly": d.diag.rate_weekly },
         "need_reading": reads.iter().map(|r| serde_json::json!({"key": r.key, "outcome": r.outcome, "urgent": r.urgent})).collect::<Vec<_>>(),
+        "candidates": d.diag.cands.iter().map(|c| serde_json::json!({
+            "key": c.key,
+            "tier": c.tier.as_str(),
+            "ready_basis": c.ready_basis,
+            "verified": c.verified,
+            "post_leave_ok": c.post_leave_ok,
+            "trigger_latched": c.trigger_latched,
+            "weekly_reset": c.weekly_reset.map(|r| r.timestamp()),
+            "runway": if c.soft_runway.is_finite() { Some(c.soft_runway) } else { None },
+        })).collect::<Vec<_>>(),
         "budget": {
             "req_last_min": budget.requests_last_minute(now.timestamp()),
             "verify_last_hour": budget.verify_reads_last_hour(now.timestamp()),
