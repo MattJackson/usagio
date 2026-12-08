@@ -1172,7 +1172,10 @@ fn save_state_safe(state: &State) -> Result<()> {
     // so the situation is diagnosable (the rolling backup still preserves the old
     // bytes in the parse-fail case, so the accounts are recoverable from
     // backups/, but the operator needs to know the safety net was bypassed).
-    let json = serde_json::to_vec_pretty(state)?;
+    // Always written as the current schema: a `State::default()` holds 0.
+    let mut value = serde_json::to_value(state)?;
+    value["schema_version"] = STATE_SCHEMA_VERSION.into();
+    let json = serde_json::to_vec_pretty(&value)?;
     let existing = std::fs::read(&path);
     // Nothing to do when the file already holds this state: no rewrite, and
     // no rolling backup that would push real history out. "This state" means
