@@ -17,14 +17,14 @@ macro_rules! ledger_warn {
         let _ = writeln!(std::io::stderr(), $($arg)*);
     }};
 }
+pub(crate) use ledger_warn;
 
-pub(crate) mod claude;
 pub(crate) mod cli;
-pub(crate) mod codex;
-mod mcp;
-pub(crate) mod opencode;
+
+pub(crate) mod mcp;
+
 pub(crate) mod render;
-mod tokenize;
+pub(crate) mod tokenize;
 
 #[cfg(test)]
 mod tests;
@@ -48,10 +48,10 @@ pub(crate) struct LedgerItem {
     pub(crate) path: PathBuf,
     /// mtime at capture time (for staleness detection).
     pub(crate) mtime: DateTime<Utc>,
-    token_count: usize,
-    content_bytes: usize,
+    pub(crate) token_count: usize,
+    pub(crate) content_bytes: usize,
     /// Optional MCP-server-specific: how many tools contribute.
-    tool_count: Option<usize>,
+    pub(crate) tool_count: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -76,19 +76,16 @@ pub(crate) enum LedgerError {
 
 /// Build the ledger for a provider. `project` is a filesystem path the CLI
 /// would be invoked from — used to find project-scoped context (e.g. an
-/// in-tree CLAUDE.md). Missing config dirs yield an empty ledger, not an error.
+/// in-tree instructions file). Missing config dirs yield an empty ledger, not
+/// an error.
 fn build_ledger(provider: &str, project: Option<&Path>) -> Result<Ledger, LedgerError> {
-    let cli = Cli::from_slug(provider)
+    let (p, src) = context_provider(provider)
         .ok_or_else(|| LedgerError::UnknownProvider(provider.to_string()))?;
-    let items = match cli {
-        Cli::Claude => claude::collect(project)?,
-        Cli::Codex => codex::collect(project)?,
-        Cli::Opencode => opencode::collect(project)?,
-    };
+    let items = src.collect_context(project)?;
     let total_tokens = items.iter().map(|i| i.token_count).sum();
-    let estimated_cost_per_turn = estimate_cost(provider, total_tokens);
+    let estimated_cost_per_turn = Some(estimate_cost(src, total_tokens));
     Ok(Ledger {
-        provider: provider.to_string(),
+        provider: p.provider_id().to_string(),
         project: project.map(|p| p.to_path_buf()),
         items,
         total_tokens,
@@ -141,7 +138,7 @@ fn utc_from_system_time(t: std::time::SystemTime) -> Option<DateTime<Utc>> {
 }
 
 /// mtime of `path`, falling back to "now" if unreadable or out of range.
-fn file_mtime(path: &Path) -> DateTime<Utc> {
+pub(crate) fn file_mtime(path: &Path) -> DateTime<Utc> {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
@@ -156,7 +153,7 @@ const MAX_CONTEXT_FILE_BYTES: u64 = 4 << 20;
 /// devices, ...), capped at [`MAX_CONTEXT_FILE_BYTES`].
 /// `proj` and its ancestors up to (and including) the nearest directory with
 /// a `.git` entry, nearest first. Just `proj` when there is no git root.
-fn dirs_up_to_git_root(proj: &Path) -> Vec<&Path> {
+pub(crate) fn dirs_up_to_git_root(proj: &Path) -> Vec<&Path> {
     let Some(root) = proj.ancestors().find(|d| d.join(".git").exists()) else {
         return vec![proj];
     };
@@ -165,14 +162,14 @@ fn dirs_up_to_git_root(proj: &Path) -> Vec<&Path> {
     dirs
 }
 
-fn read_capped(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read_capped(path: &Path) -> Option<Vec<u8>> {
     read_capped_max(path, MAX_CONTEXT_FILE_BYTES)
 }
 
-/// Upper bound for JSON config files (`~/.claude.json` grows large).
-const MAX_CONFIG_FILE_BYTES: u64 = 64 << 20;
+/// Upper bound for JSON config files (agent CLI state files grow large).
+pub(crate) const MAX_CONFIG_FILE_BYTES: u64 = 64 << 20;
 
-fn read_capped_max(path: &Path, max: u64) -> Option<Vec<u8>> {
+pub(crate) fn read_capped_max(path: &Path, max: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
@@ -186,14 +183,14 @@ fn read_capped_max(path: &Path, max: u64) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Probe every Claude-Code-shaped MCP server config concurrently.
-fn probe_servers(
+/// Probe every `mcpServers`-shaped (stdio JSON) MCP server config concurrently.
+pub(crate) fn probe_servers(
     servers: Vec<(String, serde_json::Value)>,
 ) -> Vec<(String, Result<mcp::McpSummary, String>)> {
     probe_launches(
         servers
             .into_iter()
-            .map(|(name, cfg)| (name, mcp::claude_launch(&cfg)))
+            .map(|(name, cfg)| (name, mcp::stdio_json_launch(&cfg)))
             .collect(),
     )
 }
@@ -202,7 +199,7 @@ fn probe_servers(
 /// budget, so serial probing made total latency the SUM of all servers).
 /// A server that failed to resolve keeps its error. Results keep the input
 /// order.
-fn probe_launches(
+pub(crate) fn probe_launches(
     servers: Vec<(String, Result<mcp::Launch, String>)>,
 ) -> Vec<(String, Result<mcp::McpSummary, String>)> {
     std::thread::scope(|scope| {
@@ -228,46 +225,88 @@ fn probe_launches(
     })
 }
 
-/// The AI CLIs the ledger knows. Every provider-slug alias is resolved here
-/// once, so discovery, cost and display can never disagree about a slug.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Cli {
-    Claude,
-    Codex,
-    Opencode,
+/// The registered provider that serves the ledger for `slug` (its id or one of
+/// its `ContextSource::context_aliases`).
+pub(crate) fn context_provider(
+    slug: &str,
+) -> Option<(
+    &'static dyn crate::providers::Provider,
+    &'static dyn crate::providers::ContextSource,
+)> {
+    crate::providers::all().iter().find_map(|p| {
+        let src = p.context_source()?;
+        (p.provider_id().eq_ignore_ascii_case(slug)
+            || src
+                .context_aliases()
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(slug)))
+        .then_some((&**p, src))
+    })
 }
 
-impl Cli {
-    fn from_slug(slug: &str) -> Option<Self> {
-        match slug {
-            "claude" | "claude-code" => Some(Self::Claude),
-            "codex" => Some(Self::Codex),
-            "opencode" => Some(Self::Opencode),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn display_name(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Codex => "Codex",
-            Self::Opencode => "opencode",
-        }
-    }
-
-    /// Rough input price, USD per 1M tokens.
-    fn input_usd_per_million(self) -> f64 {
-        match self {
-            Self::Claude => 3.0,   // Sonnet input
-            Self::Codex => 5.0,    // ballpark; not tied to one model
-            Self::Opencode => 3.0, // typically Anthropic-backed
-        }
-    }
+/// Slugs of every registered provider with a context ledger, in registry order.
+pub(crate) fn context_provider_slugs() -> Vec<String> {
+    crate::providers::all()
+        .iter()
+        .filter(|p| p.context_source().is_some())
+        .map(|p| p.provider_id().to_string())
+        .collect()
 }
 
-/// Rough cost estimate per turn — very approximate. Uses Sonnet input pricing
-/// as a default; real per-model math lives in a future pricing module.
-fn estimate_cost(provider: &str, total_tokens: usize) -> Option<f64> {
-    let per_million_usd = Cli::from_slug(provider)?.input_usd_per_million();
-    Some((total_tokens as f64) * per_million_usd / 1_000_000.0)
+/// Rough cost estimate per turn — very approximate: the provider's default
+/// model input price times the injected tokens.
+fn estimate_cost(src: &dyn crate::providers::ContextSource, total_tokens: usize) -> f64 {
+    (total_tokens as f64) * src.input_usd_per_million() / 1_000_000.0
+}
+
+/// The part of a skill/agent file an agent CLI injects every turn: the
+/// frontmatter `name` and `description` (including indented continuation
+/// lines). Everything else (the body) only loads when the skill/agent is
+/// used. `None` when there is no frontmatter block.
+pub(crate) fn injected_frontmatter(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    if lines.next()?.trim_end() != "---" {
+        return None;
+    }
+    let mut out = String::new();
+    let mut keep = false;
+    for line in lines {
+        if line.trim_end() == "---" {
+            return Some(out);
+        }
+        let continuation = line.starts_with([' ', '\t']) || line.trim().is_empty();
+        if !continuation {
+            let key = line.split(':').next().unwrap_or("").trim();
+            keep = matches!(key, "name" | "description" | "when_to_use");
+        }
+        if keep {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    None // unterminated frontmatter
+}
+
+pub(crate) fn push_frontmatter_if_exists(
+    items: &mut Vec<LedgerItem>,
+    path: PathBuf,
+    kind: ItemKind,
+    name: &str,
+) {
+    let Some(bytes) = crate::context_ledger::read_capped(&path) else {
+        return;
+    };
+    let full = String::from_utf8_lossy(&bytes);
+    // No usable frontmatter: fall back to the whole file rather than 0.
+    let text = injected_frontmatter(&full).unwrap_or_else(|| full.to_string());
+    let token_count = tokenize::count_tokens(&text, tokenize::TokenizerHint::Approx);
+    items.push(LedgerItem {
+        kind,
+        name: name.to_string(),
+        mtime: file_mtime(&path),
+        path,
+        token_count,
+        content_bytes: text.len(),
+        tool_count: None,
+    });
 }

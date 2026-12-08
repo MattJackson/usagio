@@ -62,7 +62,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// Supervises `poll_loop`: if ANY unwind (an unwrap/expect/index-panic
-/// anywhere in `run_cycle`/`refresh_usage_cache`/`active_refresh_cas`/…)
+/// anywhere in `run_cycle`/the usage poll/the active-slot adoption/…)
 /// escapes it, the bare `std::thread::spawn(poll_loop)` this replaces would
 /// let the whole background thread die silently — permanently disabling
 /// polling, auto-swap, notifications, and credential sync for the rest of

@@ -27,9 +27,9 @@
 //!   are routed through `Platform::file_dialog()` /
 //!   `platform::RfdFileDialog` (src/platform/mod.rs), same as macOS and
 //!   Windows.
-//! - **Terminal launcher**: `usagio start` / `continue` want to run `claude`
+//! - **Terminal launcher**: `usagio start` / `continue` want to run the provider CLI
 //!   in a fresh terminal window when invoked from the tray (the tray process
-//!   itself isn't attached to a terminal). `launch_claude_in_terminal` probes
+//!   itself isn't attached to a terminal). `launch_in_terminal` probes
 //!   a priority list of terminal emulators; it isn't wired into the
 //!   `Platform` trait (there's no cross-platform "open a terminal" concept
 //!   in `mod.rs`) — Linux call sites should invoke it directly once the
@@ -944,11 +944,11 @@ fn binary_exists_on_path(bin: &str) -> bool {
     std::env::split_paths(&path).any(|dir| dir.join(bin).is_file())
 }
 
-/// Probe for a terminal emulator and launch `claude` inside it, logging
+/// Probe for a terminal emulator and launch the provider CLI `cmd` inside it, logging
 /// which one was picked (or that none was found) so a user report of
 /// "nothing happened" is diagnosable. Not wired into the `Platform` trait —
 /// see the module doc at the top of this file.
-fn launch_claude_in_terminal() -> Result<()> {
+fn launch_in_terminal(cmd: &str) -> Result<()> {
     let env_terminal = std::env::var("TERMINAL").ok();
     let Some(term) = find_terminal_with(env_terminal.as_deref(), binary_exists_on_path) else {
         bail!(
@@ -956,11 +956,11 @@ fn launch_claude_in_terminal() -> Result<()> {
              xfce4-terminal, kitty, alacritty, xterm) — install one or set $TERMINAL"
         );
     };
-    crate::logging::log(&format!("linux: launching claude via terminal `{term}`"));
+    crate::logging::log(&format!("linux: launching {cmd} via terminal `{term}`"));
     Command::new(&term)
-        .args(["-e", "claude"])
+        .args(["-e", cmd])
         .spawn()
-        .with_context(|| format!("spawning `{term} -e claude`"))?;
+        .with_context(|| format!("spawning `{term} -e {cmd}`"))?;
     Ok(())
 }
 

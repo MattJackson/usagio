@@ -3,14 +3,10 @@
 use anyhow::{bail, Result};
 
 use crate::credentials::{self, StateGuard};
-use crate::providers::CLAUDE_SLUG;
 use crate::store::State;
 
-/// Remove a captured account from a non-Claude provider's state v2 slot
-/// (`State::providers[slug]`). Mirrors `remove_account` below for Claude —
-/// added alongside state v2 so the "Remove…" row that now appears for a
-/// provider whose accounts render in the menu (state v2 makes that possible
-/// for the first time) doesn't dead-end.
+/// Remove a captured account from `slug` (CLI `rm` and the menu bar). Clears
+/// the provider's active selection when it pointed at the account.
 pub(crate) fn remove_provider_account_generic(slug: &str, key: &str) -> Result<()> {
     with_state_lock(|_| {
         let mut state = State::load()?;
@@ -21,29 +17,9 @@ pub(crate) fn remove_provider_account_generic(slug: &str, key: &str) -> Result<(
     })
 }
 
-/// Remove an account by email (used by the CLI `rm` and the menu bar).
-pub(crate) fn remove_account(email: &str) -> Result<()> {
-    with_state_lock(|_| {
-        let mut state = State::load()?;
-        state.remove(email);
-        if state
-            .active
-            .as_deref()
-            .is_some_and(|a| a.eq_ignore_ascii_case(email))
-        {
-            state.active = None;
-        }
-        state.save()
-    })
-}
-
 /// The key of `slug`'s active account, if any.
 pub(crate) fn provider_active(state: &State, slug: &str) -> Option<String> {
-    if slug == CLAUDE_SLUG {
-        state.active.clone()
-    } else {
-        state.provider_accounts(slug).and_then(|p| p.active.clone())
-    }
+    state.active_key(slug).map(String::from)
 }
 
 // ---------------------------------------------------------------------------

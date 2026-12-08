@@ -394,16 +394,16 @@ fn t24_drain_gain_rule_supersedes_5pt() {
             now,
             "act",
             vec![
-                acct("act", 10.0, 99.0, now - Duration::seconds(20)),
+                acct("act", 10.0, 98.0, now - Duration::seconds(20)),
                 acct("cand", 10.0, cand_w, now - Duration::seconds(20)),
             ],
         )
     };
-    let d = decide(&mk(98.0));
-    assert!(switched(&d).is_none(), "98: 4 min of hard runway < 5");
+    let d = decide(&mk(97.0));
+    assert!(switched(&d).is_none(), "97: 4 min of hard runway < 5");
     assert_eq!(d.reason, Reason::Draining);
-    let d = decide(&mk(95.0));
-    assert_eq!(switched(&d), Some(("cand", Kind::Drain)), "95: 16 min ≥ 5");
+    let d = decide(&mk(94.0));
+    assert_eq!(switched(&d), Some(("cand", Kind::Drain)), "94: 16 min ≥ 5");
     let d = decide(&mk(90.0));
     assert_eq!(switched(&d), Some(("cand", Kind::Trigger)), "90: Ready");
 }
@@ -411,14 +411,15 @@ fn t24_drain_gain_rule_supersedes_5pt() {
 // --- blocker scenarios from the review --------------------------------------
 
 #[test]
-fn t5_b1_two_at_real_99_no_pingpong() {
+fn t5_b1_two_at_real_98_no_pingpong() {
+    // Both drain-eligible (98) but neither blocked (99): no swap between them.
     let now = at(17, 25, 40);
     let mut s = snap(
         now,
         "dev4",
         vec![
-            acct("dev4", 43.0, 99.0, at(17, 25, 29)),
-            acct("devB", 30.0, 99.0, at(17, 25, 0)),
+            acct("dev4", 43.0, 98.0, at(17, 25, 29)),
+            acct("devB", 30.0, 98.0, at(17, 25, 0)),
         ],
     );
     let d = decide(&s);
@@ -640,7 +641,7 @@ fn t14_b9_pick_leaves_only_on_real_reading() {
 }
 
 #[test]
-fn t15_b9_held_pick_leaves_at_real_99_5() {
+fn t15_b9_held_pick_leaves_at_real_99() {
     let now = at(12, 0, 0);
     let mut s = snap(
         now,
@@ -654,7 +655,7 @@ fn t15_b9_held_pick_leaves_at_real_99_5() {
     let d = decide(&s);
     assert!(assessed(&s, "dev4").max_est() > 99.0);
     assert_eq!(d.reason, Reason::ManualHold, "est 99.2: {d:?}");
-    s.accounts[0] = acct("dev4", 20.0, 99.5, now);
+    s.accounts[0] = acct("dev4", 20.0, 99.0, now);
     let d = decide(&s);
     assert_eq!(switched(&d), Some(("dev8", Kind::Serve)), "{d:?}");
 }
@@ -882,7 +883,7 @@ fn t32_r3b1_token_adoption_is_not_an_active_change() {
             ..Default::default()
         },
     );
-    st.active = Some("a".to_string());
+    st.provider_accounts_mut("claude").active = Some("a".to_string());
     st.manual_picks
         .insert("claude".to_string(), "a".to_string());
     let before = st.swap_memory["claude"].clone();
@@ -1059,6 +1060,54 @@ fn t35_r2m4_budget_storm_guard() {
 }
 
 #[test]
+fn urgent_verification_read_passes_the_per_minute_cap_only() {
+    let t0 = at(12, 0, 0).timestamp();
+    // The per-minute cap is full (active + two verification reads).
+    let mut b = Budget::default();
+    b.note_request(t0);
+    b.record_read("a", t0, false);
+    b.record_read("b", t0, false);
+    assert_eq!(b.requests_last_minute(t0 + 1), PROVIDER_REQ_PER_MIN);
+    // A verification read: deferred unless urgent.
+    assert_eq!(
+        b.allow_with("c", t0 + 1, false, false, 0, false),
+        Err(Defer::PerMinute)
+    );
+    assert_eq!(b.allow("c", t0 + 1, false, false, 0), Err(Defer::PerMinute));
+    assert!(b.allow_with("c", t0 + 1, false, false, 0, true).is_ok());
+    // The active read keeps the cap either way.
+    for urgent in [false, true] {
+        assert_eq!(
+            b.allow_with("act", t0 + 1, true, false, 0, urgent),
+            Err(Defer::PerMinute),
+            "urgent {urgent}"
+        );
+    }
+    // Urgent still keeps the per-cycle, per-account, hourly and storm caps.
+    assert_eq!(
+        b.allow_with("c", t0 + 1, false, false, MAX_VERIFY_FETCHES, true),
+        Err(Defer::PerCycle)
+    );
+    assert_eq!(
+        b.allow_with("a", t0 + 1, false, false, 0, true),
+        Err(Defer::PerAccount)
+    );
+    let mut h = Budget::default();
+    for i in 0..VERIFY_PER_HOUR as i64 {
+        h.record_read(&format!("k{i}"), t0 - 3000 + i * 150, false);
+    }
+    assert_eq!(
+        h.allow_with("y", t0, false, false, 0, true),
+        Err(Defer::PerHour)
+    );
+    b.note_429(t0);
+    assert_eq!(
+        b.allow_with("c", t0 + 1, false, false, 0, true),
+        Err(Defer::StormGuard)
+    );
+}
+
+#[test]
 fn t36_r2b2_dev8_1752_skip_to_100_with_pick() {
     let others = |now: DateTime<Utc>| {
         let _ = now;
@@ -1198,13 +1247,13 @@ fn a_429_near_the_trigger_moves_nobody() {
 fn banded_account_that_resets_soonest_is_used_in_drain_mode() {
     // Flip of `reactive_swap_drains_a_banded_account_that_resets_soonest`: a
     // banded account (too close to the trigger to be Ready) is used by the
-    // drain exit once the active account reads 99.
+    // drain exit once the active account reads 98.
     let now = at(12, 0, 0);
     let s = snap(
         now,
         "act",
         vec![
-            acct("act", 20.0, 99.0, now - Duration::seconds(30)),
+            acct("act", 20.0, 98.0, now - Duration::seconds(30)),
             acct("banded", 20.0, 93.0, now - Duration::seconds(30))
                 .wreset(Some(now + Duration::hours(3))),
         ],
@@ -1267,7 +1316,7 @@ fn a_post_leave_reading_allows_returning() {
 }
 
 #[test]
-fn hold_lets_go_exactly_at_99_5_on_a_real_reading() {
+fn hold_lets_go_exactly_at_99_on_a_real_reading() {
     let now = at(12, 0, 0);
     let mk = |w: f64| {
         let mut s = snap(
@@ -1281,8 +1330,9 @@ fn hold_lets_go_exactly_at_99_5_on_a_real_reading() {
         s.manual = pick("held", now - Duration::hours(1), Tier::Draining);
         s
     };
-    assert_eq!(decide(&mk(99.4)).reason, Reason::ManualHold);
-    assert_eq!(switched(&decide(&mk(99.5))), Some(("tgt", Kind::Serve)));
+    assert_eq!(decide(&mk(98.0)).reason, Reason::ManualHold);
+    assert_eq!(decide(&mk(98.9)).reason, Reason::ManualHold);
+    assert_eq!(switched(&decide(&mk(99.0))), Some(("tgt", Kind::Serve)));
 }
 
 #[test]
@@ -1357,7 +1407,7 @@ fn serve_and_drain_latches_bound_churn() {
         now,
         "act",
         vec![
-            acct("act", 20.0, 99.0, now - Duration::seconds(20)),
+            acct("act", 20.0, 98.0, now - Duration::seconds(20)),
             acct("prev", 10.0, 94.0, now - Duration::seconds(20)),
         ],
     );
@@ -1755,10 +1805,8 @@ fn stale_stuck_decision_never_touches_the_new_actives_memory() {
 #[test]
 fn a_pick_set_after_the_cycle_began_is_detected() {
     use crate::store::State;
-    let before = State {
-        active: Some("a@x.io".to_string()),
-        ..Default::default()
-    };
+    let mut before = State::default();
+    before.provider_accounts_mut("claude").active = Some("a@x.io".to_string());
     let mut after = before.clone();
     assert!(!super::shell::pick_changed(&before, &after, "claude"));
     after.set_manual_pick("claude", Some("a@x.io"));
@@ -2006,13 +2054,13 @@ fn r3_binding_time_to_block_is_none_for_a_non_binding_window() {
 
 #[test]
 fn r3_trigger_latch_keys_on_the_binding_window_not_a_resetting_one() {
-    // Session 97 resets in 1 min (non-binding); weekly 96 binds and drives
+    // Session 96 resets in 1 min (non-binding: ~1.6 min to 98); weekly 96 binds and drives
     // the leave: the latch must last until the weekly reset.
     let now = at(12, 0, 0);
     let s = snap(
         now,
         "act",
-        vec![acct("act", 97.0, 96.0, now - Duration::seconds(20))
+        vec![acct("act", 96.0, 96.0, now - Duration::seconds(20))
             .sreset(Some(now + Duration::minutes(1)))],
     );
     let a = assessed(&s, "act");
@@ -2128,10 +2176,8 @@ fn ready_serve_ranks_an_unknown_weekly_reset_after_a_known_one() {
 #[test]
 fn a_hold_or_a_cleared_or_moved_pick_after_the_cycle_began_is_detected() {
     use crate::store::State;
-    let mut before = State {
-        active: Some("a@x.io".to_string()),
-        ..Default::default()
-    };
+    let mut before = State::default();
+    before.provider_accounts_mut("claude").active = Some("a@x.io".to_string());
     before.set_manual_pick("claude", Some("a@x.io"));
     // A hold added with the pick unchanged.
     let mut held = before.clone();

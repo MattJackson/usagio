@@ -29,6 +29,7 @@
 //! ownership belongs to Codex and is distinct from credential identity.
 
 mod client;
+pub(crate) mod context;
 pub(crate) mod oauth;
 
 use std::path::PathBuf;
@@ -382,6 +383,14 @@ const WATCHED_FIELDS: &[&str] = &[
 ];
 
 impl Provider for CodexProvider {
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/codex.png").as_slice())
+    }
+
+    fn context_source(&self) -> Option<&dyn crate::providers::ContextSource> {
+        Some(self)
+    }
+
     fn provider_id(&self) -> &'static str {
         "codex"
     }
@@ -676,8 +685,12 @@ impl UsageSource for CodexProvider {
     /// Like the Codex client, name the ChatGPT workspace the token is for
     /// (`ChatGPT-Account-Id`, from `tokens.account_id`): one login can belong
     /// to several workspaces, each with its own limits.
-    fn fetch_account_usage(&self, access_token: &str, secret_blob: &str) -> PResult<UsageSnapshot> {
-        let account_id = parse_codex_blob(secret_blob)
+    fn fetch_account_usage(
+        &self,
+        access_token: &str,
+        account: &crate::store::ProviderAccount,
+    ) -> PResult<UsageSnapshot> {
+        let account_id = parse_codex_blob(&account.secret_blob)
             .ok()
             .and_then(|parsed| blob_account_id(&parsed));
         fetch_usage_as(access_token, account_id.as_deref())
@@ -738,25 +751,6 @@ impl ActiveSlot for CodexProvider {
         ensure_file_backend(&path)?;
         write_auth_json_atomically(&path, blob)?;
         Ok(())
-    }
-
-    /// An inactive rotation must never overwrite a different live login.
-    fn mirror_rotated_token(&self, blob: &str) -> PResult<()> {
-        let incoming = self
-            .identify_credential(blob)
-            .ok_or(ProviderError::NotLoggedIn)?;
-        let current = self
-            .capture_current_login()?
-            .ok_or(ProviderError::NotLoggedIn)?;
-        if !self
-            .account_identifier(&current.identity)
-            .eq_ignore_ascii_case(&incoming.key)
-        {
-            return Err(ProviderError::Other(
-                "active Codex identity changed; rotation was not mirrored".into(),
-            ));
-        }
-        self.write_active_account(blob, &current.identity)
     }
 }
 
@@ -1615,7 +1609,6 @@ mod tests {
             CodexProvider
                 .write_active_account(&a, &captured.identity)
                 .unwrap();
-            assert!(CodexProvider.mirror_rotated_token(&b).is_err());
             assert_eq!(
                 std::fs::read_to_string(dir.path().join("auth.json")).unwrap(),
                 a
@@ -1623,27 +1616,6 @@ mod tests {
             assert!(CodexProvider
                 .absorb_credential(&AccountKey::new("codex", "a@example.com"), &b)
                 .is_err());
-        });
-    }
-
-    #[test]
-    fn mirror_rotated_token_writes_the_blob_where_the_vendor_reads_it() {
-        // `mirror_rotated_token` logs via `logging::log`, which resolves
-        // `store::config_dir()` — that panics in tests without a
-        // `HOME_OVERRIDE` installed (see the tripwire in `store::config_dir`).
-        // Unrelated to `$CODEX_HOME` below; just satisfies that tripwire.
-        let _cfg = crate::store::ScopedConfigDir::new();
-        let p = CodexProvider;
-        let dir = tempfile::tempdir().unwrap();
-        let codex_home = dir.path().join("codex-home");
-        crate::env_lock::scoped_env_var("CODEX_HOME", Some(codex_home.to_str().unwrap()), || {
-            let blob = make_blob("rotated@example.com", Utc::now().timestamp() + 3600);
-            let captured = capture_blob(blob.clone()).unwrap();
-            p.write_active_account(&blob, &captured.identity).unwrap();
-            p.mirror_rotated_token(&blob).unwrap();
-            let auth_path = codex_home.join("auth.json");
-            let on_disk = std::fs::read_to_string(&auth_path).unwrap();
-            assert_eq!(on_disk, blob);
         });
     }
 
@@ -2016,7 +1988,13 @@ mod tests {
         })
         .to_string();
         crate::endpoints::set_test_override(crate::endpoints::Endpoint::CodexUsage, Some(&url));
-        let result = CodexProvider.fetch_account_usage("at", &blob);
+        let account = crate::store::ProviderAccount {
+            key: "u@e.com#ws-1".into(),
+            secret_blob: blob,
+            access_token: "at".into(),
+            ..Default::default()
+        };
+        let result = CodexProvider.fetch_account_usage("at", &account);
         crate::endpoints::set_test_override(crate::endpoints::Endpoint::CodexUsage, None);
         result.unwrap();
         let headers = server.join().unwrap();
@@ -2110,6 +2088,7 @@ mod tests {
                     needs_relogin: false,
                     no_subscription: false,
                     plan: None,
+                    ..Default::default()
                 },
             );
             st.save()
@@ -2151,6 +2130,7 @@ mod tests {
                     needs_relogin: true,
                     no_subscription: false,
                     plan: None,
+                    ..Default::default()
                 },
             );
             st.save()
@@ -2234,6 +2214,7 @@ mod tests {
                     needs_relogin: false,
                     no_subscription: false,
                     plan: None,
+                    ..Default::default()
                 },
             );
             st.save()
@@ -2440,5 +2421,18 @@ mod tests {
                 Some("a@example.com")
             );
         });
+    }
+}
+
+impl crate::providers::ContextSource for CodexProvider {
+    fn collect_context(
+        &self,
+        project: Option<&std::path::Path>,
+    ) -> Result<Vec<crate::context_ledger::LedgerItem>, crate::context_ledger::LedgerError> {
+        context::collect(project)
+    }
+
+    fn input_usd_per_million(&self) -> f64 {
+        5.0 // ballpark; not tied to one model
     }
 }

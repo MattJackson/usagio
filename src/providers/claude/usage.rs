@@ -175,38 +175,48 @@ fn scope_name(scope: &serde_json::Value) -> Option<String> {
 /// scope is skipped when `seven_day_opus` already carries it (it has its own
 /// fixed window).
 fn scoped_limits(u: &Usage) -> Vec<UsageWindow> {
-    let has_opus_window = u
+    // The dedicated `seven_day_opus` window is reported as the "Opus" scoped
+    // limit; a `limits[]` entry for the same scope is then a duplicate.
+    let opus = u
         .seven_day_opus
         .as_ref()
-        .is_some_and(|w| w.utilization.is_some());
-    let limits = u.limits.as_ref().and_then(|l| l.as_array());
-    limits
-        .into_iter()
-        .flatten()
-        .filter_map(|l| {
-            let kind = l.get("kind").and_then(|x| x.as_str()).unwrap_or("");
-            let group = l.get("group").and_then(|x| x.as_str()).unwrap_or("");
-            if kind != "weekly_scoped" && !(group == "weekly" && kind.ends_with("_scoped")) {
-                return None;
-            }
-            let percent = l.get("percent")?.as_f64()?;
-            let name = scope_name(l.get("scope")?)?;
-            if has_opus_window && name.eq_ignore_ascii_case("opus") {
-                return None;
-            }
-            let resets_at = l
-                .get("resets_at")
-                .and_then(|x| x.as_str())
+        .filter(|w| w.utilization.is_some())
+        .map(|w| UsageWindow {
+            id: "scoped:opus".to_string(),
+            label: "Opus 7d".to_string(),
+            utilization: w.utilization,
+            resets_at: w
+                .resets_at
+                .as_deref()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|d| d.with_timezone(&chrono::Utc));
-            Some(UsageWindow {
-                id: format!("scoped:{}", name.to_ascii_lowercase()),
-                label: format!("{name} 7d"),
-                utilization: Some(percent),
-                resets_at,
-            })
+                .map(|d| d.with_timezone(&chrono::Utc)),
+        });
+    let has_opus_window = opus.is_some();
+    let limits = u.limits.as_ref().and_then(|l| l.as_array());
+    let rest = limits.into_iter().flatten().filter_map(|l| {
+        let kind = l.get("kind").and_then(|x| x.as_str()).unwrap_or("");
+        let group = l.get("group").and_then(|x| x.as_str()).unwrap_or("");
+        if kind != "weekly_scoped" && !(group == "weekly" && kind.ends_with("_scoped")) {
+            return None;
+        }
+        let percent = l.get("percent")?.as_f64()?;
+        let name = scope_name(l.get("scope")?)?;
+        if has_opus_window && name.eq_ignore_ascii_case("opus") {
+            return None;
+        }
+        let resets_at = l
+            .get("resets_at")
+            .and_then(|x| x.as_str())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&chrono::Utc));
+        Some(UsageWindow {
+            id: format!("scoped:{}", name.to_ascii_lowercase()),
+            label: format!("{name} 7d"),
+            utilization: Some(percent),
+            resets_at,
         })
-        .collect()
+    });
+    opus.into_iter().chain(rest).collect()
 }
 
 /// The `cedar_ember` reset grants on this account, read leniently. A grant is
@@ -334,19 +344,90 @@ pub(crate) fn fetch(access_token: &str) -> std::result::Result<Usage, FetchError
     }
 }
 
-/// What the reset-claim endpoint reported. The happy path is `Reset`; the rest
-/// are benign "nothing happened" states the UI surfaces verbatim so the user
-/// knows why a click did nothing (e.g. the grant was already spent, or the
-/// account isn't actually at a limit yet).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ClaimOutcome {
-    /// The reset was applied; `cleared` lists the limit keys the server says
-    /// it cleared (e.g. `five_hour`), empty when it doesn't say.
-    Reset { cleared: Vec<String> },
-    /// A non-success outcome the server named (`already_used`, `not_limited`,
-    /// `cooldown`, `ineligible`, `unavailable`, or anything new).
-    NoChange(String),
+/// One window from the probe's response headers: percent used and reset.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ProbeWindow {
+    pub(crate) pct: f64,
+    pub(crate) resets_at: Option<chrono::DateTime<chrono::Utc>>,
 }
+
+/// The 5h / 7d windows read from a probe's response headers.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Probe {
+    pub(crate) five_hour: Option<ProbeWindow>,
+    pub(crate) seven_day: Option<ProbeWindow>,
+}
+
+/// Read the usage windows without `/api/oauth/usage`: send the cheapest
+/// model a one-token request and read the `anthropic-ratelimit-unified-*`
+/// headers every Messages response carries. A different endpoint, so the
+/// usage endpoint's 429s don't touch it, and it costs no output tokens.
+/// (Error responses carry no usage headers, so it has to be a valid request;
+/// prompt caching only starts at 1,000+ tokens, so it can't be cheaper.)
+pub(crate) fn probe(access_token: &str) -> std::result::Result<Probe, FetchError> {
+    let Some(url) = crate::endpoints::mocked_url(crate::endpoints::Endpoint::ClaudeMessages) else {
+        return Err(FetchError::Other("probe disabled in tests".into()));
+    };
+    let body = serde_json::json!({
+        "model": config::PROBE_MODEL,
+        // Zero output tokens: the API still answers 200 with the headers,
+        // so the whole cost is ~33 input tokens of the cheapest model.
+        "max_tokens": 0,
+        "system": config::PROBE_SYSTEM,
+        "messages": [{"role": "user", "content": "."}],
+    });
+    let resp = super::http_agent()
+        .post(&url)
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .set("anthropic-beta", config::OAUTH_BETA)
+        .set("anthropic-version", "2023-06-01")
+        .set("User-Agent", config::CLI_USER_AGENT)
+        .set("Content-Type", "application/json")
+        .send_json(body);
+    let r = match resp {
+        Ok(r) => r,
+        // An account at its limit answers 429 but still sends the headers.
+        Err(ureq::Error::Status(429, r)) => r,
+        Err(ureq::Error::Status(401, _)) => return Err(FetchError::Auth),
+        Err(ureq::Error::Status(403, _)) => return Err(FetchError::Forbidden),
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(FetchError::Other(format!("probe returned HTTP {code}")))
+        }
+        Err(e) => return Err(FetchError::Transient(e.to_string())),
+    };
+    let probe = parse_probe_headers(&|name| r.header(name).map(str::to_string));
+    if probe.five_hour.is_none() && probe.seven_day.is_none() {
+        return Err(FetchError::Other(
+            "probe response carried no usage headers".into(),
+        ));
+    }
+    Ok(probe)
+}
+
+/// Parse the unified rate-limit headers (`header(name)` looks one up).
+/// Utilization is a 0–1 fraction; a window whose status is `rejected` is
+/// used up whatever its utilization says.
+pub(crate) fn parse_probe_headers(header: &dyn Fn(&str) -> Option<String>) -> Probe {
+    let window = |w: &str| -> Option<ProbeWindow> {
+        let get = |k: &str| header(&format!("anthropic-ratelimit-unified-{w}-{k}"));
+        let util = get("utilization")?.trim().parse::<f64>().ok()?;
+        let mut pct = (util * 100.0).clamp(0.0, 100.0);
+        if get("status").is_some_and(|s| s.trim() == "rejected") {
+            pct = 100.0;
+        }
+        let resets_at = get("reset")
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .and_then(|t| chrono::DateTime::from_timestamp(t, 0));
+        Some(ProbeWindow { pct, resets_at })
+    };
+    Probe {
+        five_hour: window("5h"),
+        seven_day: window("7d"),
+    }
+}
+
+// What the reset-claim endpoint reported: the shared `ClaimOutcome`.
+pub(crate) use crate::providers::trait_def::ClaimOutcome;
 
 impl ClaimOutcome {
     /// Read a claim response. The live endpoint answers

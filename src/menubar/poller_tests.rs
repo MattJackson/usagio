@@ -1,8 +1,8 @@
 use super::*;
 use crate::menubar::actions::handle_click;
 use crate::menubar::test_support::{
-    next_mtime_tag, restore_test_acct, save_state_with_mtime, with_now, POLL_LOCK, REFRESH_LOCK,
-    SNAPSHOT_LOCK,
+    next_mtime_tag, push_claude, restore_test_acct, save_state_with_mtime, with_now, POLL_LOCK,
+    REFRESH_LOCK, SNAPSHOT_LOCK,
 };
 use crate::providers::CLAUDE_SLUG;
 use crate::store::State;
@@ -68,8 +68,6 @@ fn cached(
         weekly_pct: Some(weekly),
         session_reset: Some(session_reset.to_string()),
         weekly_reset: Some(weekly_reset.to_string()),
-        opus_pct: None,
-        opus_reset: None,
         fetched_at: 0,
         reported: Default::default(),
     }
@@ -104,7 +102,7 @@ fn next_reset_wake_is_the_soonest_future_reset_plus_the_settle_margin() {
         let mut a = restore_test_acct("a@x.com");
         a.cached_usage = Some(cached(10.0, 10.0, &at(session), &at(weekly)));
         let mut st = State::default();
-        st.accounts.push(a);
+        push_claude(&mut st, a);
         st
     };
 

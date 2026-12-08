@@ -1,37 +1,60 @@
 use super::*;
-use crate::lifecycle::{refresh_provider_active_account, ActiveRefreshOutcome};
+use crate::lifecycle::refresh_provider_active_account;
 use crate::providers::trait_def::LoginFlow;
 use crate::providers::trait_def::TokenGrant;
 use crate::providers::{Provider, CLAUDE_SLUG};
-use crate::rows::claude_plan_label;
-use crate::store::{Account, CachedUsage, State};
-use crate::test_support::locked_active_refresh_cas;
+use crate::store::{CachedUsage, State};
 use crate::test_support::{
-    acct_with_cache, claude_account, codex_account, codex_auth_json, codex_login_response,
-    hit_count, mock_claude_blob, prime_active_slot, spawn_mock_token_server,
-    spawn_mock_usage_server, with_claude_home, MockActiveSlotProvider,
+    acct_with_cache, claude_account_with_identity, codex_account, codex_auth_json,
+    codex_login_response, hit_count, mock_claude_blob, prime_active_account,
+    spawn_mock_token_server, spawn_mock_usage_server, with_claude_home, MockActiveSlotProvider,
 };
 use crate::{lifecycle, providers, store};
 
 #[test]
-fn merged_cached_usage_prefers_existing_snapshot() {
+fn account_from_login_keeps_the_existing_usage_snapshot() {
     let existing = acct_with_cache(Some(CachedUsage {
         session_pct: Some(42.0),
         weekly_pct: Some(61.0),
         session_reset: None,
         weekly_reset: None,
-        opus_pct: None,
-        opus_reset: None,
         fetched_at: 123,
         ..Default::default()
     }));
-    let merged = merged_cached_usage(Some(&existing));
-    assert_eq!(merged.unwrap().session_pct, Some(42.0));
+    let provider = providers::claude::new();
+    let acct = account_from_login(
+        provider.as_ref(),
+        existing.key.clone(),
+        renewed_capture(&existing.key, "new-at", 5),
+        Some(&existing),
+    );
+    assert_eq!(acct.cached_usage.unwrap().session_pct, Some(42.0));
 }
 
 #[test]
-fn merged_cached_usage_none_for_new_account() {
-    assert!(merged_cached_usage(None).is_none());
+fn account_from_login_has_no_usage_for_a_new_account() {
+    let provider = providers::claude::new();
+    let acct = account_from_login(
+        provider.as_ref(),
+        "t@e.com".into(),
+        renewed_capture("t@e.com", "new-at", 5),
+        None,
+    );
+    assert!(acct.cached_usage.is_none());
+}
+
+/// The number of captured Claude accounts.
+fn claude_count(st: &State) -> usize {
+    st.provider_accounts(CLAUDE_SLUG)
+        .map_or(0, |p| p.accounts.len())
+}
+
+/// Put `email`'s Claude login (credential + `~/.claude.json` identity with
+/// `userID` "user-1", as `with_claude_home` writes it) into the live slot.
+fn prime_claude_login(email: &str) {
+    let mut acct = claude_account_with_identity(email, 3_600_000);
+    acct.identity_native_blob["userID"] = "user-1".into();
+    prime_active_account(&acct);
 }
 
 #[test]
@@ -168,25 +191,26 @@ fn refresh_provider_active_account_codex_adopts_cli_rotation_without_posting() {
 )]
 fn capturing_the_claude_login_stores_it_as_the_active_account() {
     with_claude_home("cap@e.com", |_| {
-        let blob = claude_account("cap@e.com", 3_600_000).keychain_blob;
-        prime_active_slot(&blob);
-        let (email, existed) = capture_current().unwrap();
+        prime_claude_login("cap@e.com");
+        let (email, existed) = capture_current_generic(CLAUDE_SLUG).unwrap();
         assert_eq!(email, "cap@e.com");
         assert!(!existed);
         let st = State::load().unwrap();
-        assert_eq!(st.active.as_deref(), Some("cap@e.com"));
-        let a = st.find("cap@e.com").unwrap();
+        assert_eq!(st.active_key(CLAUDE_SLUG), Some("cap@e.com"));
+        let a = st.find_provider_account(CLAUDE_SLUG, "cap@e.com").unwrap();
         assert_eq!(a.access_token, "at-cap@e.com");
-        assert!(a.oauth_account.is_some(), "the identity travels with it");
-        assert_eq!(a.user_id.as_deref(), Some("user-1"));
+        assert!(
+            a.identity_native_blob["oauthAccount"].is_object(),
+            "the identity travels with it"
+        );
+        assert_eq!(a.identity_native_blob["userID"], "user-1");
         // Capturing again refreshes rather than duplicating.
-        let (_, existed) = capture_current().unwrap();
+        let (_, existed) = capture_current_generic(CLAUDE_SLUG).unwrap();
         assert!(existed);
-        assert_eq!(State::load().unwrap().accounts.len(), 1);
+        assert_eq!(claude_count(&State::load().unwrap()), 1);
         // The CLI entry point does the same for Claude with no argument.
         cmd_capture(&[]).unwrap();
-        assert_eq!(State::load().unwrap().accounts.len(), 1);
-        assert!(!State::load().unwrap().providers.contains_key("claude"));
+        assert_eq!(claude_count(&State::load().unwrap()), 1);
     });
 }
 
@@ -197,8 +221,7 @@ fn capturing_the_claude_login_stores_it_as_the_active_account() {
 )]
 fn capture_refuses_a_token_whose_profile_email_differs_from_claude_json() {
     with_claude_home("json@e.com", |_| {
-        let blob = claude_account("json@e.com", 3_600_000).keychain_blob;
-        prime_active_slot(&blob);
+        prime_claude_login("json@e.com");
         let (url, _) = crate::test_support::spawn_mock_usage_server(
             200,
             r#"{"account":{"email":"someone-else@e.com"}}"#.into(),
@@ -207,11 +230,11 @@ fn capture_refuses_a_token_whose_profile_email_differs_from_claude_json() {
             crate::endpoints::Endpoint::ClaudeProfile,
             Some(&format!("{url}/api/oauth/profile")),
         );
-        let res = capture_current();
+        let res = capture_current_generic(CLAUDE_SLUG);
         crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeProfile, None);
         let err = res.expect_err("mismatched identity must not be captured");
         assert!(format!("{err:#}").contains("someone-else@e.com"), "{err:#}");
-        assert!(State::load().unwrap().accounts.is_empty());
+        assert_eq!(claude_count(&State::load().unwrap()), 0);
     });
 }
 
@@ -231,7 +254,7 @@ fn the_capture_command_routes_other_providers_to_their_own_slot() {
             "{}",
             acct.expires_at
         );
-        assert!(st.accounts.is_empty());
+        assert_eq!(claude_count(&st), 0);
         assert!(cmd_capture(&["nope".to_string()]).is_err());
     });
 }
@@ -292,24 +315,30 @@ fn renewed_capture(
 fn persist_login_renews_an_existing_claude_account_without_switching() {
     use crate::store::ScopedConfigDir;
     let _g = ScopedConfigDir::new();
-    let mut old = Account::from_keychain_blob(
-        &serde_json::json!({ "claudeAiOauth": {
+    // The stored record predates the account uuid; the renewal fills it in
+    // (a stored uuid that differs from the login's is a different account).
+    let old = store::ProviderAccount {
+        key: "dev@example.com".into(),
+        secret_blob: serde_json::json!({ "claudeAiOauth": {
             "accessToken": "old-at", "refreshToken": "old-rt", "expiresAt": 1, "clientId": "kept",
         }})
         .to_string(),
-    )
-    .unwrap();
-    old.email = Some("dev@example.com".into());
-    old.needs_relogin = true;
-    old.oauth_account =
-        Some(serde_json::json!({ "emailAddress": "dev@example.com", "accountUuid": "original" }));
-    let mut other = old.clone();
-    other.email = Some("other@example.com".into());
-    let st = State {
-        accounts: vec![old, other],
-        active: Some("other@example.com".into()),
+        access_token: "old-at".into(),
+        refresh_token: "old-rt".into(),
+        identity_email: Some("dev@example.com".into()),
+        identity_native_blob: serde_json::json!({ "oauthAccount": {
+            "emailAddress": "dev@example.com", "planDisplayName": "Pro",
+        }}),
+        needs_relogin: true,
         ..Default::default()
     };
+    let mut other = old.clone();
+    other.key = "other@example.com".into();
+    other.identity_email = Some("other@example.com".into());
+    let mut st = State::default();
+    st.upsert_provider_account(CLAUDE_SLUG, old);
+    st.upsert_provider_account(CLAUDE_SLUG, other);
+    st.provider_accounts_mut(CLAUDE_SLUG).active = Some("other@example.com".into());
     st.save().unwrap();
 
     let provider = providers::claude::new();
@@ -325,25 +354,34 @@ fn persist_login_renews_an_existing_claude_account_without_switching() {
     assert_eq!(r.login_expires_at, Some(77));
     let st = State::load().unwrap();
     assert_eq!(
-        st.active.as_deref(),
+        st.active_key(CLAUDE_SLUG),
         Some("other@example.com"),
         "renew never switches"
     );
-    let a = st.find("dev@example.com").unwrap();
+    let a = st
+        .find_provider_account(CLAUDE_SLUG, "dev@example.com")
+        .unwrap();
     assert_eq!(a.access_token, "new-at");
     assert!(!a.needs_relogin);
-    assert_eq!(a.refresh_token_expires_at(), Some(77));
+    assert_eq!(
+        provider
+            .token_lifecycle()
+            .unwrap()
+            .login_expires_at_ms(&a.secret_blob),
+        Some(77)
+    );
     // Renewed identity metadata replaces the old snapshot along with the login.
     assert_eq!(
-        a.oauth_account.as_ref().unwrap()["accountUuid"],
+        a.identity_native_blob["oauthAccount"]["accountUuid"],
         "from-login"
     );
     assert_eq!(
-        a.oauth_account.as_ref().unwrap()["planDisplayName"],
+        a.identity_native_blob["oauthAccount"]["planDisplayName"],
         "Ultra"
     );
-    assert_eq!(claude_plan_label(a).as_deref(), Some("Ultra"));
-    assert!(a.keychain_blob.contains("\"clientId\":\"kept\""));
+    assert_eq!(provider.plan_label(a).as_deref(), Some("Ultra"));
+    // Fields Claude Code keeps in the credential survive a renewal.
+    assert!(a.secret_blob.contains("\"clientId\":\"kept\""));
 }
 
 #[test]
@@ -359,17 +397,21 @@ fn persist_login_adds_an_account_it_has_never_seen() {
     )
     .unwrap();
     let st = State::load().unwrap();
-    let a = st.find("new@example.com").expect("added");
+    let a = st
+        .find_provider_account(CLAUDE_SLUG, "new@example.com")
+        .expect("added");
     assert_eq!(
-        a.oauth_account.as_ref().unwrap()["accountUuid"],
+        a.identity_native_blob["oauthAccount"]["accountUuid"],
         "from-login"
     );
     assert_eq!(
-        a.login_store.as_deref(),
+        st.provider_accounts(CLAUDE_SLUG)
+            .unwrap()
+            .login_store("new@example.com"),
         Some("new:abc"),
         "renewals reuse that store"
     );
-    assert_eq!(st.active, None);
+    assert_eq!(st.active_key(CLAUDE_SLUG), None);
 }
 
 #[test]
@@ -705,15 +747,20 @@ impl crate::providers::ActiveSlot for FailingClaudeSlot {
 }
 
 #[test]
-fn failed_live_write_of_a_claude_renewal_sets_the_marker_the_poll_republishes() {
+fn failed_live_write_of_a_claude_renewal_stays_queued_for_the_poll_to_retry() {
     let _cfg = crate::store::ScopedConfigDir::new();
     let key = "active@example.com";
-    let old_blob = mock_claude_blob("old-at", "old-rt", 1_000);
-    let mut old = Account::from_keychain_blob(&old_blob).unwrap();
-    old.email = Some(key.into());
+    let old = store::ProviderAccount {
+        key: key.into(),
+        secret_blob: mock_claude_blob("old-at", "old-rt", 1_000),
+        access_token: "old-at".into(),
+        refresh_token: "old-rt".into(),
+        identity_email: Some(key.into()),
+        ..Default::default()
+    };
     let mut state = State::default();
-    state.upsert(old);
-    state.active = Some(key.into());
+    state.upsert_provider_account(CLAUDE_SLUG, old);
+    state.provider_accounts_mut(CLAUDE_SLUG).active = Some(key.into());
     state.save().unwrap();
 
     let new_blob = mock_claude_blob("new-at", "new-rt", 2_000);
@@ -731,30 +778,27 @@ fn failed_live_write_of_a_claude_renewal_sets_the_marker_the_poll_republishes() 
             expires_in_secs: 3_600,
         },
     };
-    let err = persist_login(&FailingClaudeSlot, captured, None).unwrap_err();
-    assert!(format!("{err}").contains("making it live failed"), "{err}");
+    let r = persist_login(&FailingClaudeSlot, captured, None).unwrap();
+    assert!(!r.made_live, "the live write failed");
 
+    // The renewal is saved as a queued renewal of the active account, so the
+    // poll's pending-switch retry republishes it over the old slot.
     let saved = State::load().unwrap();
-    let a = saved.find(key).unwrap();
-    assert_eq!(a.refresh_token, "new-rt", "the renewal was saved");
+    let pa = saved.provider_accounts(CLAUDE_SLUG).unwrap();
+    assert_eq!(pa.active.as_deref(), Some(key));
+    let pending = pa
+        .pending_switch
+        .as_ref()
+        .expect("the failed live write left nothing to retry");
+    assert_eq!(pending.key, key);
+    assert!(pending.renewal);
+    assert!(!pending.credentials_written);
     assert_eq!(
-        a.live_write_pending.as_deref(),
-        Some(crate::logging::token_fingerprint("new-rt").as_str()),
-        "the failed live write left no marker for the renewed grant"
+        pending
+            .renewed_account
+            .as_ref()
+            .map(|a| a.refresh_token.as_str()),
+        Some("new-rt"),
+        "the renewal was saved"
     );
-
-    // The next poll's CAS republishes the renewal over the old slot.
-    let slot = MockActiveSlotProvider::new(&old_blob);
-    let mut acct = a.clone();
-    let outcome = locked_active_refresh_cas(&slot, &mut acct);
-    assert!(
-        matches!(outcome, ActiveRefreshOutcome::Adopted),
-        "{outcome:?}"
-    );
-    assert_eq!(
-        acct.refresh_token, "new-rt",
-        "old slot adopted over renewal"
-    );
-    let live = Account::from_keychain_blob(&slot.slot.lock().unwrap().clone().unwrap()).unwrap();
-    assert_eq!(live.refresh_token, "new-rt");
 }

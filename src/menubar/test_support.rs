@@ -198,15 +198,21 @@ pub(super) fn acct_with_resets(
     a
 }
 
-/// Minimal restore-test account.
-pub(super) fn restore_test_acct(email: &str) -> crate::store::Account {
-    let blob = serde_json::json!({
-        "claudeAiOauth": { "accessToken": "at", "refreshToken": "rt", "expiresAt": 0 }
-    })
-    .to_string();
-    let mut a = crate::store::Account::from_keychain_blob(&blob).unwrap();
-    a.email = Some(email.to_string());
-    a
+/// Minimal restore-test account: a Claude login keyed by `email`.
+pub(super) fn restore_test_acct(email: &str) -> crate::store::ProviderAccount {
+    crate::store::ProviderAccount {
+        key: email.to_string(),
+        secret_blob: crate::test_support::mock_claude_blob("at", "rt", 0),
+        access_token: "at".into(),
+        refresh_token: "rt".into(),
+        identity_email: Some(email.to_string()),
+        ..Default::default()
+    }
+}
+
+/// Add `acct` to `st`'s Claude slot.
+pub(super) fn push_claude(st: &mut State, acct: crate::store::ProviderAccount) {
+    st.upsert_provider_account(CLAUDE_SLUG, acct);
 }
 
 // -----------------------------------------------------------------------

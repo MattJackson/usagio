@@ -25,7 +25,7 @@ fn append_history_records_only_accounts_with_a_reading() {
         row_full("other@e.com", 5.0, 6.0, reset),
         blank,
     ];
-    append_history(&rows, Some("active@e.com"));
+    append_history("claude", &rows, Some("active@e.com"));
     let events = history_events();
     assert_eq!(events.len(), 2);
     let active = events

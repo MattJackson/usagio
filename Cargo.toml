@@ -1,6 +1,6 @@
 [package]
 name = "usagio"
-version = "1.1.14"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Track usage / limits across every AI coding CLI you use, and switch between accounts."
@@ -34,6 +34,7 @@ default = [
     "fireworks",
     "synthetic",
     "vertex-ai",
+    "antigravity",
 ]
 # Opt in to real OpenAI tokenization (o200k_base BPE) for Context Ledger. Off by
 # default — the ~2MB tiktoken binary cost isn't worth it for a ±20% signal that
@@ -64,6 +65,7 @@ zai = []
 fireworks = []
 synthetic = []
 vertex-ai = []
+antigravity = []
 
 [dependencies]
 anyhow = "1"

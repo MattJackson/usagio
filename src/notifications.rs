@@ -5,9 +5,7 @@
 //! every poll, and so a genuine window reset re-arms the same thresholds for
 //! the next cycle. `fire` hands the formatted (summary, body) to notify-rust.
 //!
-//! The module is deliberately unopinionated about where `NotifState` lives —
-//! v1 hangs it off `store::Account` (see the `notif_state` field), a future
-//! phase can move it into the StateV2 per-account bucket instead. The pure
+//! `NotifState` lives on each `store::ProviderAccount`. The pure
 //! `evaluate` / `dedup_and_apply` split lets tests exercise the crossing
 //! algebra without any I/O; `fire` is the only function that touches DBus /
 //! NSUserNotification.
@@ -84,7 +82,7 @@ impl Default for NotificationConfig {
 }
 
 /// Persisted per-account bookkeeping used to dedup fires across ticks. Kept
-/// tiny (a `BTreeSet` and a `bool`) so hanging it off every `Account` in
+/// tiny (a `BTreeSet` and a `bool`) so hanging it off every account in
 /// state.json is cheap. `BTreeSet` (not `HashSet`) so JSON output is
 /// deterministic across saves — a state.json diff shouldn't churn on set
 /// iteration order.

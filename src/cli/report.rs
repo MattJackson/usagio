@@ -5,7 +5,6 @@ use chrono::Utc;
 
 use crate::display::bar;
 use crate::history::history_path;
-use crate::providers::CLAUDE_SLUG;
 use crate::store::State;
 
 #[derive(serde::Deserialize)]
@@ -21,19 +20,44 @@ struct Sample {
     pub(crate) weekly: Option<f64>,
     #[serde(default)]
     pub(crate) event: Option<String>,
-    /// Provider of a swap event (absent on older Claude-only events).
+    /// Provider of the sample or swap event (absent on rows written before
+    /// history covered more than one provider).
     #[serde(default)]
     pub(crate) provider: Option<String>,
 }
 
-/// Swap events `cmd_report` counts. Its usage samples are Claude-only
-/// (`watch_cycle`), so swaps of other providers stay out of its verdict.
-fn report_swap_count(samples: &[Sample]) -> usize {
+/// Swap events of the reported provider (`samples` is already filtered to it).
+fn report_swap_count(samples: &[&Sample]) -> usize {
     samples
         .iter()
         .filter(|s| s.event.as_deref() == Some("swap"))
-        .filter(|s| s.provider.as_deref().is_none_or(|p| p == CLAUDE_SLUG))
         .count()
+}
+
+/// The provider a history row belongs to. Rows written before history
+/// covered more than one provider carry none; they belong to `legacy` (the
+/// provider whose captured accounts own their account keys).
+fn sample_provider<'a>(s: &'a Sample, legacy: Option<&'a str>) -> Option<&'a str> {
+    s.provider.as_deref().or(legacy)
+}
+
+/// The provider that owns the provider-less rows: the one whose captured
+/// accounts include their account keys (unique match only).
+fn legacy_provider(samples: &[Sample], state: &State) -> Option<String> {
+    let mut owners = std::collections::BTreeSet::new();
+    for s in samples.iter().filter(|s| s.provider.is_none()) {
+        let Some(acct) = s.account.as_deref() else {
+            continue;
+        };
+        for (slug, pa) in &state.providers {
+            if pa.find(acct).is_some() {
+                owners.insert(slug.clone());
+            }
+        }
+    }
+    (owners.len() == 1)
+        .then(|| owners.into_iter().next())
+        .flatten()
 }
 
 /// Positive session-% deltas between consecutive SAME-account active samples —
@@ -78,17 +102,44 @@ pub(crate) fn cmd_report(args: &[String]) -> Result<()> {
         }
         Err(e) => return Err(anyhow!(e).context(format!("reading {}", path.display()))),
     };
-    let samples: Vec<Sample> = data
+    let all: Vec<Sample> = data
         .lines()
         .filter_map(|l| serde_json::from_str::<Sample>(l).ok())
+        .collect();
+    let state = State::load()?;
+    let legacy = legacy_provider(&all, &state);
+    // One provider per report: `--provider <slug>`, else the first registered
+    // provider with history.
+    let requested = args
+        .iter()
+        .position(|a| a == "--provider" || a == "-p")
+        .and_then(|i| args.get(i + 1))
+        .map(|s| s.to_ascii_lowercase());
+    let slug = match requested {
+        Some(s) => s,
+        None => crate::providers::all()
+            .iter()
+            .map(|p| p.provider_id())
+            .find(|slug| {
+                all.iter()
+                    .any(|s| sample_provider(s, legacy.as_deref()) == Some(*slug))
+            })
+            .map(String::from)
+            .unwrap_or_default(),
+    };
+    let samples: Vec<&Sample> = all
+        .iter()
+        .filter(|s| sample_provider(s, legacy.as_deref()) == Some(slug.as_str()))
         .collect();
     if samples.is_empty() {
         println!("No usage samples recorded yet.");
         return Ok(());
     }
+    let name = crate::providers::get(&slug).map_or(slug.as_str(), |p| p.display_name());
 
     let mut active: Vec<&Sample> = samples
         .iter()
+        .copied()
         .filter(|s| s.event.is_none() && s.active == Some(true))
         .collect();
     active.sort_by_key(|s| s.ts);
@@ -119,7 +170,7 @@ pub(crate) fn cmd_report(args: &[String]) -> Result<()> {
         .last()
         .and_then(|s| Local.timestamp_opt(s.ts, 0).single());
 
-    println!("\nUsage report (Claude accounts)");
+    println!("\nUsage report ({name} accounts)");
     if let (Some(a), Some(b)) = (span_start, span_end) {
         println!(
             "  period: {} → {}",
@@ -163,18 +214,17 @@ pub(crate) fn cmd_report(args: &[String]) -> Result<()> {
 // Reuses the burn_rate module, so the CLI stays a thin renderer over the same
 // data the menu bar consumes.
 
-/// `(slug, key)` of every captured account `report --pace` covers: Claude's
-/// (those with an email) then every other provider's.
+/// `(slug, key)` of every captured account `report --pace` covers, in
+/// registry order.
 fn pace_targets(state: &State) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = state
-        .accounts
-        .iter()
-        .filter_map(|a| a.email.clone())
-        .map(|e| (CLAUDE_SLUG.to_string(), e))
-        .collect();
-    for (slug, pa) in &state.providers {
-        if slug != CLAUDE_SLUG {
-            out.extend(pa.accounts.iter().map(|a| (slug.clone(), a.key.clone())));
+    let mut out = Vec::new();
+    for p in crate::providers::all() {
+        if let Some(pa) = state.provider_accounts(p.provider_id()) {
+            out.extend(
+                pa.accounts
+                    .iter()
+                    .map(|a| (p.provider_id().to_string(), a.key.clone())),
+            );
         }
     }
     out
@@ -194,11 +244,7 @@ fn cmd_report_pace() -> Result<()> {
     let now = Utc::now();
     for (slug, email) in &targets {
         let key = AccountKey::new(slug, email);
-        if slug == CLAUDE_SLUG {
-            println!("  {email}");
-        } else {
-            println!("  {slug}:{email}");
-        }
+        println!("  {slug}:{email}");
         for window in [Window::Session, Window::Weekly] {
             if let Some(est) = crate::burn_rate::estimate(&key, window, now) {
                 println!("    {}", crate::burn_rate::format_menu_row(&est));

@@ -5,20 +5,14 @@ use chrono::{DateTime, Utc};
 
 use crate::cli::capture::warn_expiring_logins;
 use crate::history::append_history;
-use crate::lifecycle::refresh_provider_active_account;
-use crate::poll::claude::refresh_usage_cache_with;
 use crate::poll::providers::refresh_provider_usage_caches_with;
 use crate::poll::trackers::{
     fetch_tracker_key, record_inactive_fetch_failure, record_usage_fetch_429,
     record_usage_fetch_non_429, record_usage_fetch_success,
 };
-use crate::providers::claude::usage;
 use crate::providers::require;
 use crate::providers::trait_def::ProviderError;
-use crate::providers::CLAUDE_SLUG;
-use crate::rows::{
-    attach_prepaid_balance, cached_from_usage, cached_from_usage_snapshot, provider_rows, Row,
-};
+use crate::rows::{cached_from_usage_snapshot, provider_rows, Row};
 use crate::state_ops::{provider_active, with_state_lock};
 use crate::store::{CachedUsage, State};
 use crate::switching::manual_pick::settle_manual_picks;
@@ -26,7 +20,7 @@ use crate::switching::provider::{
     complete_pending_switches, provider_by_slug, provider_supports_swap,
 };
 use crate::watch::cadence::{cadence_max_pct, NEXT_CHECK_MIN_SECS};
-use crate::{autoswap, claude_profiles, credentials, logging, providers};
+use crate::{autoswap, credentials, logging, providers};
 
 /// Anti-thrash state carried across watch cycles.
 #[derive(Default)]
@@ -50,7 +44,7 @@ pub(crate) struct SwapGuard {
 }
 
 /// Anti-thrash state for every provider: one independent `SwapGuard` each, so
-/// a Codex swap never starts Claude's cooldown or no-return window.
+/// a swap on one provider never starts another's cooldown or no-return window.
 #[derive(Default)]
 pub(crate) struct SwapGuards {
     by_provider: std::collections::HashMap<String, SwapGuard>,
@@ -108,30 +102,7 @@ pub(crate) fn verify_swap_target_detailed(slug: &str, key: &str) -> std::result:
     let now_ts = Utc::now().timestamp();
     let mut rate_limited = false;
     let previous: Option<CachedUsage>;
-    let fetched: std::result::Result<CachedUsage, String> = if slug == CLAUDE_SLUG {
-        let acct = state.find(key).ok_or(false)?;
-        previous = acct.cached_usage.clone();
-        // Claude's `expires_at` is epoch millis.
-        if acct.needs_relogin || acct.expires_at <= Utc::now().timestamp_millis() {
-            return Err(false);
-        }
-        match usage::fetch(&acct.access_token) {
-            Ok(u) => {
-                let mut cu = cached_from_usage(&u);
-                attach_prepaid_balance(&mut cu, acct);
-                Ok(cu)
-            }
-            Err(e) => {
-                if matches!(e, usage::FetchError::RateLimited) {
-                    rate_limited = true;
-                    record_usage_fetch_429(&tracker);
-                } else {
-                    record_usage_fetch_non_429(&tracker);
-                }
-                Err(e.to_string())
-            }
-        }
-    } else {
+    let fetched: std::result::Result<CachedUsage, String> = {
         let acct = state.find_provider_account(slug, key).ok_or(false)?;
         previous = acct.cached_usage.clone();
         // `ProviderAccount::expires_at` is epoch seconds (0 = unknown).
@@ -139,7 +110,7 @@ pub(crate) fn verify_swap_target_detailed(slug: &str, key: &str) -> std::result:
             return Err(false);
         }
         match require(provider_by_slug(slug).map_err(|_| false)?.usage_source())
-            .and_then(|usage| usage.fetch_account_usage(&acct.access_token, &acct.secret_blob))
+            .and_then(|usage| usage.fetch_account_usage(&acct.access_token, acct))
         {
             Ok(snap) => Ok(cached_from_usage_snapshot(&snap)),
             Err(e) => {
@@ -169,11 +140,7 @@ pub(crate) fn verify_swap_target_detailed(slug: &str, key: &str) -> std::result:
     }
     let saved = with_state_lock(|_| {
         let mut st = State::load()?;
-        if slug == CLAUDE_SLUG {
-            if let Some(a) = st.find_mut(key) {
-                a.cached_usage = Some(cu.clone());
-            }
-        } else if let Some(a) = st.find_provider_account_mut(slug, key) {
+        if let Some(a) = st.find_provider_account_mut(slug, key) {
             a.cached_usage = Some(cu.clone());
         }
         st.save()?;
@@ -235,9 +202,8 @@ pub(crate) fn log_epoch_ends(slug: &str, key: &str, old: &CachedUsage, new: &Cac
 
 /// Poll usage for every account (the only network path), record history, and
 /// auto-swap each switchable provider's active account away if it has
-/// reached `trigger` and a healthy target exists. One core for every
-/// provider: Claude and Codex (and any future switchable provider) go through
-/// the same `provider_swap_cycle`. Shared by `usagio watch` and the menu-bar
+/// reached `trigger` and a healthy target exists. Every switchable provider
+/// goes through the same `provider_swap_cycle`. Shared by `usagio watch` and the menu-bar
 /// poller.
 pub(crate) fn watch_cycle(
     trigger: f64,
@@ -249,12 +215,12 @@ pub(crate) fn watch_cycle(
     // Pre-cycle: absorb any on-disk credential rotations the vendor CLI made
     // behind our back (fsnotify may not fire on remote/network volumes, and
     // we want the invariant to hold even on the polling path). Then refresh
-    // INACTIVE Claude accounts eagerly so a user who switches to one later
+    // INACTIVE accounts eagerly so a user who switches to one later
     // doesn't have to wait for the reactive path to notice.
     for p in providers::all() {
         let _ = credentials::absorb_all_lagging(p.as_ref());
     }
-    credentials::refresh_inactive_if_stale(State::load().ok().and_then(|s| s.active).as_deref());
+    credentials::refresh_inactive_if_stale();
 
     // v2 budget (§5.7): an active fetch also respects the per-minute cap.
     let budget_now = Utc::now().timestamp();
@@ -271,17 +237,8 @@ pub(crate) fn watch_cycle(
         })
         .map(str::to_string)
         .collect();
-    let claude_refresh = refresh_usage_cache_with(force, spent.contains(CLAUDE_SLUG));
-    warn_expiring_logins();
-    // Gap-4 (codex-switch-e2e): drive the active-account CAS refresh for
-    // every non-Claude provider that has one wired (currently just codex),
-    // then poll their usage under the same fetch policy as Claude.
-    for p in providers::all() {
-        if p.provider_id() != CLAUDE_SLUG {
-            refresh_provider_active_account(p.provider_id());
-        }
-    }
     let provider_refresh = refresh_provider_usage_caches_with(force, trigger, &spent);
+    warn_expiring_logins();
     settle_manual_picks();
 
     let state = State::load()?;
@@ -297,30 +254,12 @@ pub(crate) fn watch_cycle(
             continue;
         }
         let active = provider_active(&state, slug);
-        if slug == CLAUDE_SLUG {
-            append_history(&rows, active.as_deref());
-        }
-        let (rate_limited, active_fetched, saw_429) = if slug == CLAUDE_SLUG {
-            (
-                claude_refresh.rate_limited,
-                claude_refresh.active_fetched,
-                claude_refresh.saw_429,
-            )
-        } else {
-            (
-                provider_refresh.rate_limited.contains(slug),
-                provider_refresh.active_fetched.contains(slug),
-                provider_refresh.saw_429.contains(slug),
-            )
-        };
-        let (fetched, failed) = if slug == CLAUDE_SLUG {
-            (claude_refresh.fetched, claude_refresh.failed)
-        } else {
-            (
-                provider_refresh.fetched.get(slug).copied().unwrap_or(0),
-                provider_refresh.failed.get(slug).copied().unwrap_or(0),
-            )
-        };
+        append_history(slug, &rows, active.as_deref());
+        let rate_limited = provider_refresh.rate_limited.contains(slug);
+        let active_fetched = provider_refresh.active_fetched.contains(slug);
+        let saw_429 = provider_refresh.saw_429.contains(slug);
+        let fetched = provider_refresh.fetched.get(slug).copied().unwrap_or(0);
+        let failed = provider_refresh.failed.get(slug).copied().unwrap_or(0);
         let max_pct = cadence_max_pct(&rows, active.as_deref());
         let guard = guards.for_provider(slug);
         guard.manual_locked_choice = state
@@ -376,11 +315,11 @@ pub(crate) fn watch_cycle(
             next_check_at,
         });
     }
-    claude_profiles::refresh(
+    crate::poll::identity::refresh_identities(
         if force {
             usize::MAX
         } else {
-            claude_profiles::BATCH_SIZE
+            crate::poll::identity::BATCH_SIZE
         },
         force,
     );

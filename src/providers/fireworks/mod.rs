@@ -28,6 +28,10 @@ struct FireworksProvider;
 // account owner email as the identifier, persist the key to the
 // keychain under `fireworks/<email>`.
 impl Provider for FireworksProvider {
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/fireworks.png").as_slice())
+    }
+
     fn provider_id(&self) -> &'static str {
         "fireworks"
     }

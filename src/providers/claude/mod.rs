@@ -17,18 +17,24 @@
 // later phases start routing through `providers::get`.
 
 pub(crate) mod config;
+pub(crate) mod context;
+mod identity;
+mod legacy;
 pub(crate) mod oauth;
+mod prepaid;
 pub(crate) mod usage;
 
 use std::process::ExitStatus;
 
 use chrono::{DateTime, TimeZone, Utc};
-use serde::Deserialize;
 use serde_json::Value;
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+/// This provider's slug.
+pub(crate) const CLAUDE_SLUG: &str = "claude";
 
 use crate::providers::trait_def::{
     AccountKey, Capabilities, CaptureMode, CapturedAccount, CredentialFreshness, IdentitySnapshot,
@@ -73,12 +79,12 @@ pub(crate) fn http_agent() -> &'static ureq::Agent {
 const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 
 /// Serializes access to the shared active-identity keychain/file slot
-/// (`mirror_rotated_token` writes, `read_active_slot` reads) across threads
+/// (`active_slot_write` writes, `read_active_slot` reads) across threads
 /// in this process.
 ///
 /// concurrency-01 (v0.5.1 audit): nothing previously stopped the periodic
 /// poll thread's `run_cycle` and a user-triggered "Refresh usage now"
-/// `run_cycle` from both landing in `main.rs::mirror_inactive_rotation` for
+/// `run_cycle` from both writing the active slot for
 /// the same inactive account at the same time, when that account's email
 /// happens to match Claude Code's own active identity. Without a lock here,
 /// two `security delete-generic-password` + `add-generic-password` pairs (or
@@ -102,8 +108,43 @@ pub(crate) fn new() -> Box<dyn Provider> {
 pub(crate) struct ClaudeProvider;
 
 impl Provider for ClaudeProvider {
+    fn context_source(&self) -> Option<&dyn crate::providers::ContextSource> {
+        Some(self)
+    }
+
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/claude-code.png").as_slice())
+    }
+
+    fn cli_login_hint(&self) -> Option<&'static str> {
+        Some("claude /login")
+    }
+
+    fn env_override_var(&self) -> Option<&'static str> {
+        Some("CLAUDE_CODE_OAUTH_TOKEN")
+    }
+
+    fn plan_label(&self, account: &crate::store::ProviderAccount) -> Option<String> {
+        identity::plan_label_for(account)
+    }
+
+    fn adopt_legacy_state(
+        &self,
+        root: &Value,
+    ) -> Option<crate::providers::trait_def::LegacyAccounts> {
+        legacy::adopt(root)
+    }
+
+    fn identity_refresh(&self) -> Option<&dyn crate::providers::trait_def::IdentityRefresh> {
+        Some(self)
+    }
+
+    fn reset_claim(&self) -> Option<&dyn crate::providers::trait_def::ResetClaim> {
+        Some(self)
+    }
+
     fn provider_id(&self) -> &'static str {
-        "claude"
+        CLAUDE_SLUG
     }
 
     fn display_name(&self) -> &'static str {
@@ -123,7 +164,7 @@ impl Provider for ClaudeProvider {
     }
 
     fn window_order(&self) -> &'static [&'static str] {
-        &["session", "weekly", "opus"]
+        &["session", "weekly"]
     }
 
     fn login_capture(&self) -> Option<&dyn LoginCapture> {
@@ -229,6 +270,38 @@ impl LoginCapture for ClaudeProvider {
 }
 
 impl LoginFlow for ClaudeProvider {
+    /// Take the new login's `claudeAiOauth` fields (tokens, expiry, scopes,
+    /// plan) over the stored credential, keeping every other field Claude Code
+    /// put in it. The old login's expiry must not outlive it: a new login that
+    /// doesn't state one has an unknown expiry, not the old date.
+    fn merge_renewed_blob(&self, stored: &str, fresh: &str) -> String {
+        let Some(new) = serde_json::from_str::<Value>(fresh)
+            .ok()
+            .and_then(|v| v.get("claudeAiOauth").and_then(|x| x.as_object()).cloned())
+        else {
+            return fresh.to_string();
+        };
+        let mut blob = serde_json::from_str::<Value>(stored)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        if !blob.get("claudeAiOauth").is_some_and(Value::is_object) {
+            blob["claudeAiOauth"] = serde_json::json!({});
+        }
+        let Some(old) = blob["claudeAiOauth"].as_object_mut() else {
+            return fresh.to_string();
+        };
+        for (k, v) in &new {
+            if !v.is_null() {
+                old.insert(k.clone(), v.clone());
+            }
+        }
+        if !new.contains_key("refreshTokenExpiresAt") {
+            old.remove("refreshTokenExpiresAt");
+        }
+        blob.to_string()
+    }
+
     /// claude.ai keeps its session in the same store as the sign-in, so this
     /// opens signed in.
     fn account_page_url(&self) -> Option<&'static str> {
@@ -284,6 +357,14 @@ impl TokenLifecycle for ClaudeProvider {
         true
     }
 
+    fn login_expires_at_ms(&self, blob: &str) -> Option<i64> {
+        serde_json::from_str::<Value>(blob)
+            .ok()?
+            .get("claudeAiOauth")?
+            .get("refreshTokenExpiresAt")?
+            .as_i64()
+    }
+
     // --- Token lifecycle ----------------------------------------------------
 
     fn parse_stored_blob(&self, blob: &str) -> PResult<TokenGrant> {
@@ -322,62 +403,58 @@ impl TokenLifecycle for ClaudeProvider {
     }
 
     fn refresh_token(&self, refresh: &str) -> PResult<TokenGrant> {
-        #[derive(Deserialize)]
-        struct TokenResponse {
-            access_token: String,
-            #[serde(default)]
-            refresh_token: Option<String>,
-            expires_in: i64,
-        }
+        Ok(oauth::refresh_grant(refresh)?.grant)
+    }
 
-        let body = serde_json::json!({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh,
-            "client_id": config::CLIENT_ID,
-        });
-        let resp = http_agent()
-            .post(config::TOKEN_URL)
-            .set("Content-Type", "application/json")
-            .set("anthropic-beta", config::OAUTH_BETA)
-            .send_json(body);
-        let tok: TokenResponse = match resp {
-            Ok(r) => r
-                .into_json()
-                .map_err(|e| ProviderError::Other(format!("parsing token response: {e}")))?,
-            // Anthropic returns HTTP 400 invalid_grant for a dead/rotated
-            // (single-use) refresh token, HTTP 401 for a bad client. Both mean
-            // "this grant needs re-auth", so both map to Auth — NOT the generic
-            // Other, which a caller would treat as a retryable transient and
-            // spin on forever without ever surfacing needs_relogin. Mirrors the
-            // free-function `oauth::ensure_fresh` path's 400→InvalidGrant
-            // handling for the (currently test-only) uniform trait refresh path.
-            Err(ureq::Error::Status(400, _)) | Err(ureq::Error::Status(401, _)) => {
-                return Err(ProviderError::Auth)
-            }
-            Err(ureq::Error::Status(429, _)) => {
-                return Err(ProviderError::RateLimited {
-                    retry_after_secs: None,
-                })
-            }
-            Err(ureq::Error::Status(code, _)) => {
-                return Err(ProviderError::Other(format!(
-                    "token endpoint returned HTTP {code}"
-                )))
-            }
-            Err(e) => return Err(ProviderError::Transient(e.to_string())),
-        };
-        Ok(TokenGrant {
-            access: tok.access_token,
-            // RFC 6749 §6: keep the caller-supplied refresh token if the
-            // server didn't rotate one.
-            refresh: Some(tok.refresh_token.unwrap_or_else(|| refresh.to_string())),
-            expires_in_secs: tok.expires_in,
-        })
+    /// Spend the grant and patch the stored blob, recording the login's own
+    /// new expiry (`refreshTokenExpiresAt`) when the server states it.
+    fn refresh_credential(&self, blob: &str, refresh: &str) -> PResult<(TokenGrant, String)> {
+        let r = oauth::refresh_grant(refresh)?;
+        let mut v: Value = serde_json::from_str(&self.patch_stored_blob(blob, &r.grant)?)
+            .map_err(|e| ProviderError::Other(format!("patched Claude credential: {e}")))?;
+        if let (Some(secs), Some(o)) = (
+            r.refresh_token_expires_in,
+            v.get_mut("claudeAiOauth").and_then(|o| o.as_object_mut()),
+        ) {
+            let at = Utc::now()
+                .timestamp_millis()
+                .saturating_add(secs.saturating_mul(1000));
+            o.insert("refreshTokenExpiresAt".into(), Value::from(at));
+        }
+        Ok((r.grant, v.to_string()))
     }
 }
 
 impl UsageSource for ClaudeProvider {
     // --- Usage --------------------------------------------------------------
+
+    fn fetch_quick_usage(&self, access_token: &str) -> Option<PResult<UsageSnapshot>> {
+        let to_window = |id: &str, label: &str, w: &usage::ProbeWindow| UsageWindow {
+            id: id.to_string(),
+            label: label.to_string(),
+            utilization: Some(w.pct),
+            resets_at: w.resets_at,
+        };
+        Some(
+            usage::probe(access_token)
+                .map_err(map_usage_error)
+                .map(|p| {
+                    let mut windows = Vec::new();
+                    if let Some(w) = &p.five_hour {
+                        windows.push(to_window("session", "5h", w));
+                    }
+                    if let Some(w) = &p.seven_day {
+                        windows.push(to_window("weekly", "7d", w));
+                    }
+                    UsageSnapshot {
+                        windows,
+                        fetched_at: Utc::now(),
+                        plan: None,
+                        reported: Default::default(),
+                    }
+                }),
+        )
+    }
 
     fn fetch_usage(&self, access_token: &str) -> PResult<UsageSnapshot> {
         let u = usage::fetch(access_token).map_err(map_usage_error)?;
@@ -388,9 +465,6 @@ impl UsageSource for ClaudeProvider {
         if let Some(w) = &u.seven_day {
             windows.push(claude_window("weekly", "7d", w));
         }
-        if let Some(w) = &u.seven_day_opus {
-            windows.push(claude_window("opus", "Opus 7d", w));
-        }
         Ok(UsageSnapshot {
             windows,
             fetched_at: Utc::now(),
@@ -398,6 +472,37 @@ impl UsageSource for ClaudeProvider {
             plan: None,
             reported: usage::reported_usage(&u),
         })
+    }
+
+    /// The `/usage` reading plus the org's prepaid wallet balance, which
+    /// `/usage` leaves null.
+    fn fetch_account_usage(
+        &self,
+        access_token: &str,
+        account: &crate::store::ProviderAccount,
+    ) -> PResult<UsageSnapshot> {
+        let mut snap = self.fetch_usage(access_token)?;
+        let mut acct = account.clone();
+        acct.access_token = access_token.to_string();
+        prepaid::attach(&mut snap.reported, &acct);
+        Ok(snap)
+    }
+}
+
+impl crate::providers::trait_def::ResetClaim for ClaudeProvider {
+    fn claim_reset(
+        &self,
+        access_token: &str,
+        _account: &crate::store::ProviderAccount,
+        grant_id: &str,
+    ) -> Result<crate::providers::trait_def::ClaimOutcome, String> {
+        // The org id comes from a fresh profile read, not the stored identity,
+        // so a claim always targets the org the token belongs to now.
+        let profile = usage::fetch_profile(access_token)
+            .ok_or("could not read account profile (for organization id)")?;
+        let org = usage::org_uuid_from_profile(&profile)
+            .ok_or("account profile has no organization id")?;
+        usage::claim_reset(access_token, &org, grant_id).map_err(|e| e.to_string())
     }
 }
 
@@ -487,48 +592,8 @@ impl ActiveSlot for ClaudeProvider {
         }))
     }
 
-    /// Mirror a rotated blob (from an INACTIVE-account refresh) to wherever
-    /// Claude Code actually reads its credentials from on this OS. Claude
-    /// Code only uses the OS keychain on macOS (via the `security` CLI,
-    /// hence `keychain_write` routing through `Platform::secrets()` with the
-    /// exact service name Claude Code itself uses, see `keychain_service`); on
-    /// Linux and Windows it reads a plaintext
-    /// `~/.claude/.credentials.json` (`%USERPROFILE%\.claude\.credentials.json`
-    /// on Windows, or under `CLAUDE_CONFIG_DIR`) instead. Branch on `Platform::os_display_name()` (a
-    /// runtime check through the trait) rather than `cfg(target_os)`, per the
-    /// strict-cfg rule that OS forks outside `src/platform/` must route
-    /// through `Platform`.
-    ///
-    /// Overridden (rather than inheriting the `ActiveSlot` default) because
-    /// the default routes through `write_active_account`, which requires a full
-    /// `IdentitySnapshot` to rebuild `~/.claude.json` too — but mirroring a
-    /// rotated token must NOT touch identity at all, only the token bytes.
-    fn mirror_rotated_token(&self, blob: &str) -> PResult<()> {
-        parse_claude_blob(blob)?;
-        let to = if slot_is_keychain() {
-            format!("keychain:{}", keychain_service())
-        } else {
-            claude_credentials_json_path().map_or_else(
-                || "file:<no HOME>".to_string(),
-                |p| format!("file:{}", p.display()),
-            )
-        };
-        let result = active_slot_write(blob);
-        // The blob is claudeAiOauth-only (no identity); the caller logs the
-        // account (see `mirror_inactive_rotation`).
-        crate::logging::log(&format!(
-            "event=mirror provider={} to={to} result={}",
-            self.provider_id(),
-            match &result {
-                Ok(()) => "ok".to_string(),
-                Err(e) => format!("err:{e}"),
-            }
-        ));
-        result
-    }
-
     /// Read half of the active-account CAS refresh (see the trait doc). Reads
-    /// the exact same slot `mirror_rotated_token` writes: macOS keychain, or
+    /// the exact same slot `active_slot_write` writes: macOS keychain, or
     /// the plaintext credentials file on Linux/Windows.
     fn read_active_slot(&self) -> PResult<Option<String>> {
         active_slot_read()
@@ -617,15 +682,21 @@ impl CredentialSync for ClaudeProvider {
             Ok(t) => t,
             Err(_) => return Ok(()),
         };
+        if refresh.is_empty() {
+            return Ok(()); // never wipe the stored grant
+        }
+        let expires_at = expires_at / 1000;
+        let blob_owned = blob.to_string();
         crate::credentials::with_state_lock_absorb(|st| {
-            if let Some(a) = st.find_mut(&account.key) {
+            if let Some(a) = st.find_provider_account_mut(self.provider_id(), &account.key) {
                 // Only overwrite if the incoming blob is at least as new; the
                 // caller's read may race with a concurrent refresh.
                 if expires_at >= a.expires_at {
-                    a.set_tokens(access, refresh, expires_at);
-                    if let Some(at) = crate::store::blob_refresh_token_expires_at(blob) {
-                        a.set_refresh_token_expires_at(at);
-                    }
+                    a.secret_blob = carry_login_expiry(&a.secret_blob, &blob_owned);
+                    a.access_token = access;
+                    a.refresh_token = refresh;
+                    a.expires_at = expires_at;
+                    a.needs_relogin = false;
                 }
             }
             Ok(())
@@ -762,6 +833,36 @@ fn parse_claude_blob(blob: &str) -> PResult<(String, String, i64)> {
         .to_string();
     let expires_at = o.get("expiresAt").and_then(|x| x.as_i64()).unwrap_or(0);
     Ok((access, refresh, expires_at))
+}
+
+/// `incoming` with the login's own expiry (`refreshTokenExpiresAt`) carried over
+/// from `stored` when `incoming` doesn't state one: Claude Code warns "Your
+/// login expires in N days" off it, so a rotation must never drop it.
+fn carry_login_expiry(stored: &str, incoming: &str) -> String {
+    const KEY: &str = "refreshTokenExpiresAt";
+    let Ok(mut v) = serde_json::from_str::<Value>(incoming) else {
+        return incoming.to_string();
+    };
+    let has = v
+        .get("claudeAiOauth")
+        .and_then(|o| o.get(KEY))
+        .is_some_and(|x| x.is_i64());
+    if has {
+        return incoming.to_string();
+    }
+    let old = serde_json::from_str::<Value>(stored)
+        .ok()
+        .and_then(|s| s.get("claudeAiOauth")?.get(KEY)?.as_i64());
+    match (
+        old,
+        v.get_mut("claudeAiOauth").and_then(|o| o.as_object_mut()),
+    ) {
+        (Some(at), Some(o)) => {
+            o.insert(KEY.into(), Value::from(at));
+            v.to_string()
+        }
+        _ => incoming.to_string(),
+    }
 }
 
 /// Convert an absolute expiry (epoch millis, as Claude stores it) into the
@@ -1055,7 +1156,7 @@ fn ensure_unverified_capture_is_safe(
     let Ok(st) = crate::store::State::load() else {
         return Ok(());
     };
-    match st.find(email) {
+    match st.find_provider_account(CLAUDE_SLUG, email) {
         Some(a) if a.refresh_token != live_refresh => {
             crate::logging::log(&format!(
                 "event=capture provider=claude account={email} result=refused reason=unverified-identity"
@@ -1246,7 +1347,7 @@ mod tests {
         assert!(caps.supports_email_capture);
         assert_eq!(caps.secret_backend, SecretBackend::Keychain);
         assert_eq!(caps.capture_mode, CaptureMode::CredsOnDisk);
-        assert_eq!(p.window_order(), &["session", "weekly", "opus"]);
+        assert_eq!(p.window_order(), &["session", "weekly"]);
     }
 
     #[test]
@@ -1426,8 +1527,8 @@ mod tests {
     }
 
     #[test]
-    fn mirror_rotated_token_writes_the_blob_where_the_vendor_reads_it() {
-        // `mirror_rotated_token` logs via `logging::log`, which resolves
+    fn active_slot_write_puts_the_blob_where_the_vendor_reads_it() {
+        // The slot write logs via `logging::log`, which resolves
         // `store::config_dir()` — that panics in tests without a
         // `HOME_OVERRIDE` installed (see the tripwire in `store::config_dir`).
         // `ScopedConfigDir` installs that thread-local; reuse its tempdir as
@@ -1445,7 +1546,7 @@ mod tests {
                 }
             })
             .to_string();
-            let res = ClaudeProvider.mirror_rotated_token(&blob);
+            let res = active_slot_write(&blob);
             if crate::platform::current().os_display_name() == "macOS" {
                 // On macOS this round-trips through the real keychain
                 // abstraction; in a headless CI sandbox that may fail for
@@ -1470,15 +1571,7 @@ mod tests {
         });
     }
 
-    #[test]
-    fn mirror_rotated_token_rejects_non_claude_blob() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::env_lock::scoped_env_var("HOME", Some(dir.path().to_str().unwrap()), || {
-            assert!(ClaudeProvider.mirror_rotated_token("{}").is_err());
-        });
-    }
-
-    /// concurrency-01 (v0.5.1 audit): two threads racing `mirror_rotated_token`
+    /// concurrency-01 (v0.5.1 audit): two threads racing `active_slot_write`
     /// against the same slot must never panic, deadlock, or leave a
     /// half-written / unparseable blob behind — `ACTIVE_SLOT_LOCK` serializes
     /// every writer so the slot always ends up holding exactly one of the two
@@ -1488,7 +1581,7 @@ mod tests {
     /// here since headless CI has no Security.framework session (see the
     /// sibling test above).
     #[test]
-    fn mirror_rotated_token_survives_concurrent_writers_without_corruption() {
+    fn active_slot_write_survives_concurrent_writers_without_corruption() {
         let _cfg = crate::store::ScopedConfigDir::new();
         let dir = _cfg.home();
         crate::env_lock::scoped_env_var("HOME", Some(dir.to_str().unwrap()), || {
@@ -1525,20 +1618,20 @@ mod tests {
             let bb = blob_b.clone();
             // HOME_OVERRIDE is thread-local; the ScopedConfigDir on the test
             // thread doesn't propagate to spawned workers, so `config_dir()`'s
-            // tripwire (via `mirror_rotated_token` → `logging::log`) would
+            // tripwire (via `active_slot_write` → `logging::log`) would
             // panic there. Install the same override on each worker up-front.
             let home_for_t1 = dir.clone();
             let home_for_t2 = dir.clone();
             let t1 = std::thread::spawn(move || {
                 crate::store::set_home_override(Some(home_for_t1));
                 for _ in 0..20 {
-                    let _ = ClaudeProvider.mirror_rotated_token(&ba);
+                    let _ = active_slot_write(&ba);
                 }
             });
             let t2 = std::thread::spawn(move || {
                 crate::store::set_home_override(Some(home_for_t2));
                 for _ in 0..20 {
-                    let _ = ClaudeProvider.mirror_rotated_token(&bb);
+                    let _ = active_slot_write(&bb);
                 }
             });
             t1.join().unwrap();
@@ -1623,29 +1716,6 @@ mod tests {
     }
 
     #[test]
-    fn mirror_rotated_token_logs_where_it_wrote() {
-        if crate::platform::current().os_display_name() == "macOS" {
-            return; // would hit the real keychain
-        }
-        let cfg = crate::store::ScopedConfigDir::new();
-        let dir = cfg.home();
-        crate::env_lock::scoped_env_var("HOME", Some(dir.to_str().unwrap()), || {
-            ClaudeProvider
-                .mirror_rotated_token(&blob_with("at", 1))
-                .unwrap();
-        });
-        let log = std::fs::read_to_string(crate::store::config_dir().unwrap().join("usagio.log"))
-            .unwrap();
-        assert!(
-            log.contains(&format!(
-                "to=file:{} result=ok",
-                dir.join(".claude/.credentials.json").display()
-            )),
-            "log was: {log}"
-        );
-    }
-
-    #[test]
     fn read_active_slot_reads_the_credentials_file_off_macos() {
         if crate::platform::current().os_display_name() == "macOS" {
             return; // reads the real keychain
@@ -1680,9 +1750,17 @@ mod tests {
         let cfg = crate::store::ScopedConfigDir::new();
         crate::credentials::with_state_lock(|_| {
             let mut st = crate::store::State::load()?;
-            let mut a = crate::store::Account::from_keychain_blob(&blob_with(access, expires_at))?;
-            a.email = Some(email.into());
-            st.upsert(a);
+            st.upsert_provider_account(
+                CLAUDE_SLUG,
+                crate::store::ProviderAccount {
+                    key: email.into(),
+                    secret_blob: blob_with(access, expires_at),
+                    access_token: access.into(),
+                    refresh_token: "rt".into(),
+                    expires_at: expires_at / 1000,
+                    ..Default::default()
+                },
+            );
             st.save()
         })
         .unwrap();
@@ -1691,8 +1769,9 @@ mod tests {
 
     fn stored(email: &str) -> (String, i64) {
         let st = crate::store::State::load().unwrap();
-        let a = st.find(email).unwrap();
-        (a.access_token.clone(), a.expires_at)
+        let a = st.find_provider_account(CLAUDE_SLUG, email).unwrap();
+        // Stored in seconds; the fixtures speak the blob's millis.
+        (a.access_token.clone(), a.expires_at * 1000)
     }
 
     #[test]
@@ -2027,11 +2106,15 @@ mod tests {
         assert!(ensure_unverified_capture_is_safe("rt-live", Some(&oa)).is_ok());
         crate::credentials::with_state_lock(|_| {
             let mut st = crate::store::State::load()?;
-            let mut a = crate::store::Account::from_keychain_blob(
-                &serde_json::json!({"claudeAiOauth":{"accessToken":"at","refreshToken":"rt-stored","expiresAt":1i64}}).to_string(),
-            )?;
-            a.email = Some("a@e.com".into());
-            st.upsert(a);
+            st.upsert_provider_account(
+                CLAUDE_SLUG,
+                crate::store::ProviderAccount {
+                    key: "a@e.com".into(),
+                    access_token: "at".into(),
+                    refresh_token: "rt-stored".into(),
+                    ..Default::default()
+                },
+            );
             st.save()
         })
         .unwrap();
@@ -2162,5 +2245,22 @@ mod tests {
         );
         // No temp file left behind.
         assert!(!path.with_extension("json.usagio.tmp").exists());
+    }
+}
+
+impl crate::providers::ContextSource for ClaudeProvider {
+    fn collect_context(
+        &self,
+        project: Option<&std::path::Path>,
+    ) -> Result<Vec<crate::context_ledger::LedgerItem>, crate::context_ledger::LedgerError> {
+        context::collect(project)
+    }
+
+    fn input_usd_per_million(&self) -> f64 {
+        3.0 // Sonnet input
+    }
+
+    fn context_aliases(&self) -> &'static [&'static str] {
+        &["claude-code"]
     }
 }

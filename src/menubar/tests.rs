@@ -1,4 +1,4 @@
-use crate::menubar::test_support::{codex_state_acct, restore_test_acct};
+use crate::menubar::test_support::{codex_state_acct, push_claude, restore_test_acct};
 use crate::providers::Provider;
 
 #[test]
@@ -38,11 +38,11 @@ fn restore_that_only_adds_an_account_reports_no_drops() {
     use crate::store::{accounts_dropped_by, ScopedConfigDir, State};
     let _g = ScopedConfigDir::new();
     let mut current = State::default();
-    current.accounts.push(restore_test_acct("a@e.com"));
+    push_claude(&mut current, restore_test_acct("a@e.com"));
     current.save().unwrap();
 
     let mut restore_target = State::load().unwrap();
-    restore_target.accounts.push(restore_test_acct("b@e.com"));
+    push_claude(&mut restore_target, restore_test_acct("b@e.com"));
 
     let dropped = accounts_dropped_by(&restore_target).unwrap();
     assert!(
@@ -56,7 +56,7 @@ fn pre_restore_stash_lands_under_config_backups_not_tmp() {
     use crate::store::{config_dir, stash_pre_restore, ScopedConfigDir, State};
     let g = ScopedConfigDir::new();
     let mut current = State::default();
-    current.accounts.push(restore_test_acct("a@e.com"));
+    push_claude(&mut current, restore_test_acct("a@e.com"));
     current.save().unwrap();
 
     let dir = config_dir().unwrap();

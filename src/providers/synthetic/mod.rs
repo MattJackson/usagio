@@ -23,6 +23,10 @@ struct SyntheticProvider;
 // TODO: derive account_id = `<nickname>-<last-4-of-key>`, persist
 // the key to the keychain under `synthetic/<account_id>`.
 impl Provider for SyntheticProvider {
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/synthetic.png").as_slice())
+    }
+
     fn provider_id(&self) -> &'static str {
         "synthetic"
     }

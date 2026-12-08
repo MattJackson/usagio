@@ -1,11 +1,11 @@
 use super::*;
-use crate::claude_local::write_claude_identity;
 use crate::cli::capture::{capture_current_generic, persist_login};
 use crate::lifecycle::refresh_provider_active_account;
+use crate::poll::identity::sync_live_identity;
+use crate::providers::claude::write_claude_identity_with;
 use crate::providers::{Provider, CLAUDE_SLUG};
-use crate::rows::row_from_account;
+use crate::rows::row_from_provider_account;
 use crate::store::State;
-use crate::switching::identity::sync_active_claude_identity;
 use crate::switching::provider::switch_if_still_active;
 use crate::test_support::{
     claude_account_with_identity, codex_account, codex_auth_json, seed_claude_state,
@@ -27,14 +27,7 @@ fn refresh_provider_active_account_noop_when_provider_does_not_support_active_re
         refresh_token: "untouched-rt".into(),
         expires_at: 1,
         identity_email: Some("x@example.com".into()),
-        identity_uuid: None,
-        identity_display_name: None,
-        identity_native_blob: serde_json::Value::Null,
-        cached_usage: None,
-        notif_state: Default::default(),
-        needs_relogin: false,
-        no_subscription: false,
-        plan: None,
+        ..Default::default()
     };
     with_state_lock(|_| {
         let mut st = State::load()?;
@@ -56,10 +49,8 @@ fn refresh_provider_active_account_noop_when_provider_does_not_support_active_re
 
 #[test]
 fn provider_active_reads_each_providers_own_slot() {
-    let mut st = State {
-        active: Some("c@e.com".to_string()),
-        ..State::default()
-    };
+    let mut st = State::default();
+    st.provider_accounts_mut(CLAUDE_SLUG).active = Some("c@e.com".to_string());
     st.provider_accounts_mut("codex").active = Some("x@e.com".to_string());
     assert_eq!(
         provider_active(&st, CLAUDE_SLUG).as_deref(),
@@ -151,42 +142,48 @@ fn claude_identity_refresh_persists_ultra_without_a_usage_fetch() {
     with_claude_home("a@e.com", |_| {
         let mut account = claude_account_with_identity("a@e.com", 3_600_000);
         account.plan = Some("Max 20x".into());
-        account.oauth_account.as_mut().unwrap()["organizationType"] = "claude_max".into();
-        account.oauth_account.as_mut().unwrap()["organizationRateLimitTier"] =
+        account.identity_native_blob["oauthAccount"]["organizationType"] = "claude_max".into();
+        account.identity_native_blob["oauthAccount"]["organizationRateLimitTier"] =
             "default_claude_max_20x".into();
         seed_claude_state(vec![account.clone()], Some("a@e.com"));
-        let mut identity = account.oauth_account.clone().unwrap();
+        let mut identity = account.identity_native_blob["oauthAccount"].clone();
         identity["planDisplayName"] = "Ultra".into();
-        write_claude_identity(&identity, None).unwrap();
-        with_state_lock(|_| {
-            let mut state = State::load()?;
-            sync_active_claude_identity(&mut state);
-            state.save()
-        })
-        .unwrap();
+        write_claude_identity_with(&identity, None, || {}).unwrap();
+        let claude = providers::get(CLAUDE_SLUG).unwrap();
+        sync_live_identity(claude);
         let state = State::load().unwrap();
-        let saved = state.find("a@e.com").unwrap();
+        let saved = state.find_provider_account(CLAUDE_SLUG, "a@e.com").unwrap();
         assert_eq!(saved.plan.as_deref(), Some("Ultra"));
         assert_eq!(
-            saved.oauth_account.as_ref().unwrap()["planDisplayName"],
+            saved.identity_native_blob["oauthAccount"]["planDisplayName"],
             "Ultra"
         );
-        assert_eq!(saved.keychain_blob, account.keychain_blob);
-        assert_eq!(row_from_account(saved).plan.as_deref(), Some("Ultra"));
+        assert_eq!(saved.secret_blob, account.secret_blob);
+        assert_eq!(
+            row_from_provider_account(CLAUDE_SLUG, saved)
+                .plan
+                .as_deref(),
+            Some("Ultra")
+        );
 
         // A stale active marker must not copy a different login's plan.
-        write_claude_identity(
+        write_claude_identity_with(
             &serde_json::json!({
                 "emailAddress": "stranger@e.com", "accountUuid": "uuid-stranger@e.com",
                 "planDisplayName": "Pro",
             }),
             None,
+            || {},
         )
         .unwrap();
-        let mut state = state;
-        sync_active_claude_identity(&mut state);
+        sync_live_identity(claude);
         assert_eq!(
-            state.find("a@e.com").unwrap().plan.as_deref(),
+            State::load()
+                .unwrap()
+                .find_provider_account(CLAUDE_SLUG, "a@e.com")
+                .unwrap()
+                .plan
+                .as_deref(),
             Some("Ultra")
         );
     });
@@ -196,10 +193,8 @@ fn claude_identity_refresh_persists_ultra_without_a_usage_fetch() {
 fn save_skips_a_state_identical_to_the_file() {
     use crate::store::{config_dir, ScopedConfigDir, State};
     let _g = ScopedConfigDir::new();
-    let mut st = State {
-        active: Some("a@x.com".into()),
-        ..State::default()
-    };
+    let mut st = State::default();
+    st.provider_accounts_mut(CLAUDE_SLUG).active = Some("a@x.com".into());
     st.manual_picks.insert("claude".into(), "a@x.com".into());
     st.manual_picks.insert("codex".into(), "b@x.com".into());
     st.save().unwrap();
@@ -222,10 +217,10 @@ fn save_skips_a_state_identical_to_the_file() {
         "unchanged state must not be saved"
     );
     let mut st = State::load().unwrap();
-    st.active = Some("b@x.com".into());
+    st.provider_accounts_mut(CLAUDE_SLUG).active = Some("b@x.com".into());
     st.save().unwrap();
     assert_eq!(
-        State::load().unwrap().active.as_deref(),
+        State::load().unwrap().active_key(CLAUDE_SLUG),
         Some("b@x.com"),
         "changed state must be saved"
     );

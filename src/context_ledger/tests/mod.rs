@@ -134,7 +134,7 @@ fn mcp_missing_binary_skipped_not_fatal() {
 fn tokenize_approx_within_range() {
     // ~1000 chars → ~275 tokens by approx (chars*11/40)
     let text = "a".repeat(1000);
-    let n = tokenize::count_tokens(&text, tokenize::TokenizerHint::Anthropic);
+    let n = tokenize::count_tokens(&text, tokenize::TokenizerHint::Approx);
     assert!((250..=300).contains(&n), "got {}", n);
 }
 
@@ -385,6 +385,8 @@ fn mcp_child_and_grandchildren_killed_after_fetch() {
 #[test]
 fn estimate_cost_per_provider() {
     let close = |a: Option<f64>, b: f64| (a.unwrap() - b).abs() < 1e-9;
+    let estimate_cost =
+        |slug: &str, n: usize| context_provider(slug).map(|(_, s)| estimate_cost(s, n));
     assert!(close(estimate_cost("claude", 1_000_000), 3.0));
     assert!(close(estimate_cost("claude-code", 2_000_000), 6.0));
     assert!(close(estimate_cost("codex", 1_000_000), 5.0));
@@ -415,7 +417,7 @@ fn render_terminal_shows_provider_and_items() {
         fs::write(dir.join("CLAUDE.md"), "hello world").unwrap();
         let l = build_ledger("claude", None).unwrap();
         let out = render_terminal(&l);
-        assert!(out.starts_with("Context Ledger — Claude Code\n"), "{}", out);
+        assert!(out.starts_with("Context Ledger — Claude\n"), "{}", out);
         assert!(out.contains("Global CLAUDE.md"), "{}", out);
         assert!(out.contains("Total baseline per turn"), "{}", out);
     });
@@ -495,15 +497,18 @@ fn codex_dir_honours_codex_home() {
     use std::path::PathBuf;
     let home = Some(PathBuf::from("/h"));
     assert_eq!(
-        codex::resolve_codex_dir(Some(OsString::from("/c")), home.clone()),
+        crate::providers::codex::context::resolve_codex_dir(
+            Some(OsString::from("/c")),
+            home.clone()
+        ),
         Some(PathBuf::from("/c"))
     );
     assert_eq!(
-        codex::resolve_codex_dir(Some(OsString::new()), home.clone()),
+        crate::providers::codex::context::resolve_codex_dir(Some(OsString::new()), home.clone()),
         Some(PathBuf::from("/h/.codex"))
     );
     assert_eq!(
-        codex::resolve_codex_dir(None, home),
+        crate::providers::codex::context::resolve_codex_dir(None, home),
         Some(PathBuf::from("/h/.codex"))
     );
 }
@@ -750,15 +755,17 @@ fn claude_skill_when_to_use_is_counted() {
 fn opencode_env_substitution_expands() {
     crate::env_lock::scoped_env_var("USAGIO_TEST_OC_VAR", Some("val"), || {
         assert_eq!(
-            opencode::expand_opencode_env("a-{env:USAGIO_TEST_OC_VAR}-b"),
+            crate::providers::opencode::context::expand_opencode_env(
+                "a-{env:USAGIO_TEST_OC_VAR}-b"
+            ),
             "a-val-b"
         );
         assert_eq!(
-            opencode::expand_opencode_env("{env:USAGIO_NOPE_UNSET}x"),
+            crate::providers::opencode::context::expand_opencode_env("{env:USAGIO_NOPE_UNSET}x"),
             "x"
         );
         assert_eq!(
-            opencode::expand_opencode_env("plain {env:oops"),
+            crate::providers::opencode::context::expand_opencode_env("plain {env:oops"),
             "plain {env:oops"
         );
     });
@@ -1294,14 +1301,12 @@ fn provider_aliases_agree_across_ledger_cost_and_display() {
             "",
         ] {
             let built = build_ledger(slug, None).is_ok();
-            let priced = estimate_cost(slug, 1).is_some();
-            let named = Cli::from_slug(slug).is_some();
-            assert_eq!(built, priced, "{slug}");
+            let named = context_provider(slug).is_some();
             assert_eq!(built, named, "{slug}");
         }
         assert_eq!(
-            Cli::from_slug("claude-code").map(Cli::display_name),
-            Some("Claude Code")
+            context_provider("claude-code").map(|(p, _)| p.provider_id()),
+            Some("claude")
         );
     });
 }
@@ -1386,14 +1391,20 @@ fn codex_launch_rejects_remote_env_vars_and_defaults_cwd_to_project() {
     let cfg = serde_json::json!({
         "command": "x", "env_vars": [{ "name": "A", "source": "remote" }]
     });
-    assert!(mcp::codex_launch(&cfg, None)
+    assert!(crate::providers::codex::context::codex_launch(&cfg, None)
         .unwrap_err()
         .contains("remote"));
     let cfg = serde_json::json!({ "command": "x" });
-    let l = mcp::codex_launch(&cfg, Some(std::path::Path::new("/proj"))).unwrap();
+    let l =
+        crate::providers::codex::context::codex_launch(&cfg, Some(std::path::Path::new("/proj")))
+            .unwrap();
     assert!(l.clear_env);
     assert_eq!(l.cwd.as_deref(), Some(std::path::Path::new("/proj")));
-    let e = mcp::codex_launch(&serde_json::json!({ "url": "https://x" }), None).unwrap_err();
+    let e = crate::providers::codex::context::codex_launch(
+        &serde_json::json!({ "url": "https://x" }),
+        None,
+    )
+    .unwrap_err();
     assert!(e.contains("http transport"), "{e}");
 }
 

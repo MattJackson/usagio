@@ -14,13 +14,19 @@ fn manual_pick_holds_only_at_or_over_the_trigger() {
         ..State::default()
     };
     let mut a = acct_with_cache(Some(usage_at(79.0)));
-    a.email = Some("pick@e.com".to_string());
-    state.upsert(a);
+    a.key = "pick@e.com".to_string();
+    state.upsert_provider_account(CLAUDE_SLUG, a);
     assert!(!pick_holds(&state, CLAUDE_SLUG, "pick@e.com"));
-    state.find_mut("pick@e.com").unwrap().cached_usage = Some(usage_at(95.0));
+    state
+        .find_provider_account_mut(CLAUDE_SLUG, "pick@e.com")
+        .unwrap()
+        .cached_usage = Some(usage_at(95.0));
     assert!(pick_holds(&state, CLAUDE_SLUG, "PICK@e.com"));
     // No usage yet: nothing to ack, so no hold.
-    state.find_mut("pick@e.com").unwrap().cached_usage = None;
+    state
+        .find_provider_account_mut(CLAUDE_SLUG, "pick@e.com")
+        .unwrap()
+        .cached_usage = None;
     assert!(!pick_holds(&state, CLAUDE_SLUG, "pick@e.com"));
 }
 
@@ -34,20 +40,25 @@ fn manual_pick_hold_settles_on_the_first_reading_after_the_switch() {
         ..State::default()
     };
     let mut a = acct_with_cache(Some(usage_at(93.0)));
-    a.email = Some("pick@e.com".to_string());
-    state.upsert(a);
-    state.active = Some("pick@e.com".to_string());
+    a.key = "pick@e.com".to_string();
+    state.upsert_provider_account(CLAUDE_SLUG, a);
+    state.provider_accounts_mut(CLAUDE_SLUG).active = Some("pick@e.com".to_string());
     state.set_manual_pick(CLAUDE_SLUG, Some("pick@e.com"));
     let at = Utc::now().timestamp() - 60;
     state.manual_pick_at.insert(CLAUDE_SLUG.to_string(), at);
     // The reading the switch decided on predates it: nothing to settle yet.
-    let cached = state.find_mut("pick@e.com").unwrap();
+    let cached = state
+        .find_provider_account_mut(CLAUDE_SLUG, "pick@e.com")
+        .unwrap();
     cached.cached_usage.as_mut().unwrap().fetched_at = at - 300;
     let rows = provider_rows(&state, CLAUDE_SLUG);
     assert!(!settle_manual_pick(&mut state, CLAUDE_SLUG, &rows, 95.0));
     assert_eq!(state.manual_hold(CLAUDE_SLUG), None);
     // First reading after the switch: at the trigger, so it holds.
-    state.find_mut("pick@e.com").unwrap().cached_usage = Some(usage_at(96.0));
+    state
+        .find_provider_account_mut(CLAUDE_SLUG, "pick@e.com")
+        .unwrap()
+        .cached_usage = Some(usage_at(96.0));
     let rows = provider_rows(&state, CLAUDE_SLUG);
     assert!(settle_manual_pick(&mut state, CLAUDE_SLUG, &rows, 95.0));
     assert_eq!(state.manual_hold(CLAUDE_SLUG), Some("pick@e.com"));
@@ -67,15 +78,18 @@ fn a_stale_hold_drops_when_the_first_fresh_reading_is_under_the_trigger() {
         ..State::default()
     };
     let mut a = acct_with_cache(Some(usage_at(97.0)));
-    a.email = Some("pick@e.com".to_string());
-    state.upsert(a);
-    state.active = Some("pick@e.com".to_string());
+    a.key = "pick@e.com".to_string();
+    state.upsert_provider_account(CLAUDE_SLUG, a);
+    state.provider_accounts_mut(CLAUDE_SLUG).active = Some("pick@e.com".to_string());
     state.set_manual_pick(CLAUDE_SLUG, Some("pick@e.com"));
     state.set_manual_hold(CLAUDE_SLUG, Some("pick@e.com"));
     state
         .manual_pick_at
         .insert(CLAUDE_SLUG.to_string(), Utc::now().timestamp() - 60);
-    state.find_mut("pick@e.com").unwrap().cached_usage = Some(usage_at(10.0));
+    state
+        .find_provider_account_mut(CLAUDE_SLUG, "pick@e.com")
+        .unwrap()
+        .cached_usage = Some(usage_at(10.0));
     let rows = provider_rows(&state, CLAUDE_SLUG);
     assert!(settle_manual_pick(&mut state, CLAUDE_SLUG, &rows, 95.0));
     assert_eq!(state.manual_hold(CLAUDE_SLUG), None);
@@ -93,9 +107,9 @@ fn a_hold_ends_once_the_held_account_resets() {
         ..State::default()
     };
     let mut a = acct_with_cache(Some(usage_at(100.0)));
-    a.email = Some("pick@e.com".to_string());
-    state.upsert(a);
-    state.active = Some("pick@e.com".to_string());
+    a.key = "pick@e.com".to_string();
+    state.upsert_provider_account(CLAUDE_SLUG, a);
+    state.provider_accounts_mut(CLAUDE_SLUG).active = Some("pick@e.com".to_string());
     state.set_manual_pick(CLAUDE_SLUG, Some("pick@e.com"));
     state.set_manual_hold(CLAUDE_SLUG, Some("pick@e.com"));
     // Still settling the first reading: leave it to settle_manual_pick.
@@ -106,7 +120,10 @@ fn a_hold_ends_once_the_held_account_resets() {
     assert!(!release_reset_hold(&mut state, CLAUDE_SLUG, &rows, 95.0));
     assert_eq!(state.manual_hold(CLAUDE_SLUG), Some("pick@e.com"));
     // Window reset: the hold ends, the pick stays.
-    state.find_mut("pick@e.com").unwrap().cached_usage = Some(usage_at(3.0));
+    state
+        .find_provider_account_mut(CLAUDE_SLUG, "pick@e.com")
+        .unwrap()
+        .cached_usage = Some(usage_at(3.0));
     let rows = provider_rows(&state, CLAUDE_SLUG);
     assert!(release_reset_hold(&mut state, CLAUDE_SLUG, &rows, 95.0));
     assert_eq!(state.manual_hold(CLAUDE_SLUG), None);
@@ -123,9 +140,9 @@ fn a_late_first_reading_keeps_the_switch_time_decision() {
         ..State::default()
     };
     let mut a = acct_with_cache(Some(usage_at(96.0)));
-    a.email = Some("pick@e.com".to_string());
-    state.upsert(a);
-    state.active = Some("pick@e.com".to_string());
+    a.key = "pick@e.com".to_string();
+    state.upsert_provider_account(CLAUDE_SLUG, a);
+    state.provider_accounts_mut(CLAUDE_SLUG).active = Some("pick@e.com".to_string());
     state.set_manual_pick(CLAUDE_SLUG, Some("pick@e.com"));
     state
         .manual_pick_at
@@ -146,9 +163,9 @@ fn a_hold_survives_a_cycle_run_with_auto_swap_off() {
         ..State::default()
     };
     let mut a = acct_with_cache(Some(usage_at(97.0)));
-    a.email = Some("pick@e.com".to_string());
-    state.upsert(a);
-    state.active = Some("pick@e.com".to_string());
+    a.key = "pick@e.com".to_string();
+    state.upsert_provider_account(CLAUDE_SLUG, a);
+    state.provider_accounts_mut(CLAUDE_SLUG).active = Some("pick@e.com".to_string());
     state.set_manual_pick(CLAUDE_SLUG, Some("pick@e.com"));
     state.set_manual_hold(CLAUDE_SLUG, Some("pick@e.com"));
     state.manual_pick_at.clear(); // the first reading already settled it

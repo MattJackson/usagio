@@ -27,6 +27,10 @@ struct GrokProvider;
 // decode the OIDC ID token payload to pull the account email, and
 // emit a single CapturedAccount for the currently-active slot.
 impl Provider for GrokProvider {
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/grok.png").as_slice())
+    }
+
     fn provider_id(&self) -> &'static str {
         "grok"
     }

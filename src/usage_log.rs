@@ -13,7 +13,7 @@
 //!
 //! All I/O is best-effort from the caller's perspective — the poll loop must
 //! never fail because history logging failed. Errors bubble up so callers can
-//! log them, but the surrounding `refresh_usage_cache` swallows them.
+//! log them, but the surrounding usage poll swallows them.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};

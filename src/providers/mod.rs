@@ -22,6 +22,8 @@ use std::sync::OnceLock;
 // every slug used below.
 #[cfg(feature = "amazon-q")]
 mod amazon_q;
+#[cfg(feature = "antigravity")]
+mod antigravity;
 #[cfg(feature = "claude")]
 pub(crate) mod claude;
 #[cfg(feature = "cline")]
@@ -134,6 +136,8 @@ fn build() -> Vec<Box<dyn Provider>> {
     v.push(synthetic::new());
     #[cfg(feature = "vertex-ai")]
     v.push(vertex_ai::new());
+    #[cfg(feature = "antigravity")]
+    v.push(antigravity::new());
 
     v
 }
@@ -193,10 +197,9 @@ fn log_watched_fields(provider: &str, body: &serde_json::Value, paths: &[&str]) 
     }
 }
 
-/// Slug of the sole first-class provider in v1 (state.json is still keyed as
-/// a flat list of Claude accounts). Any code that needs to resolve "the
-/// provider for this account" today uses this; phase 3 (state v2) replaces
-/// the constant with a per-account lookup keyed on the containing bucket.
+/// A real provider slug for core tests' fixtures. Core code never names a
+/// provider.
+#[cfg(test)]
 pub(crate) const CLAUDE_SLUG: &str = "claude";
 
 #[cfg(test)]

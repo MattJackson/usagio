@@ -2,25 +2,31 @@ use super::*;
 use crate::cli::capture::capture_current_generic;
 use crate::providers::CLAUDE_SLUG;
 use crate::selectors::resolve_provider_selector;
-use crate::store::{Account, State};
+use crate::store::State;
 use crate::test_support::{
-    acct_with_cache, claude_account_with_identity, codex_account, codex_auth_json,
-    mock_claude_blob, seed_claude_state, usage_at, with_claude_home,
+    acct_with_cache, claude_account, claude_account_with_identity, codex_account, codex_auth_json,
+    seed_claude_state, usage_at, with_claude_home,
 };
 use chrono::Utc;
+
+/// A Claude account keyed by `email` with an empty usage cache.
+fn claude_with_key(email: &str) -> crate::store::ProviderAccount {
+    let mut a = acct_with_cache(None);
+    a.key = email.to_string();
+    a.identity_email = Some(email.to_string());
+    a
+}
 
 #[test]
 fn switch_reports_ambiguous_prefix_instead_of_no_match() {
     let _cfg = crate::store::ScopedConfigDir::new();
     let mut state = State::default();
     for email in ["dev@e.com", "dev2@e.com"] {
-        let mut a = acct_with_cache(None);
-        a.email = Some(email.to_string());
-        state.upsert(a);
+        state.upsert_provider_account(CLAUDE_SLUG, claude_with_key(email));
     }
     state.save().unwrap();
     let err = cmd_switch(Some("dev"), None).unwrap_err().to_string();
-    assert!(err.contains("ambiguous"), "{err}");
+    assert!(err.contains("more than one"), "{err}");
     assert!(
         err.contains("dev@e.com") && err.contains("dev2@e.com"),
         "{err}"
@@ -48,11 +54,11 @@ fn switch_command_activates_the_pick_and_holds_it_only_when_over_the_trigger() {
         );
         cmd_switch(Some("over"), None).unwrap();
         let st = State::load().unwrap();
-        assert_eq!(st.active.as_deref(), Some("over@e.com"));
+        assert_eq!(st.active_key(CLAUDE_SLUG), Some("over@e.com"));
         assert_eq!(st.manual_hold(CLAUDE_SLUG), Some("over@e.com"));
         cmd_switch(Some("calm"), None).unwrap();
         let st = State::load().unwrap();
-        assert_eq!(st.active.as_deref(), Some("calm@e.com"));
+        assert_eq!(st.active_key(CLAUDE_SLUG), Some("calm@e.com"));
         assert_eq!(st.manual_hold(CLAUDE_SLUG), None);
         assert_eq!(st.manual_pick(CLAUDE_SLUG), Some("calm@e.com"));
         // With no selector the best account is auto-picked and not held.
@@ -80,30 +86,27 @@ fn qualified_codex_selector_does_not_switch_same_email_claude_account() {
             state.provider_accounts("codex").unwrap().active.as_deref(),
             Some("other@example.com")
         );
-        let mut claude = Account::from_keychain_blob(&mock_claude_blob(
-            "claude-at",
-            "claude-rt",
-            4_000_000_000_000,
-        ))
-        .unwrap();
-        claude.email = Some("shared@example.com".into());
-        state.accounts.push(claude);
-        let mut claude_active = Account::from_keychain_blob(&mock_claude_blob(
-            "claude-active-at",
-            "claude-active-rt",
-            4_000_000_000_000,
-        ))
-        .unwrap();
-        claude_active.email = Some("claude-active@example.com".into());
-        state.accounts.push(claude_active);
-        state.active = Some("claude-active@example.com".into());
+        let mut claude = claude_account("shared@example.com", 3_600_000);
+        claude.access_token = "claude-at".into();
+        state.upsert_provider_account(CLAUDE_SLUG, claude);
+        state.upsert_provider_account(
+            CLAUDE_SLUG,
+            claude_account("claude-active@example.com", 3_600_000),
+        );
+        state.provider_accounts_mut(CLAUDE_SLUG).active = Some("claude-active@example.com".into());
         state.save().unwrap();
         cmd_switch(Some("codex:shared"), None).unwrap();
         let saved = State::load().unwrap();
         // Claude is untouched: same active account, same tokens.
-        assert_eq!(saved.active.as_deref(), Some("claude-active@example.com"));
         assert_eq!(
-            saved.find("shared@example.com").unwrap().access_token,
+            saved.active_key(CLAUDE_SLUG),
+            Some("claude-active@example.com")
+        );
+        assert_eq!(
+            saved
+                .find_provider_account(CLAUDE_SLUG, "shared@example.com")
+                .unwrap()
+                .access_token,
             "claude-at"
         );
         // Codex moved to the qualified account, and its login file followed.
@@ -128,14 +131,12 @@ fn switch_ambiguous_claude_prefix_does_not_fall_through_to_provider() {
     let _cfg = crate::store::ScopedConfigDir::new();
     let mut state = State::default();
     for email in ["dev1@e.com", "dev2@e.com"] {
-        let mut a = acct_with_cache(None);
-        a.email = Some(email.to_string());
-        state.upsert(a);
+        state.upsert_provider_account(CLAUDE_SLUG, claude_with_key(email));
     }
     state.upsert_provider_account("codex", codex_account("dev3@e.com", None));
     state.save().unwrap();
     let err = cmd_switch(Some("dev"), None).unwrap_err().to_string();
-    assert!(err.contains("ambiguous"), "{err}");
+    assert!(err.contains("more than one"), "{err}");
 }
 
 #[test]
