@@ -428,6 +428,34 @@ impl TokenLifecycle for ClaudeProvider {
 impl UsageSource for ClaudeProvider {
     // --- Usage --------------------------------------------------------------
 
+    fn fetch_quick_usage(&self, access_token: &str) -> Option<PResult<UsageSnapshot>> {
+        let to_window = |id: &str, label: &str, w: &usage::ProbeWindow| UsageWindow {
+            id: id.to_string(),
+            label: label.to_string(),
+            utilization: Some(w.pct),
+            resets_at: w.resets_at,
+        };
+        Some(
+            usage::probe(access_token)
+                .map_err(map_usage_error)
+                .map(|p| {
+                    let mut windows = Vec::new();
+                    if let Some(w) = &p.five_hour {
+                        windows.push(to_window("session", "5h", w));
+                    }
+                    if let Some(w) = &p.seven_day {
+                        windows.push(to_window("weekly", "7d", w));
+                    }
+                    UsageSnapshot {
+                        windows,
+                        fetched_at: Utc::now(),
+                        plan: None,
+                        reported: Default::default(),
+                    }
+                }),
+        )
+    }
+
     fn fetch_usage(&self, access_token: &str) -> PResult<UsageSnapshot> {
         let u = usage::fetch(access_token).map_err(map_usage_error)?;
         let mut windows: Vec<UsageWindow> = Vec::new();

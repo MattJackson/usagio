@@ -739,3 +739,50 @@ fn prepaid_balance_uses_the_currency_minor_unit_count() {
     assert_eq!(super::iso4217_minor_units("credits"), 2);
     assert_eq!(super::iso4217_minor_units("krw"), 0);
 }
+
+fn probe_headers(pairs: &'static [(&'static str, &'static str)]) -> Probe {
+    parse_probe_headers(&|name| {
+        pairs
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.to_string())
+    })
+}
+
+#[test]
+fn probe_headers_give_percent_and_reset_per_window() {
+    let p = probe_headers(&[
+        ("anthropic-ratelimit-unified-5h-utilization", "0.99"),
+        ("anthropic-ratelimit-unified-5h-status", "allowed_warning"),
+        ("anthropic-ratelimit-unified-5h-reset", "1796770800"),
+        ("anthropic-ratelimit-unified-7d-utilization", "0.26"),
+        ("anthropic-ratelimit-unified-7d-reset", "1797328800"),
+    ]);
+    let five = p.five_hour.expect("5h window");
+    assert!((five.pct - 99.0).abs() < 1e-9);
+    assert_eq!(five.resets_at.map(|t| t.timestamp()), Some(1796770800));
+    let seven = p.seven_day.expect("7d window");
+    assert!((seven.pct - 26.0).abs() < 1e-9);
+    assert_eq!(seven.resets_at.map(|t| t.timestamp()), Some(1797328800));
+}
+
+#[test]
+fn probe_rejected_window_counts_as_used_up() {
+    let p = probe_headers(&[
+        ("anthropic-ratelimit-unified-5h-utilization", "0.97"),
+        ("anthropic-ratelimit-unified-5h-status", "rejected"),
+    ]);
+    assert_eq!(p.five_hour.map(|w| w.pct), Some(100.0));
+    assert!(p.seven_day.is_none());
+}
+
+#[test]
+fn probe_without_usage_headers_has_no_windows() {
+    let p = probe_headers(&[("anthropic-ratelimit-unified-status", "allowed")]);
+    assert_eq!(p, Probe::default());
+}
+
+#[test]
+fn probe_sends_no_request_without_a_test_override() {
+    assert!(matches!(probe("token"), Err(FetchError::Other(_))));
+}

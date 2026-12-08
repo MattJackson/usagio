@@ -259,9 +259,15 @@ pub(crate) fn refresh_provider_usage_caches_with(
             if is_active {
                 out.active_fetched.insert(slug.to_string());
             }
-            let cu = match require(provider.usage_source())
-                .and_then(|usage| usage.fetch_account_usage(&access, &request_account))
-            {
+            let fetched = fetch_provider_usage(
+                provider.as_ref(),
+                &key,
+                &access,
+                &request_account,
+                is_active,
+                trigger,
+            );
+            let cu = match fetched {
                 Ok(snap) => {
                     record_usage_fetch_success(&tracker_key);
                     *out.fetched.entry(slug.to_string()).or_default() += 1;
@@ -367,6 +373,60 @@ pub(crate) fn refresh_provider_usage_caches_with(
         }
     }
     out
+}
+
+/// Read `key`'s usage. The active account near its limit (within the tight
+/// band of `trigger`) reads through the provider's quick reading when it has
+/// one: precise and off the usage endpoint's rate limit. Any account the
+/// usage endpoint answers 429 for falls back to it too. A quick reading
+/// carries only the fixed windows, so it keeps the last full reading's extras.
+fn fetch_provider_usage(
+    provider: &dyn providers::Provider,
+    key: &str,
+    access: &str,
+    account: &ProviderAccount,
+    is_active: bool,
+    trigger: f64,
+) -> providers::trait_def::PResult<providers::trait_def::UsageSnapshot> {
+    let slug = provider.provider_id();
+    let usage = require(provider.usage_source())?;
+    let quick = |reason: &str| {
+        let snap = usage.fetch_quick_usage(access)?;
+        Some(snap.map(|mut s| {
+            if let Some(prev) = &account.cached_usage {
+                s.reported = prev.reported.clone();
+            }
+            logging::log(&format!(
+                "event=quick_usage provider={slug} account={key} reason={reason}"
+            ));
+            s
+        }))
+    };
+    let near_limit = is_active
+        && account.cached_usage.as_ref().is_some_and(|cu| {
+            cu.session_pct
+                .unwrap_or(0.0)
+                .max(cu.weekly_pct.unwrap_or(0.0))
+                >= trigger - crate::watch::cadence::WATCH_TIGHT_BAND
+        });
+    if near_limit {
+        match quick("near_limit") {
+            Some(Ok(s)) => return Ok(s),
+            Some(Err(e)) => logging::log(&format!(
+                "event=quick_usage_failed provider={slug} account={key}: {e}; using the usage endpoint"
+            )),
+            None => {}
+        }
+    }
+    match usage.fetch_account_usage(access, account) {
+        Err(e @ providers::trait_def::ProviderError::RateLimited { .. }) if !near_limit => {
+            match quick("rate_limited") {
+                Some(Ok(s)) => Ok(s),
+                _ => Err(e),
+            }
+        }
+        other => other,
+    }
 }
 
 /// Run the notification triggers for one fresh reading (`curr`, not yet
