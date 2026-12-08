@@ -366,6 +366,20 @@ pub(crate) fn matching_active_blob(
 /// anything changed. A renewal whose live write failed left
 /// `live_write_pending`; while that marker still names the stored refresh
 /// token, the stored login is written back to the slot instead.
+/// Write `blob` into `provider`'s active slot, feeding the watchdog's
+/// secret-write health signal (a run of failures is the fd-exhaustion
+/// fingerprint; see `watchdog`).
+pub(crate) fn write_active_slot(
+    provider: &dyn Provider,
+    blob: &str,
+    identity: &IdentitySnapshot,
+) -> crate::providers::PResult<()> {
+    let result =
+        require(provider.active_slot()).and_then(|slot| slot.write_active_account(blob, identity));
+    crate::watchdog::record_keychain_result(result.is_ok());
+    result
+}
+
 pub(crate) fn refresh_provider_active_account(slug: &str) {
     let Some(provider) = providers::get(slug) else {
         return;
@@ -465,9 +479,11 @@ fn provider_active_refresh(
             let pending = acct.live_write_pending.as_deref()
                 == Some(logging::token_fingerprint(&acct.refresh_token).as_str());
             if pending && grant.refresh.as_deref() != Some(acct.refresh_token.as_str()) {
-                return match require(provider.active_slot()).and_then(|slot| {
-                    slot.write_active_account(&acct.secret_blob, &acct.identity_snapshot())
-                }) {
+                return match write_active_slot(
+                    provider,
+                    &acct.secret_blob,
+                    &acct.identity_snapshot(),
+                ) {
                     Ok(()) => ProviderRefreshOutcome::SlotRewritten,
                     Err(e) => {
                         logging::log(&format!(

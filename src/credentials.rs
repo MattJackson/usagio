@@ -220,39 +220,6 @@ pub(crate) fn is_active_key(key: &str, active: Option<&str>) -> bool {
     active.is_some_and(|a| a.eq_ignore_ascii_case(key))
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum FlagOutcome {
-    Flagged,
-    Rotated,
-    AlreadyFlagged,
-    Missing,
-}
-
-/// Set `needs_relogin` on `slug`'s `key` under the state lock, but only if the
-/// account still holds `failed_refresh_token` (the grant that just got
-/// `invalid_grant`).
-pub(crate) fn flag_needs_relogin_if_unchanged(
-    slug: &str,
-    key: &str,
-    failed_refresh_token: &str,
-) -> Result<FlagOutcome> {
-    with_state_lock(|_| {
-        let mut st = State::load()?;
-        let Some(a) = st.find_provider_account_mut(slug, key) else {
-            return Ok(FlagOutcome::Missing);
-        };
-        if a.refresh_token != failed_refresh_token {
-            return Ok(FlagOutcome::Rotated);
-        }
-        if a.needs_relogin {
-            return Ok(FlagOutcome::AlreadyFlagged);
-        }
-        a.needs_relogin = true;
-        st.save()?;
-        Ok(FlagOutcome::Flagged)
-    })
-}
-
 /// Proactively refresh every provider's INACTIVE accounts whose stored access
 /// token is within REFRESH_SKEW_SECS of expiry. The active account is
 /// deliberately skipped — the vendor CLI owns its rotation, so our refresh

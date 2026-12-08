@@ -79,12 +79,12 @@ pub(crate) fn http_agent() -> &'static ureq::Agent {
 const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 
 /// Serializes access to the shared active-identity keychain/file slot
-/// (`mirror_rotated_token` writes, `read_active_slot` reads) across threads
+/// (`active_slot_write` writes, `read_active_slot` reads) across threads
 /// in this process.
 ///
 /// concurrency-01 (v0.5.1 audit): nothing previously stopped the periodic
 /// poll thread's `run_cycle` and a user-triggered "Refresh usage now"
-/// `run_cycle` from both landing in `main.rs::mirror_inactive_rotation` for
+/// `run_cycle` from both writing the active slot for
 /// the same inactive account at the same time, when that account's email
 /// happens to match Claude Code's own active identity. Without a lock here,
 /// two `security delete-generic-password` + `add-generic-password` pairs (or
@@ -532,48 +532,8 @@ impl ActiveSlot for ClaudeProvider {
         }))
     }
 
-    /// Mirror a rotated blob (from an INACTIVE-account refresh) to wherever
-    /// Claude Code actually reads its credentials from on this OS. Claude
-    /// Code only uses the OS keychain on macOS (via the `security` CLI,
-    /// hence `keychain_write` routing through `Platform::secrets()` with the
-    /// exact service name Claude Code itself uses, see `keychain_service`); on
-    /// Linux and Windows it reads a plaintext
-    /// `~/.claude/.credentials.json` (`%USERPROFILE%\.claude\.credentials.json`
-    /// on Windows, or under `CLAUDE_CONFIG_DIR`) instead. Branch on `Platform::os_display_name()` (a
-    /// runtime check through the trait) rather than `cfg(target_os)`, per the
-    /// strict-cfg rule that OS forks outside `src/platform/` must route
-    /// through `Platform`.
-    ///
-    /// Overridden (rather than inheriting the `ActiveSlot` default) because
-    /// the default routes through `write_active_account`, which requires a full
-    /// `IdentitySnapshot` to rebuild `~/.claude.json` too — but mirroring a
-    /// rotated token must NOT touch identity at all, only the token bytes.
-    fn mirror_rotated_token(&self, blob: &str) -> PResult<()> {
-        parse_claude_blob(blob)?;
-        let to = if slot_is_keychain() {
-            format!("keychain:{}", keychain_service())
-        } else {
-            claude_credentials_json_path().map_or_else(
-                || "file:<no HOME>".to_string(),
-                |p| format!("file:{}", p.display()),
-            )
-        };
-        let result = active_slot_write(blob);
-        // The blob is claudeAiOauth-only (no identity); the caller logs the
-        // account (see `mirror_inactive_rotation`).
-        crate::logging::log(&format!(
-            "event=mirror provider={} to={to} result={}",
-            self.provider_id(),
-            match &result {
-                Ok(()) => "ok".to_string(),
-                Err(e) => format!("err:{e}"),
-            }
-        ));
-        result
-    }
-
     /// Read half of the active-account CAS refresh (see the trait doc). Reads
-    /// the exact same slot `mirror_rotated_token` writes: macOS keychain, or
+    /// the exact same slot `active_slot_write` writes: macOS keychain, or
     /// the plaintext credentials file on Linux/Windows.
     fn read_active_slot(&self) -> PResult<Option<String>> {
         active_slot_read()
@@ -1507,8 +1467,8 @@ mod tests {
     }
 
     #[test]
-    fn mirror_rotated_token_writes_the_blob_where_the_vendor_reads_it() {
-        // `mirror_rotated_token` logs via `logging::log`, which resolves
+    fn active_slot_write_puts_the_blob_where_the_vendor_reads_it() {
+        // The slot write logs via `logging::log`, which resolves
         // `store::config_dir()` — that panics in tests without a
         // `HOME_OVERRIDE` installed (see the tripwire in `store::config_dir`).
         // `ScopedConfigDir` installs that thread-local; reuse its tempdir as
@@ -1526,7 +1486,7 @@ mod tests {
                 }
             })
             .to_string();
-            let res = ClaudeProvider.mirror_rotated_token(&blob);
+            let res = active_slot_write(&blob);
             if crate::platform::current().os_display_name() == "macOS" {
                 // On macOS this round-trips through the real keychain
                 // abstraction; in a headless CI sandbox that may fail for
@@ -1551,15 +1511,7 @@ mod tests {
         });
     }
 
-    #[test]
-    fn mirror_rotated_token_rejects_non_claude_blob() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::env_lock::scoped_env_var("HOME", Some(dir.path().to_str().unwrap()), || {
-            assert!(ClaudeProvider.mirror_rotated_token("{}").is_err());
-        });
-    }
-
-    /// concurrency-01 (v0.5.1 audit): two threads racing `mirror_rotated_token`
+    /// concurrency-01 (v0.5.1 audit): two threads racing `active_slot_write`
     /// against the same slot must never panic, deadlock, or leave a
     /// half-written / unparseable blob behind — `ACTIVE_SLOT_LOCK` serializes
     /// every writer so the slot always ends up holding exactly one of the two
@@ -1569,7 +1521,7 @@ mod tests {
     /// here since headless CI has no Security.framework session (see the
     /// sibling test above).
     #[test]
-    fn mirror_rotated_token_survives_concurrent_writers_without_corruption() {
+    fn active_slot_write_survives_concurrent_writers_without_corruption() {
         let _cfg = crate::store::ScopedConfigDir::new();
         let dir = _cfg.home();
         crate::env_lock::scoped_env_var("HOME", Some(dir.to_str().unwrap()), || {
@@ -1606,20 +1558,20 @@ mod tests {
             let bb = blob_b.clone();
             // HOME_OVERRIDE is thread-local; the ScopedConfigDir on the test
             // thread doesn't propagate to spawned workers, so `config_dir()`'s
-            // tripwire (via `mirror_rotated_token` → `logging::log`) would
+            // tripwire (via `active_slot_write` → `logging::log`) would
             // panic there. Install the same override on each worker up-front.
             let home_for_t1 = dir.clone();
             let home_for_t2 = dir.clone();
             let t1 = std::thread::spawn(move || {
                 crate::store::set_home_override(Some(home_for_t1));
                 for _ in 0..20 {
-                    let _ = ClaudeProvider.mirror_rotated_token(&ba);
+                    let _ = active_slot_write(&ba);
                 }
             });
             let t2 = std::thread::spawn(move || {
                 crate::store::set_home_override(Some(home_for_t2));
                 for _ in 0..20 {
-                    let _ = ClaudeProvider.mirror_rotated_token(&bb);
+                    let _ = active_slot_write(&bb);
                 }
             });
             t1.join().unwrap();
@@ -1701,29 +1653,6 @@ mod tests {
             let prior: Value = serde_json::from_str(prior).unwrap();
             assert_eq!(after, prior, "~/.claude.json was left on the new account");
         });
-    }
-
-    #[test]
-    fn mirror_rotated_token_logs_where_it_wrote() {
-        if crate::platform::current().os_display_name() == "macOS" {
-            return; // would hit the real keychain
-        }
-        let cfg = crate::store::ScopedConfigDir::new();
-        let dir = cfg.home();
-        crate::env_lock::scoped_env_var("HOME", Some(dir.to_str().unwrap()), || {
-            ClaudeProvider
-                .mirror_rotated_token(&blob_with("at", 1))
-                .unwrap();
-        });
-        let log = std::fs::read_to_string(crate::store::config_dir().unwrap().join("usagio.log"))
-            .unwrap();
-        assert!(
-            log.contains(&format!(
-                "to=file:{} result=ok",
-                dir.join(".claude/.credentials.json").display()
-            )),
-            "log was: {log}"
-        );
     }
 
     #[test]

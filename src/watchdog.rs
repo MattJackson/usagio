@@ -88,7 +88,7 @@ static KEYCHAIN_OK_TOTAL: AtomicU32 = AtomicU32::new(0);
 
 /// Record the outcome of a keychain/secret write. A success resets the
 /// consecutive-failure counter to zero; a failure increments it. Called from
-/// the keychain write path (`main::keychain_write`) so the watchdog can detect
+/// the active-slot write path (`lifecycle::write_active_slot`) so the watchdog can detect
 /// the EMFILE-from-fd-exhaustion fingerprint without threading a counter
 /// through every call site.
 pub(crate) fn record_keychain_result(ok: bool) {

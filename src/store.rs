@@ -228,11 +228,6 @@ impl std::fmt::Display for AmbiguousSelector {
 
 impl std::error::Error for AmbiguousSelector {}
 
-/// Whether `e` is an [`AmbiguousSelector`] error.
-pub(crate) fn is_ambiguous_selector(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<AmbiguousSelector>().is_some()
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PendingSwitch {
     pub(crate) key: String,

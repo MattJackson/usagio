@@ -297,8 +297,7 @@ fn commit_provider_switch_guarded(
         });
         state.save()?;
         if !credentials_written {
-            require(provider.active_slot())
-                .and_then(|slot| slot.write_active_account(&acct.secret_blob, &identity))
+            crate::lifecycle::write_active_slot(provider, &acct.secret_blob, &identity)
                 .map_err(|e| anyhow!("switching {slug} account: {e}"))?;
             state.upsert_provider_account(slug, acct.clone());
             state

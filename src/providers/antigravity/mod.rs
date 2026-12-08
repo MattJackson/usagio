@@ -376,26 +376,6 @@ impl ActiveSlot for AntigravityProvider {
     fn read_active_slot(&self) -> PResult<Option<String>> {
         slot_read()
     }
-
-    /// An inactive account's rotation must never overwrite a different live
-    /// login.
-    fn mirror_rotated_token(&self, blob: &str) -> PResult<()> {
-        let incoming = self
-            .identify_credential(blob)
-            .ok_or(ProviderError::NotLoggedIn)?;
-        let current = self
-            .read_active_identity()?
-            .ok_or(ProviderError::NotLoggedIn)?;
-        if !self
-            .account_identifier(&current)
-            .eq_ignore_ascii_case(&incoming.key)
-        {
-            return Err(ProviderError::Other(
-                "active Antigravity identity changed; rotation was not mirrored".into(),
-            ));
-        }
-        self.write_active_account(blob, &current)
-    }
 }
 
 impl CredentialSync for AntigravityProvider {

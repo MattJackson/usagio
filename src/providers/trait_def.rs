@@ -1059,38 +1059,16 @@ pub(crate) trait ActiveSlot: Send + Sync {
     /// Read whatever the vendor CLI currently considers the active identity.
     fn read_active_identity(&self) -> PResult<Option<IdentitySnapshot>>;
 
-    /// Persist `blob` to the vendor CLI's OS-native credential storage for
-    /// wherever `read_active_identity` would report as the current login.
-    ///
-    /// Called ONLY after usagio refreshes an INACTIVE account's token
-    /// server-side (see `credentials::refresh_inactive_if_stale`) — never for
-    /// the active account, which the vendor CLI itself owns rotation for.
-    /// Without this mirror step, state.json would race ahead of whatever
-    /// on-disk / keychain blob the vendor CLI reads on its next invocation,
-    /// silently reintroducing the "never re-login" regression this exists to
-    /// close.
-    ///
-    /// The default impl delegates to `write_active_account` using the
-    /// current identity.
-    fn mirror_rotated_token(&self, blob: &str) -> PResult<()> {
-        match self.read_active_identity()? {
-            Some(id) => self.write_active_account(blob, &id),
-            None => Err(ProviderError::NotLoggedIn),
-        }
-    }
-
     /// Read the vendor CLI's current OS-native credential blob for whichever
-    /// account it currently considers active — the same slot
-    /// `mirror_rotated_token` writes to (macOS keychain, or the on-disk
-    /// credentials file on Linux/Windows).
+    /// account it currently considers active — the slot `write_active_account`
+    /// writes (macOS keychain, or the on-disk credentials file on Linux/Windows).
     ///
     /// This is the read half of the compare-and-swap the ACTIVE account's
-    /// refresh cycle uses (`lifecycle::active_refresh_cas`): usagio reads this
+    /// refresh cycle uses (`lifecycle::refresh_provider_active_account`): usagio reads this
     /// slot before AND after its own `/token` POST to detect whether the
     /// vendor CLI rotated the same slot concurrently, without introducing any
     /// new OS-specific code outside `platform/*` — providers implement this
-    /// purely in terms of `Platform::secrets()` / `credential_paths()`, the
-    /// same primitives `mirror_rotated_token` already uses.
+    /// purely in terms of `Platform::secrets()` / `credential_paths()`.
     ///
     /// `Ok(None)` means the slot is empty (nothing captured yet).
     fn read_active_slot(&self) -> PResult<Option<String>>;
