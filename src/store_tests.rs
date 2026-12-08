@@ -1,5 +1,6 @@
 use super::*;
 use crate::providers::CLAUDE_SLUG as C;
+use crate::test_support::mock_claude_blob;
 /// A Claude account keyed by `email`; its tokens are "acc"/"ref".
 fn acct(email: &str) -> ProviderAccount {
     ProviderAccount {
