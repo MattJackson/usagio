@@ -27,7 +27,6 @@ pub(crate) mod usage;
 use std::process::ExitStatus;
 
 use chrono::{DateTime, TimeZone, Utc};
-use serde::Deserialize;
 use serde_json::Value;
 
 use std::path::PathBuf;

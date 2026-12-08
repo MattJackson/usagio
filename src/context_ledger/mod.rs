@@ -17,6 +17,7 @@ macro_rules! ledger_warn {
         let _ = writeln!(std::io::stderr(), $($arg)*);
     }};
 }
+pub(crate) use ledger_warn;
 
 pub(crate) mod cli;
 

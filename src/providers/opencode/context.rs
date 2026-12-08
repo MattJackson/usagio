@@ -16,6 +16,7 @@
 //! `.jsonc` may contain comments and trailing commas — strip both before
 //! parsing.
 
+use crate::context_ledger::ledger_warn;
 use crate::context_ledger::{tokenize, ItemKind, LedgerError, LedgerItem};
 use std::fs;
 use std::path::{Path, PathBuf};

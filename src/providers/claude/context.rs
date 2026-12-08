@@ -22,6 +22,7 @@
 //!   (`mcpServers` + `projects.<path>.mcpServers`), `<project>/.mcp.json`,
 //!   and (legacy fallback) `~/.claude/settings.json` `mcpServers`
 
+use crate::context_ledger::ledger_warn;
 use crate::context_ledger::{
     injected_frontmatter, push_frontmatter_if_exists, tokenize, ItemKind, LedgerError, LedgerItem,
 };
