@@ -22,6 +22,8 @@ use std::sync::OnceLock;
 // every slug used below.
 #[cfg(feature = "amazon-q")]
 mod amazon_q;
+#[cfg(feature = "antigravity")]
+mod antigravity;
 #[cfg(feature = "claude")]
 pub(crate) mod claude;
 #[cfg(feature = "cline")]
@@ -134,6 +136,8 @@ fn build() -> Vec<Box<dyn Provider>> {
     v.push(synthetic::new());
     #[cfg(feature = "vertex-ai")]
     v.push(vertex_ai::new());
+    #[cfg(feature = "antigravity")]
+    v.push(antigravity::new());
 
     v
 }

@@ -34,6 +34,7 @@ default = [
     "fireworks",
     "synthetic",
     "vertex-ai",
+    "antigravity",
 ]
 # Opt in to real OpenAI tokenization (o200k_base BPE) for Context Ledger. Off by
 # default — the ~2MB tiktoken binary cost isn't worth it for a ±20% signal that
@@ -64,6 +65,7 @@ zai = []
 fireworks = []
 synthetic = []
 vertex-ai = []
+antigravity = []
 
 [dependencies]
 anyhow = "1"
