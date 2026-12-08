@@ -1,0 +1,483 @@
+use super::api;
+use super::*;
+use serde_json::json;
+
+/// A go-keyring JSON payload in agy's shape, with fake tokens.
+fn agy_json(email: &str, access: &str, refresh: &str, expiry: &str) -> String {
+    json!({
+        "token": {
+            "access_token": access,
+            "token_type": "Bearer",
+            "refresh_token": refresh,
+            "expiry": expiry,
+            "expires_in": 3599
+        },
+        "auth_method": "consumer",
+        "id_token_email": email
+    })
+    .to_string()
+}
+
+/// The same payload wrapped the way go-keyring stores it on macOS.
+fn agy_blob(email: &str, access: &str, refresh: &str, expiry: &str) -> String {
+    format!(
+        "{B64_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(agy_json(email, access, refresh, expiry))
+    )
+}
+
+fn far_future() -> String {
+    "2099-01-01T00:00:00.123456-08:00".to_string()
+}
+
+#[test]
+fn identity_and_capabilities_are_locked() {
+    let p = AntigravityProvider;
+    assert_eq!(p.provider_id(), "antigravity");
+    assert_eq!(p.display_name(), "Antigravity");
+    let caps = p.capabilities();
+    assert!(caps.supports_usage);
+    assert!(caps.supports_switching);
+    assert!(!caps.supports_launch);
+    assert!(caps.supports_email_capture);
+    assert_eq!(caps.secret_backend, SecretBackend::Keychain);
+    assert_eq!(caps.capture_mode, CaptureMode::CredsOnDisk);
+    assert_eq!(p.window_order(), &["session", "weekly"]);
+    assert!(p.login_capture().is_some());
+    assert!(p.token_lifecycle().is_some());
+    assert!(p.usage_source().is_some());
+    assert!(p.plan_check().is_some());
+    assert!(p.active_slot().is_some());
+    assert!(p.launcher().is_none());
+    assert!(p.client_handoff().is_none());
+}
+
+#[test]
+fn wrapped_blob_decodes_and_parses() {
+    let blob = agy_blob("user@example.com", "ya29.fake", "1//fake-rt", &far_future());
+    let d = decode_blob(&blob).unwrap();
+    assert!(d.wrapped);
+    assert_eq!(email_of(&d).as_deref(), Some("user@example.com"));
+    let g = AntigravityProvider.parse_stored_blob(&blob).unwrap();
+    assert_eq!(g.access, "ya29.fake");
+    assert_eq!(g.refresh.as_deref(), Some("1//fake-rt"));
+    assert!(g.expires_in_secs > 0);
+}
+
+#[test]
+fn plain_json_blob_is_accepted_too() {
+    // go-keyring's Secret Service backend stores the JSON unwrapped.
+    let blob = agy_json("user@example.com", "ya29.fake", "1//fake-rt", &far_future());
+    let d = decode_blob(&blob).unwrap();
+    assert!(!d.wrapped);
+    assert_eq!(
+        AntigravityProvider.parse_stored_blob(&blob).unwrap().access,
+        "ya29.fake"
+    );
+}
+
+#[test]
+fn unchanged_blob_round_trips_byte_for_byte() {
+    let blob = agy_blob("user@example.com", "ya29.fake", "1//fake-rt", &far_future());
+    let d = decode_blob(&blob).unwrap();
+    assert_eq!(encode_blob(&d), blob);
+}
+
+#[test]
+fn trailing_newline_from_the_keychain_is_ignored() {
+    let blob = agy_blob("user@example.com", "ya29.fake", "1//fake-rt", &far_future());
+    assert!(decode_blob(&format!("{blob}\n")).is_ok());
+}
+
+#[test]
+fn bad_blobs_are_rejected() {
+    assert!(decode_blob("go-keyring-base64:!!!not-base64").is_err());
+    assert!(decode_blob("not json").is_err());
+    assert!(decode_blob("[1,2]").is_err());
+    let no_access = json!({"token": {"refresh_token": "x"}, "id_token_email": "a@b.c"});
+    assert!(AntigravityProvider
+        .parse_stored_blob(&no_access.to_string())
+        .is_err());
+}
+
+#[test]
+fn patch_keeps_encoding_and_metadata_and_refresh_token() {
+    let blob = agy_blob("user@example.com", "ya29.old", "1//keep-me", &far_future());
+    let grant = TokenGrant {
+        access: "ya29.new".into(),
+        refresh: None,
+        expires_in_secs: 3599,
+    };
+    let patched = AntigravityProvider
+        .patch_stored_blob(&blob, &grant)
+        .unwrap();
+    assert!(patched.starts_with(B64_PREFIX));
+    let d = decode_blob(&patched).unwrap();
+    assert_eq!(d.json["token"]["access_token"], "ya29.new");
+    assert_eq!(d.json["token"]["refresh_token"], "1//keep-me");
+    assert_eq!(d.json["token"]["token_type"], "Bearer");
+    assert_eq!(d.json["token"]["expires_in"], 3599);
+    assert_eq!(d.json["auth_method"], "consumer");
+    assert_eq!(d.json["id_token_email"], "user@example.com");
+    // Expiry is a Go-parseable RFC 3339 timestamp about an hour out.
+    let exp = expires_at(&d).unwrap();
+    let ahead = exp - Utc::now().timestamp();
+    assert!((3500..=3600).contains(&ahead), "{ahead}");
+
+    // A rotated refresh token replaces the old one; plain JSON stays plain.
+    let plain = agy_json("user@example.com", "ya29.old", "1//old", &far_future());
+    let rotated = TokenGrant {
+        refresh: Some("1//new".into()),
+        ..grant
+    };
+    let patched = AntigravityProvider
+        .patch_stored_blob(&plain, &rotated)
+        .unwrap();
+    assert!(patched.starts_with('{'));
+    let d = decode_blob(&patched).unwrap();
+    assert_eq!(d.json["token"]["refresh_token"], "1//new");
+}
+
+#[test]
+fn identify_and_freshness() {
+    let p = AntigravityProvider;
+    let fresh = agy_blob("User@Example.com", "ya29.a", "1//r", &far_future());
+    assert_eq!(
+        p.identify_credential(&fresh),
+        Some(AccountKey::new("antigravity", "user@example.com"))
+    );
+    assert_eq!(p.credential_freshness(&fresh), CredentialFreshness::Fresh);
+
+    let expired = agy_blob("u@example.com", "ya29.a", "1//r", "2001-01-01T00:00:00Z");
+    assert_eq!(
+        p.credential_freshness(&expired),
+        CredentialFreshness::Expired
+    );
+
+    let soon = (Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+    let soon = agy_blob("u@example.com", "ya29.a", "1//r", &soon);
+    assert!(matches!(
+        p.credential_freshness(&soon),
+        CredentialFreshness::ExpiresIn(_)
+    ));
+
+    assert_eq!(p.credential_freshness("junk"), CredentialFreshness::Invalid);
+    let anon = json!({"token": {"access_token": "a"}}).to_string();
+    assert_eq!(p.credential_freshness(&anon), CredentialFreshness::Invalid);
+    assert!(p.identify_credential(&anon).is_none());
+    assert!(p.credential_paths().is_empty());
+}
+
+#[test]
+fn account_key_is_the_lowercased_email() {
+    let d = decode_blob(&agy_blob("Mixed@Example.COM", "a", "r", &far_future())).unwrap();
+    let id = identity_of(&d, email_of(&d));
+    assert_eq!(
+        AntigravityProvider.account_identifier(&id),
+        "mixed@example.com"
+    );
+}
+
+#[test]
+fn write_refuses_unusable_blobs() {
+    let p = AntigravityProvider;
+    let id = IdentitySnapshot {
+        email: None,
+        uuid: None,
+        display_name: None,
+        native_blob: json!({}),
+    };
+    assert!(matches!(
+        p.write_active_account("  ", &id),
+        Err(ProviderError::NotLoggedIn)
+    ));
+    assert!(p.write_active_account("not json", &id).is_err());
+    let no_access = json!({"token": {}}).to_string();
+    assert!(p.write_active_account(&no_access, &id).is_err());
+}
+
+#[test]
+fn user_agent_names_antigravity() {
+    // The backend answers UNSUPPORTED_CLIENT / 403 to any other product token.
+    let ua = api::user_agent();
+    assert!(ua.starts_with("antigravity/"), "{ua}");
+    assert_eq!(ua.split(' ').count(), 2, "{ua}");
+    let body = api::load_code_assist_body();
+    assert_eq!(body["metadata"]["ideType"], "ANTIGRAVITY");
+    assert_eq!(body["metadata"]["pluginType"], "GEMINI");
+}
+
+#[test]
+fn refresh_response_parses() {
+    let r = api::parse_refresh_response(&json!({
+        "access_token": "ya29.new", "expires_in": 3599, "token_type": "Bearer",
+        "scope": "openid", "id_token": "x.y.z"
+    }))
+    .unwrap();
+    assert_eq!(r.access_token, "ya29.new");
+    assert_eq!(r.refresh_token, None);
+    assert_eq!(r.expires_in, 3599);
+    assert!(api::parse_refresh_response(&json!({"error": "invalid_grant"})).is_err());
+}
+
+// --- loadCodeAssist -----------------------------------------------------------
+
+/// Redacted from a live free-tier `loadCodeAssist` response (2026-12-08).
+fn load_free() -> serde_json::Value {
+    json!({
+        "currentTier": {"id": "free-tier", "name": "Antigravity"},
+        "allowedTiers": [
+            {"id": "free-tier", "name": "Antigravity", "isDefault": true},
+            {"id": "standard-tier", "name": "Antigravity", "userDefinedCloudaicompanionProject": true}
+        ],
+        "cloudaicompanionProject": "fake-project-12345",
+        "gcpManaged": false,
+        "paidTier": {"id": "free-tier", "name": "Antigravity Starter Quota"},
+        "isWorkspaceUser": false
+    })
+}
+
+#[test]
+fn load_code_assist_yields_project_and_plan() {
+    let load = load_free();
+    assert_eq!(
+        api::project_of(&load).as_deref(),
+        Some("fake-project-12345")
+    );
+    assert!(api::is_free_tier(&load));
+    let plan = api::parse_plan(&load).unwrap();
+    assert_eq!(plan.label.as_deref(), Some("Free"));
+    assert!(plan.active, "free accounts still have a weekly allowance");
+
+    let pro = json!({"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+                     "currentTier": {"id": "standard-tier"},
+                     "cloudaicompanionProject": {"id": "nested-project"}});
+    assert!(!api::is_free_tier(&pro));
+    assert_eq!(api::project_of(&pro).as_deref(), Some("nested-project"));
+    assert_eq!(api::parse_plan(&pro).unwrap().label.as_deref(), Some("Pro"));
+    let ultra = json!({"paidTier": {"id": "g1-ultra-tier"}});
+    assert_eq!(
+        api::parse_plan(&ultra).unwrap().label.as_deref(),
+        Some("Ultra")
+    );
+    let other = json!({"paidTier": {"id": "mystery-tier", "name": "Mystery"}});
+    assert_eq!(
+        api::parse_plan(&other).unwrap().label.as_deref(),
+        Some("Mystery")
+    );
+
+    // An ineligible account (what a non-Antigravity UA sees) has no plan.
+    let ineligible = json!({"ineligibleTiers": [{"reasonCode": "UNSUPPORTED_CLIENT"}]});
+    assert_eq!(api::project_of(&ineligible), None);
+    assert!(!api::parse_plan(&ineligible).unwrap().active);
+    assert!(api::parse_plan(&json!({})).is_none());
+}
+
+// --- retrieveUserQuotaSummary -------------------------------------------------
+
+/// Shape of a live `retrieveUserQuotaSummary` response (2026-12-08), with
+/// usage filled in so the mapping is exercised.
+fn quota_summary() -> serde_json::Value {
+    json!({
+        "groups": [
+            {
+                "buckets": [
+                    {"bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining",
+                     "window": "weekly", "resetTime": "2026-12-15T18:32:02Z",
+                     "remainingFraction": 0.25},
+                    {"bucketId": "gemini-5h", "displayName": "Five Hour Limit Remaining",
+                     "window": "5h", "resetTime": "2026-12-08T23:00:00Z",
+                     "remainingFraction": 0.9}
+                ],
+                "displayName": "Gemini Models",
+                "description": "Models within this group: Gemini Flash, Gemini Pro"
+            },
+            {
+                "buckets": [
+                    {"bucketId": "3p-weekly", "displayName": "Weekly Limit Remaining",
+                     "window": "weekly", "remainingFraction": 1},
+                    {"bucketId": "3p-5h", "displayName": "Five Hour Limit Remaining",
+                     "window": "5h", "resetTime": "2026-12-08T20:00:00Z",
+                     "remainingFraction": 0}
+                ],
+                "displayName": "Claude and GPT models",
+                "description": "Models within this group: Claude Opus, Claude Sonnet, GPT-OSS"
+            }
+        ],
+        "description": "Within each group, models share a weekly limit and a 5-hour limit."
+    })
+}
+
+fn approx(a: Option<f64>, b: f64) -> bool {
+    a.is_some_and(|a| (a - b).abs() < 1e-9)
+}
+
+#[test]
+fn primary_group_maps_to_session_and_weekly() {
+    let (windows, reported) = api::parse_quota_summary(&quota_summary(), false);
+    let ids: Vec<&str> = windows.iter().map(|w| w.id.as_str()).collect();
+    assert_eq!(ids, ["session", "weekly"]);
+    assert_eq!(windows[0].label, "5h");
+    assert!(approx(windows[0].utilization, 10.0));
+    assert_eq!(
+        windows[0].resets_at.unwrap().to_rfc3339(),
+        "2026-12-08T23:00:00+00:00"
+    );
+    assert_eq!(windows[1].label, "7d");
+    assert!(approx(windows[1].utilization, 75.0));
+
+    // The other group rides along as scoped limits, labelled by group.
+    let scoped: Vec<(&str, &str)> = reported
+        .scoped_limits
+        .iter()
+        .map(|w| (w.id.as_str(), w.label.as_str()))
+        .collect();
+    assert_eq!(
+        scoped,
+        [
+            ("3p-weekly", "Claude and GPT models 7d"),
+            ("3p-5h", "Claude and GPT models 5h")
+        ]
+    );
+    assert!(approx(reported.scoped_limits[0].utilization, 0.0));
+    assert!(reported.scoped_limits[0].resets_at.is_none());
+    assert!(approx(reported.scoped_limits[1].utilization, 100.0));
+    assert!(reported.reset_grants.is_empty());
+}
+
+#[test]
+fn free_tier_keeps_only_the_primary_group() {
+    // Matches `agy -p /usage`, which hides the third-party group on free plans.
+    let (windows, reported) = api::parse_quota_summary(&quota_summary(), true);
+    assert_eq!(windows.len(), 2);
+    assert!(reported.scoped_limits.is_empty());
+}
+
+#[test]
+fn live_free_tier_shape_matches_the_agy_oracle() {
+    // agy's `/usage` reported: Gemini Models / gemini-weekly / weekly /
+    // remaining_fraction 1 / reset 2026-12-15T18:23:39Z — and nothing else.
+    let body = json!({
+        "groups": [
+            {"buckets": [{"bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining",
+                          "window": "weekly", "resetTime": "2026-12-15T18:23:39Z",
+                          "remainingFraction": 1}],
+             "displayName": "Gemini Models"},
+            {"buckets": [{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1},
+                         {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1}],
+             "displayName": "Claude and GPT models"}
+        ]
+    });
+    let (windows, reported) = api::parse_quota_summary(&body, true);
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].id, "weekly");
+    assert!(approx(windows[0].utilization, 0.0));
+    assert_eq!(
+        windows[0].resets_at.unwrap().to_rfc3339(),
+        "2026-12-15T18:23:39+00:00"
+    );
+    assert!(reported.is_empty());
+    // Into the core's cache shape: weekly only, no session.
+    let snap = UsageSnapshot {
+        windows,
+        fetched_at: Utc::now(),
+        plan: None,
+        reported,
+    };
+    let cu = crate::rows::cached_from_usage_snapshot(&snap);
+    assert_eq!(cu.weekly_pct, Some(0.0));
+    assert_eq!(cu.session_pct, None);
+}
+
+#[test]
+fn gemini_group_is_primary_wherever_it_sits() {
+    let body = json!({"groups": [
+        {"displayName": "Claude and GPT models",
+         "buckets": [{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.5}]},
+        {"displayName": "Gemini Models",
+         "buckets": [{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.8}]}
+    ]});
+    let (windows, reported) = api::parse_quota_summary(&body, false);
+    assert_eq!(windows.len(), 1);
+    assert!(approx(windows[0].utilization, 20.0));
+    assert_eq!(reported.scoped_limits[0].id, "3p-weekly");
+}
+
+#[test]
+fn odd_buckets_degrade_gracefully() {
+    let body = json!({"groups": [{"displayName": "Gemini Models", "buckets": [
+        {"bucketId": "gemini-weekly", "window": "weekly", "remainingAmount": "40"},
+        {"bucketId": "gemini-daily", "window": "daily", "remainingFraction": 0.5},
+        {"bucketId": "gemini-5h", "window": "5h", "disabled": true, "remainingFraction": 0},
+        {"bucketId": "gemini-weekly-2", "window": "weekly", "remainingFraction": 1.7}
+    ]}]});
+    let (windows, reported) = api::parse_quota_summary(&body, false);
+    // An amount without a denominator gives no percentage; a disabled bucket
+    // is skipped; only the first weekly bucket fills the fixed window.
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].id, "weekly");
+    assert_eq!(windows[0].utilization, None);
+    let scoped: Vec<&str> = reported
+        .scoped_limits
+        .iter()
+        .map(|w| w.id.as_str())
+        .collect();
+    assert_eq!(scoped, ["gemini-daily", "gemini-weekly-2"]);
+    assert_eq!(reported.scoped_limits[0].label, "Gemini Models daily");
+    // Out-of-range fractions clamp.
+    assert!(approx(reported.scoped_limits[1].utilization, 0.0));
+
+    let (w, r) = api::parse_quota_summary(&json!({}), false);
+    assert!(w.is_empty() && r.is_empty());
+}
+
+#[test]
+fn banked_resets_become_reset_grants() {
+    let mut body = quota_summary();
+    body["bankedResets"] = json!([
+        {"resetId": "r1", "displayLabel": "Launch reset", "expireTime": "2027-01-01T00:00:00Z",
+         "claimable": true, "remainingCount": 2, "bucketIds": ["gemini-weekly", "3p-5h", "gone"]},
+        {"resetId": "r2", "ineligibleReason": "QUOTA_SUMMARY_BANKED_RESET_INELIGIBLE_REASON_USAGE_BELOW_THRESHOLD",
+         "bucketIds": ["gemini-5h"]},
+        {"displayLabel": "no id, skipped"}
+    ]);
+    let (_, reported) = api::parse_quota_summary(&body, false);
+    let g = &reported.reset_grants;
+    assert_eq!(g.len(), 2);
+    assert_eq!(g[0].label, "Launch reset");
+    assert_eq!(g[0].resets_left, 2);
+    assert!(g[0].usable_now);
+    assert_eq!(
+        g[0].expires_at.unwrap().to_rfc3339(),
+        "2027-01-01T00:00:00+00:00"
+    );
+    assert!(g[0].clears_weekly());
+    assert!(!g[0].clears_session());
+    assert_eq!(g[0].clears[0].pct, Some(75.0));
+    assert_eq!(g[0].clears[1].key, "3p-5h");
+    assert_eq!(g[0].clears[2].key, "gone");
+    assert!(g[0].is_ready());
+    // Count omitted (proto3 zero-drop) still means one reset; not claimable.
+    assert_eq!(g[1].resets_left, 1);
+    assert!(!g[1].usable_now);
+    assert!(g[1].clears_session());
+    assert!(!g[1].is_ready());
+    assert_ne!(g[0].id, g[1].id);
+}
+
+#[test]
+fn client_secrets_are_found_in_binary_bytes() {
+    // Built at runtime so the source holds nothing secret-shaped.
+    let prefix = format!("{}-", "GOCSPX");
+    let a = format!("{prefix}{}", "a".repeat(28));
+    let b = format!("{prefix}{}", "B_9-".repeat(7));
+    let too_long = format!("{prefix}{}", "c".repeat(29));
+    let too_short = format!("{prefix}{}", "d".repeat(27));
+    let bytes =
+        format!("\x00junk{a}\x00more\x01{too_long}\x02{b}\x03{prefix}\x00{a}\x07{too_short}\x00");
+    // A longer run (Go packs literals together) yields its first 28 chars.
+    let packed = format!("{prefix}{}", "c".repeat(28));
+    assert_eq!(api::scan_client_secrets(bytes.as_bytes()), [a, packed, b]);
+    assert!(api::scan_client_secrets(b"").is_empty());
+    assert!(api::scan_client_secrets(prefix.as_bytes()).is_empty());
+}
