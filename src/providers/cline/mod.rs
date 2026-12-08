@@ -24,6 +24,10 @@ struct ClineProvider;
 // vendor's own quota endpoint — the Cline binary itself has no
 // aggregate usage API (Cline hub subscription excepted).
 impl Provider for ClineProvider {
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/cline.png").as_slice())
+    }
+
     fn provider_id(&self) -> &'static str {
         "cline"
     }

@@ -1,9 +1,7 @@
 //! The background poll loop: cadence, wake-ups, the single-engine lock.
 
 use super::model::{build_snapshot, now_utc};
-use crate::poll::trackers::set_current_loop_interval_secs;
 use crate::providers;
-use crate::providers::CLAUDE_SLUG;
 use crate::store::State;
 use crate::watch::cadence::{Cadence, TRIGGER_PCT, WATCH_INTERVAL_SECS};
 use crate::watch::cycle::{watch_cycle, CycleOutcome, SwapGuards};
@@ -182,9 +180,7 @@ pub(crate) fn poll_loop_with(opts: &LoopOpts) {
     // closed (e.g. an account that reset/boosted while usagio wasn't running).
     let mut first_cycle = true;
     loop {
-        // v0.8.0: publish current loop cadence so the fetch-floor projection
-        // uses the correct horizon under 429 backoff (see main.rs).
-        set_current_loop_interval_secs(cadence.current_for(CLAUDE_SLUG));
+        // Publish each provider's loop cadence for its fetch backoff.
         for p in providers::all() {
             crate::poll::trackers::set_provider_interval_secs(
                 p.provider_id(),

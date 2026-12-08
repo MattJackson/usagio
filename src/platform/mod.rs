@@ -654,10 +654,10 @@ mod tests {
         let start = String::from_utf8(output.stdout).unwrap();
         let token = serde_json::json!({"pid": pid, "start": start.trim()}).to_string();
         let alive = super::daemon_instance_alive(pid, start.trim());
-        let pending = crate::providers::ClientHandoff::verify_handoff_stopped(
-            &crate::providers::codex::CodexProvider,
-            &token,
-        );
+        let codex = crate::providers::get("codex")
+            .and_then(|p| p.client_handoff())
+            .expect("codex handoff");
+        let pending = codex.verify_handoff_stopped(&token);
         let wrong_generation = super::daemon_instance_alive(pid, "Thu Jan  1 00:00:07 1970");
         let unknown_generation = super::daemon_instance_alive(pid, "not a start time");
         child.kill().unwrap();
@@ -668,11 +668,7 @@ mod tests {
         // An unparseable record is "can't tell", never "stopped".
         assert!(unknown_generation.is_err());
         assert!(!super::daemon_instance_alive(pid, start.trim()).unwrap());
-        crate::providers::ClientHandoff::verify_handoff_stopped(
-            &crate::providers::codex::CodexProvider,
-            &token,
-        )
-        .unwrap();
+        codex.verify_handoff_stopped(&token).unwrap();
     }
 
     #[test]

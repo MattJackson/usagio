@@ -5,15 +5,15 @@ use crate::countdown::{AccountUsage, BlockingWindow, DisplayState};
 use crate::display::age_str;
 use crate::env_override::env_override_active;
 use crate::providers::trait_def::ReportedUsage;
-use crate::providers::{CaptureMode, Provider, SeverityBands, CLAUDE_SLUG};
-use crate::rows::{row_from_account, row_from_provider_account, Row};
+use crate::providers::{CaptureMode, Provider, SeverityBands};
+use crate::rows::{row_from_provider_account, Row};
 use crate::store::State;
 use crate::watch::cadence::TRIGGER_PCT;
 use crate::{countdown, providers};
 use chrono::{DateTime, Utc};
 
 /// One rate-limit / quota window as displayed under an account's submenu. `id`
-/// is the provider's own window slug ("session"/"weekly"/"opus" for Claude);
+/// is the provider's own window slug ("session"/"weekly");
 /// `label` is the short human string ("5h"/"7d"/"Opus 7d").
 #[derive(Clone)]
 pub(super) struct WindowView {
@@ -309,7 +309,7 @@ fn flat_account_order(sections: &[ProviderSection], now: DateTime<Utc>) -> Vec<(
 /// Partition `snap.account_order` by provider,
 /// preserving the within-provider order the global comparator produced, then
 /// sort provider groups alphabetically by display name so a two-provider menu
-/// always reads Claude → Codex regardless of `providers::all()` registration
+/// always reads alphabetically regardless of `providers::all()` registration
 /// order. The `account_order` global sort still decides who comes first WITHIN
 /// a provider (soonest-reset first, locked accounts sink, etc.) — this
 /// grouping just brackets those runs by provider so each block sits under one
@@ -327,17 +327,16 @@ pub(super) fn provider_grouped_order(snap: &Snapshot) -> Vec<(usize, Vec<usize>)
     groups
 }
 
-/// Build one account's rendered view from a v1 `Row`. v1 state only has
-/// Claude accounts, so the window set is fixed (session / weekly / opus); the
-/// window IDs come from `provider.window_order()` so this is trivially
-/// generalizable when state v2 lands.
+/// Build one account's rendered view from a `Row`: the session / weekly
+/// windows in `provider.window_order()` (anything beyond those is a scoped
+/// limit in `reported`).
 fn acctview_from_row(
     r: &Row,
     active: &Option<String>,
     provider_id: &'static str,
     window_order: &'static [&'static str],
 ) -> AcctView {
-    // Build the fixed pool of windows we know about for this v1 row.
+    // The fixed pool of windows every row carries.
     let mut pool: Vec<WindowView> = Vec::new();
     pool.push(WindowView {
         id: "session".into(),
@@ -351,14 +350,6 @@ fn acctview_from_row(
         pct: r.weekly.pct,
         reset: r.weekly.resets_in(),
     });
-    if let Some(c) = &r.opus {
-        pool.push(WindowView {
-            id: "opus".into(),
-            label: "Opus 7d".into(),
-            pct: c.pct,
-            reset: c.resets_in(),
-        });
-    }
     // Present them in the provider's declared order; unknown IDs (a
     // provider added in later phases) fall through to their pool order.
     let mut windows: Vec<WindowView> = Vec::with_capacity(pool.len());
@@ -410,16 +401,12 @@ pub(super) fn build_snapshot() -> Snapshot {
     let st = cached_state();
     let autoswap = !st.autoswap_disabled;
     let threshold = st.trigger_pct.unwrap_or(TRIGGER_PCT);
-    let active = st.active.clone();
     // One `now` for every ordering decision this snapshot makes, so the
     // per-section sort and the flat `account_order` agree to the instant.
     let now = now_utc();
 
-    // Claude's accounts live in `st.accounts` (its own dedicated slot); every
-    // other provider's captured accounts live in `st.providers[slug]` (state
-    // v2 — see `store.rs`'s `State` doc). Build one flat `Row` list tagged by
-    // `provider_id` from both.
-    let mut rows: Vec<Row> = st.accounts.iter().map(row_from_account).collect();
+    // One flat `Row` list tagged by `provider_id`.
+    let mut rows: Vec<Row> = Vec::new();
     for (slug, pa) in &st.providers {
         rows.extend(
             pa.accounts
@@ -435,15 +422,8 @@ pub(super) fn build_snapshot() -> Snapshot {
         if provider_rows.is_empty() {
             continue; // no captured accounts → no section (no header, no rows).
         }
-        // Claude's "active" selection is `st.active`; every other provider
-        // tracks its own active key in `st.providers[slug].active` (state
-        // v2), since a provider's captured accounts are independent of
-        // Claude's.
-        let active_for_slug = if slug == CLAUDE_SLUG {
-            active.clone()
-        } else {
-            st.providers.get(slug).and_then(|p| p.active.clone())
-        };
+        // Each provider tracks its own active key.
+        let active_for_slug = st.active_key(slug).map(String::from);
         let keys: Vec<&str> = provider_rows.iter().map(|r| r.email.as_str()).collect();
         let mut accounts: Vec<AcctView> = provider_rows
             .iter()
@@ -479,12 +459,11 @@ pub(super) fn build_snapshot() -> Snapshot {
                     &crate::poll::trackers::fetch_tracker_key(slug, &a.key),
                 );
             }
-            if slug == CLAUDE_SLUG {
-                a.login_expires_at = st
-                    .find(&a.key)
-                    .and_then(|x| x.refresh_token_expires_at())
-                    .and_then(DateTime::from_timestamp_millis);
-            }
+            a.login_expires_at = provider
+                .token_lifecycle()
+                .zip(st.find_provider_account(slug, &a.key))
+                .and_then(|(t, x)| t.login_expires_at_ms(&x.secret_blob))
+                .and_then(DateTime::from_timestamp_millis);
         }
         let caps = provider.capabilities();
         sections.push(ProviderSection {

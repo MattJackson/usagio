@@ -29,6 +29,7 @@
 //! ownership belongs to Codex and is distinct from credential identity.
 
 mod client;
+pub(crate) mod context;
 pub(crate) mod oauth;
 
 use std::path::PathBuf;
@@ -382,6 +383,14 @@ const WATCHED_FIELDS: &[&str] = &[
 ];
 
 impl Provider for CodexProvider {
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/codex.png").as_slice())
+    }
+
+    fn context_source(&self) -> Option<&dyn crate::providers::ContextSource> {
+        Some(self)
+    }
+
     fn provider_id(&self) -> &'static str {
         "codex"
     }
@@ -676,8 +685,12 @@ impl UsageSource for CodexProvider {
     /// Like the Codex client, name the ChatGPT workspace the token is for
     /// (`ChatGPT-Account-Id`, from `tokens.account_id`): one login can belong
     /// to several workspaces, each with its own limits.
-    fn fetch_account_usage(&self, access_token: &str, secret_blob: &str) -> PResult<UsageSnapshot> {
-        let account_id = parse_codex_blob(secret_blob)
+    fn fetch_account_usage(
+        &self,
+        access_token: &str,
+        account: &crate::store::ProviderAccount,
+    ) -> PResult<UsageSnapshot> {
+        let account_id = parse_codex_blob(&account.secret_blob)
             .ok()
             .and_then(|parsed| blob_account_id(&parsed));
         fetch_usage_as(access_token, account_id.as_deref())
@@ -2440,5 +2453,18 @@ mod tests {
                 Some("a@example.com")
             );
         });
+    }
+}
+
+impl crate::providers::ContextSource for CodexProvider {
+    fn collect_context(
+        &self,
+        project: Option<&std::path::Path>,
+    ) -> Result<Vec<crate::context_ledger::LedgerItem>, crate::context_ledger::LedgerError> {
+        context::collect(project)
+    }
+
+    fn input_usd_per_million(&self) -> f64 {
+        5.0 // ballpark; not tied to one model
     }
 }

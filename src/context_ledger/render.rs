@@ -88,8 +88,8 @@ pub(crate) fn terminal(ledger: &Ledger) -> String {
 }
 
 fn display_provider(slug: &str) -> &str {
-    match super::Cli::from_slug(slug) {
-        Some(cli) => cli.display_name(),
+    match super::context_provider(slug) {
+        Some((p, _)) => p.display_name(),
         None => slug,
     }
 }

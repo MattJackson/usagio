@@ -5,7 +5,7 @@
 use serde::Deserialize;
 
 use super::config;
-use crate::store::Account;
+use crate::providers::trait_def::{ProviderError, TokenGrant};
 
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
@@ -21,10 +21,6 @@ struct TokenResponse {
     /// N days" off it, so every rotation must carry it forward.
     #[serde(default)]
     refresh_token_expires_in: Option<i64>,
-}
-
-fn now_millis() -> i64 {
-    chrono::Utc::now().timestamp_millis()
 }
 
 /// Refresh outcomes distinguished so callers can react correctly.
@@ -64,71 +60,56 @@ impl std::fmt::Display for RefreshError {
 
 impl std::error::Error for RefreshError {}
 
-/// Refresh an account's access token in place (not persisted; see below).
-/// Returns true (it always changes the tokens on success).
-///
-/// Errors are typed so the caller can decide policy: `InvalidGrant` means the
-/// account needs a fresh `/login` (flag `needs_relogin` in state); anything
-/// else is worth another try on the next tick.
-///
-/// Raw grant only — it does not persist. Go through [`ensure_fresh`], which
-/// serializes refreshers and saves the rotation.
-pub(crate) fn refresh(acct: &mut Account) -> Result<bool, RefreshError> {
-    if acct.refresh_token.is_empty() {
+/// One refresh grant's result: the new tokens plus the refresh token's own
+/// lifetime when the server states it.
+pub(crate) struct Refreshed {
+    pub(crate) grant: TokenGrant,
+    pub(crate) refresh_token_expires_in: Option<i64>,
+}
+
+/// Spend `refresh` on a new access token (not persisted — the lifecycle
+/// engine serializes refreshers and saves the rotation). Errors are typed so
+/// the caller can decide policy: `InvalidGrant` means the account needs a
+/// fresh `/login`; anything else is worth another try on the next tick.
+pub(crate) fn refresh_grant(refresh: &str) -> Result<Refreshed, RefreshError> {
+    if refresh.is_empty() {
         // Nothing to send. Treat identically to a rejected grant so the
         // account gets flagged and skipped consistently.
         return Err(RefreshError::InvalidGrant);
     }
     let body = serde_json::json!({
         "grant_type": "refresh_token",
-        "refresh_token": acct.refresh_token,
+        "refresh_token": refresh,
         "client_id": config::CLIENT_ID,
     });
     let tok = post_token(&body)?;
-    let expires_at = now_millis().saturating_add(tok.expires_in.saturating_mul(1000));
-    // Keep the existing refresh token if the server didn't rotate one.
-    let refresh_token = tok
-        .refresh_token
-        .unwrap_or_else(|| acct.refresh_token.clone());
-    acct.set_tokens(tok.access_token, refresh_token, expires_at);
-    if let Some(secs) = tok.refresh_token_expires_in {
-        acct.set_refresh_token_expires_at(now_millis().saturating_add(secs.saturating_mul(1000)));
-    }
     crate::logging::log(&format!(
-        "event=token_refreshed account={} rt_expires_in={}",
-        acct.key(),
+        "event=token_refreshed provider=claude rt_expires_in={}",
         tok.refresh_token_expires_in
             .map_or_else(|| "none".to_string(), |s| format!("{s}s"))
     ));
-    Ok(true)
+    Ok(Refreshed {
+        grant: TokenGrant {
+            access: tok.access_token,
+            // RFC 6749 §6: keep the old refresh token if none was rotated.
+            refresh: Some(tok.refresh_token.unwrap_or_else(|| refresh.to_string())),
+            expires_in_secs: tok.expires_in,
+        },
+        refresh_token_expires_in: tok.refresh_token_expires_in,
+    })
 }
 
-/// Refresh only if the token expires within `skew_secs`. The ONE place a
-/// refresh grant is spent and its rotation saved to state.json.
-///
-/// Anthropic single-uses refresh tokens, so two refreshers holding the same
-/// one (the poll, the credential watcher, `usagio token` in another process)
-/// can't both win: the loser gets invalid_grant and used to flag a healthy
-/// account for re-login. So under a cross-process lock we first adopt any
-/// rotation someone else already saved, and only POST if that's still stale —
-/// then save before releasing the lock, so the next refresher sees it.
-///
-/// On a failed request `acct` is left holding the grant that was actually
-/// sent (which may be a newer saved rotation than the one passed in), so a
-/// re-login flag can compare against the token that was rejected.
-pub(crate) fn ensure_fresh(acct: &mut Account, skew_secs: i64) -> Result<bool, RefreshError> {
-    crate::lifecycle::ensure_claude_fresh(acct, skew_secs)
+impl From<RefreshError> for ProviderError {
+    fn from(e: RefreshError) -> Self {
+        match e {
+            RefreshError::InvalidGrant => ProviderError::Auth,
+            RefreshError::RateLimited => ProviderError::RateLimited {
+                retry_after_secs: None,
+            },
+            RefreshError::Transient(s) => ProviderError::Transient(s),
+        }
+    }
 }
-
-/// Exclusive `refresh.lock` in the config dir, held until dropped. Always
-/// taken BEFORE the state lock (a switch's commit takes it too, so it sees a
-/// rotation that was in flight).
-pub(crate) fn refresh_lock() -> anyhow::Result<crate::lifecycle::RefreshGuard> {
-    crate::lifecycle::refresh_lock()
-}
-
-#[cfg(test)]
-use crate::lifecycle::needs_refresh;
 
 fn token_url() -> String {
     crate::endpoints::url(crate::endpoints::Endpoint::ClaudeToken)

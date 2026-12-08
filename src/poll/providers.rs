@@ -1,11 +1,9 @@
-//! The non-Claude provider usage refresh pass.
+//! The usage refresh pass for every provider (the ONE place that calls a
+//! provider's usage API).
 
 use anyhow::Result;
 use chrono::Utc;
 
-use crate::poll::claude::{
-    cache_crossed_reset, replay_row, skip_row_due, v2_active_fetch_skip, MAX_LOCKED_STALENESS_SECS,
-};
 use crate::poll::plan::{
     detect_lapsed_plan, persist_plan, plan_after_failed_fetch, recheck_lapsed_plan, Recheck,
 };
@@ -15,29 +13,28 @@ use crate::poll::trackers::{
     record_inactive_fetch_failure, record_usage_fetch_429, record_usage_fetch_non_429,
     record_usage_fetch_success, take_any_renewal, INACTIVE_FETCH_FLOOR_SECS,
 };
+use crate::poll::{
+    cache_crossed_reset, replay_row, skip_row_due, v2_active_fetch_skip, MAX_LOCKED_STALENESS_SECS,
+};
 use crate::providers::require;
 use crate::providers::trait_def::{PlanStatus, ProviderError};
-use crate::providers::CLAUDE_SLUG;
 use crate::rows::{cached_from_usage_snapshot, cached_to_account_usage};
 use crate::state_ops::with_state_lock;
 use crate::store::{CachedUsage, ProviderAccount, State};
 use crate::watch::cycle::log_epoch_ends;
-use crate::{countdown, lifecycle, logging, providers, usage_log};
+use crate::{countdown, lifecycle, logging, notifications, providers, usage_log};
 
-/// Fetch usage for every captured non-Claude provider account and persist it
-/// into `state.providers[slug]`. The counterpart to the Claude loop in
-/// `refresh_usage_cache` — without it, a captured Codex/etc. account renders
-/// "no data yet" forever because `UsageSource::fetch_usage` is otherwise never
-/// called. Best-effort throughout: a token-refresh or usage error keeps the
-/// existing cache and moves on (never panics the poll loop). Applies the same
-/// locked-until-reset skip so a maxed provider account doesn't burn requests.
-/// Refresh non-Claude provider accounts (state v2 `providers[slug]`) under
-/// the same fetch policy as Claude's `refresh_usage_cache`: the active account
-/// is fetched first on its cadence tier; a 429 on it skips that provider's
-/// inactive fetches this cycle; inactive accounts get the flat
+/// Refresh every provider's accounts. Per provider: adopt the vendor CLI's
+/// rotation of the active login and its live identity, then fetch usage with
+/// the active account first on its cadence tier; a 429 on it skips that
+/// provider's inactive fetches this cycle; inactive accounts get the flat
 /// `INACTIVE_FETCH_FLOOR_SECS` floor and their own failure backoff (a reset
-/// crossing or `force` bypasses both). Returns the slugs whose ACTIVE account
-/// was rate-limited, for the poll cadence.
+/// crossing or `force` bypasses both); locked accounts are skipped until their
+/// reset. Best-effort throughout: a token or usage error keeps the existing
+/// cache and moves on. Network work happens outside the state lock; each
+/// observation is merged under it only if the account is still the generation
+/// that was queried.
+///
 /// What one `refresh_provider_usage_caches` pass saw, per provider slug.
 #[derive(Default)]
 pub(crate) struct ProviderRefresh {
@@ -66,21 +63,30 @@ pub(crate) fn refresh_provider_usage_caches_with(
     defer_active: &std::collections::HashSet<String>,
 ) -> ProviderRefresh {
     let mut out = ProviderRefresh::default();
-    let state = match State::load() {
-        Ok(s) => s,
-        Err(_) => return out,
-    };
+    logging::log("poll: refreshing usage cache");
     for provider in providers::all() {
         let slug = provider.provider_id();
-        if slug == CLAUDE_SLUG {
-            continue;
-        }
+        // The vendor CLI owns the active login: adopt its rotation (or
+        // republish a renewal whose live write failed) and its identity.
+        lifecycle::refresh_provider_active_account(slug);
+        crate::poll::identity::sync_live_identity(provider.as_ref());
+        let state = match State::load() {
+            Ok(s) => s,
+            Err(e) => {
+                logging::log(&format!("poll: state load failed: {e}"));
+                return out;
+            }
+        };
+        let notif_cfg = state.notification_config.clone();
+        let active_refresh = provider
+            .token_lifecycle()
+            .is_some_and(|t| t.supports_active_refresh());
         let Some(pa) = state.providers.get(slug) else {
             continue;
         };
         let active_key = pa.active.clone();
         // A cache taken while the new active was INACTIVE must not be trusted
-        // by the active fetch skip (same bypass as the Claude loop).
+        // by the active fetch skip.
         let active_just_switched = note_polled_provider_active(slug, active_key.as_deref());
         let mut keys: Vec<String> = pa.accounts.iter().map(|a| a.key.clone()).collect();
         // Active first: it gets first claim on the request budget, and a 429
@@ -102,7 +108,10 @@ pub(crate) fn refresh_provider_usage_caches_with(
             let is_active = active_key
                 .as_deref()
                 .is_some_and(|a| a.eq_ignore_ascii_case(&key));
-            if acct.needs_relogin {
+            // A flagged account has no usable token, except the ACTIVE one of a
+            // provider whose vendor CLI rotates it: the adoption above is what
+            // clears the flag, and its reading must stay current.
+            if acct.needs_relogin && !(is_active && active_refresh) {
                 continue;
             }
             // A just-renewed login is fetched now, like a manual refresh.
@@ -186,9 +195,19 @@ pub(crate) fn refresh_provider_usage_caches_with(
             }
             // Refresh the token if it's at/near expiry and we have a refresh
             // token; on failure keep the cache and try again next cycle.
-            let request_account = if !is_active {
-                match lifecycle::ensure_provider_fresh(provider.as_ref(), &key) {
+            let request_account = if !is_active || !active_refresh {
+                match lifecycle::ensure_fresh_with_fallback(provider.as_ref(), &key) {
                     Ok(fresh) => fresh,
+                    Err(e) if lifecycle::is_auth_error(&e) => {
+                        // The refresh flagged the account (if it still held
+                        // the rejected grant); nothing to fetch with.
+                        logging::log(&format!(
+                            "event=needs_relogin provider={slug} account={key} reason=invalid_grant"
+                        ));
+                        note_refresh_error(&tracker_key, Some("re-login required".to_string()));
+                        *out.failed.entry(slug.to_string()).or_default() += 1;
+                        continue;
+                    }
                     Err(e) => {
                         logging::log(&format!(
                             "provider refresh failed for {slug}/{key}: {e}; keeping cache"
@@ -206,11 +225,17 @@ pub(crate) fn refresh_provider_usage_caches_with(
             };
             let access = request_account.access_token.clone();
             let mut plan: Option<PlanStatus> = None;
+            let mut notif_state: Option<notifications::NotifState> = None;
             if recheck_subscription {
                 match recheck_lapsed_plan(provider.as_ref(), &tracker_key, &access) {
                     Recheck::StillLapsed(p) => {
-                        let _ =
-                            persist_provider_observation(slug, &request_account, None, Some(&p));
+                        let _ = persist_provider_observation(
+                            slug,
+                            &request_account,
+                            None,
+                            Some(&p),
+                            None,
+                        );
                         continue;
                     }
                     Recheck::Restored(p) => plan = Some(p),
@@ -221,7 +246,7 @@ pub(crate) fn refresh_provider_usage_caches_with(
                 out.active_fetched.insert(slug.to_string());
             }
             let cu = match require(provider.usage_source())
-                .and_then(|usage| usage.fetch_account_usage(&access, &request_account.secret_blob))
+                .and_then(|usage| usage.fetch_account_usage(&access, &request_account))
             {
                 Ok(snap) => {
                     record_usage_fetch_success(&tracker_key);
@@ -235,10 +260,25 @@ pub(crate) fn refresh_provider_usage_caches_with(
                     }
                     outcomes.insert(key.clone(), "ok");
                     let row = replay_row(slug, &key, &cu, is_active, "ok");
+                    notif_state = run_notifications(slug, &key, &acct, &cu, &row, &notif_cfg);
+                    // Append LAST: the notification reads (last snapshot, pace)
+                    // ran against the warm usage-log cache.
                     if let Err(e) = usage_log::append(&row) {
                         logging::log(&format!("usage_log: append failed for {slug}/{key}: {e:#}"));
                     }
                     Some(cu)
+                }
+                Err(ProviderError::Auth) if is_active && active_refresh => {
+                    // The vendor CLI rotated the active token between our
+                    // adoption and this fetch. Not ours to fix: the next
+                    // cycle adopts the new rotation.
+                    outcomes.insert(key.clone(), "err");
+                    record_fetch_attempt_failed(&tracker_key, now_ts);
+                    logging::log(&format!(
+                        "active {slug} token invalidated for {key}; waiting for the vendor CLI \
+                         to rotate"
+                    ));
+                    continue;
                 }
                 Err(e) => {
                     record_fetch_attempt_failed(&tracker_key, now_ts);
@@ -274,9 +314,14 @@ pub(crate) fn refresh_provider_usage_caches_with(
                     None
                 }
             };
-            let persisted =
-                persist_provider_observation(slug, &request_account, cu.as_ref(), plan.as_ref())
-                    .unwrap_or(false);
+            let persisted = persist_provider_observation(
+                slug,
+                &request_account,
+                cu.as_ref(),
+                plan.as_ref(),
+                notif_state.as_ref(),
+            )
+            .unwrap_or(false);
             if cu.is_some() && persisted {
                 logging::log(&format!(
                     "event=provider_usage_refreshed provider={slug} account={key}"
@@ -310,6 +355,54 @@ pub(crate) fn refresh_provider_usage_caches_with(
     out
 }
 
+/// Run the notification triggers for one fresh reading (`curr`, not yet
+/// appended to the usage log) against the account's previous snapshot.
+/// Returns the updated `NotifState` when anything changed. Best-effort: a
+/// failed delivery leaves its dedup entry released so the next poll retries.
+fn run_notifications(
+    slug: &str,
+    key: &str,
+    acct: &ProviderAccount,
+    cu: &CachedUsage,
+    curr: &usage_log::Snapshot,
+    cfg: &notifications::NotificationConfig,
+) -> Option<notifications::NotifState> {
+    let account_key = usage_log::AccountKey::new(slug, key.to_string());
+    let mut ns = acct.notif_state.clone();
+    // Reset grants are edge-triggered purely through state, so they run even
+    // on the first poll.
+    for g in &cu.reported.reset_grants {
+        for trig in &notifications::reset_grant_triggers(&mut ns, std::slice::from_ref(g)) {
+            if let Err(e) = notifications::fire(trig, &account_key) {
+                logging::log(&format!("notify: {slug}/{key}: {e:#}"));
+                notifications::release_dedup(&mut ns, trig, Some(&g.id));
+            }
+        }
+    }
+    if let Some(prev) = usage_log::last_snapshot(&account_key) {
+        let raw = notifications::evaluate(&prev, curr, cfg);
+        let mut kept = notifications::dedup_and_apply(&mut ns, &prev, curr, raw);
+        // Read pace (historical slope) BEFORE the caller appends `curr`:
+        // appending invalidates the usage-log cache mid-tick.
+        let pace = usage_log::pace(&account_key);
+        if let Some(pt) = notifications::evaluate_pace(pace.as_ref(), curr, cfg, Utc::now()) {
+            kept.extend(notifications::dedup_and_apply(
+                &mut ns,
+                &prev,
+                curr,
+                vec![pt],
+            ));
+        }
+        for trig in &kept {
+            if let Err(e) = notifications::fire(trig, &account_key) {
+                logging::log(&format!("notify: {slug}/{key}: {e:#}"));
+                notifications::release_dedup(&mut ns, trig, None);
+            }
+        }
+    }
+    (ns != acct.notif_state).then_some(ns)
+}
+
 /// Publish an observation only if its credential and starting cache still own
 /// this account. A login or faster poll can finish while the request is in flight.
 fn persist_provider_observation(
@@ -317,6 +410,7 @@ fn persist_provider_observation(
     snapshot: &ProviderAccount,
     usage: Option<&CachedUsage>,
     plan: Option<&PlanStatus>,
+    notif_state: Option<&notifications::NotifState>,
 ) -> Result<bool> {
     with_state_lock(|_| {
         let mut state = State::load()?;
@@ -334,6 +428,14 @@ fn persist_provider_observation(
         }
         if let Some(usage) = usage {
             current.cached_usage = Some(usage.clone());
+        }
+        // The poll never touches `login_expiry_warned`; keep whatever is stored.
+        if let Some(ns) = notif_state {
+            let warned = current.notif_state.login_expiry_warned;
+            current.notif_state = ns.clone();
+            current.notif_state.login_expiry_warned = warned;
+        }
+        if usage.is_some() || notif_state.is_some() {
             state.save()?;
         }
         if let Some(plan) = plan {

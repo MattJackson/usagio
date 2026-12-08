@@ -27,6 +27,10 @@ struct CursorAgentProvider;
 // label undocumented) or accept a `CURSOR_API_KEY` env var. Then
 // call `https://api.cursor.com/v1/me` to attach the email.
 impl Provider for CursorAgentProvider {
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/cursor-agent.png").as_slice())
+    }
+
     fn provider_id(&self) -> &'static str {
         "cursor-agent"
     }

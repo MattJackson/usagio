@@ -369,8 +369,7 @@ impl World {
                     true
                 } else {
                     let max = c.s.unwrap_or(0.0).max(c.w);
-                    let floor =
-                        crate::poll::claude::v2_active_floor_secs(Some(max), trigger, 180) as i64;
+                    let floor = crate::poll::v2_active_floor_secs(Some(max), trigger, 180) as i64;
                     let backoff = self
                         .last_active_attempt
                         .is_some_and(|(t, failed)| failed && now_ts - t < self.cur as i64);

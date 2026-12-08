@@ -4,34 +4,21 @@ use chrono::{DateTime, Utc};
 
 use crate::display::humanize_until;
 use crate::poll::trackers::{fetch_tracker_key, last_refresh_error};
-use crate::providers::claude::usage;
 use crate::providers::trait_def::UsageSnapshot;
-use crate::providers::CLAUDE_SLUG;
-use crate::store::{Account, CachedUsage, ProviderAccount, State};
+use crate::store::{CachedUsage, ProviderAccount, State};
 use crate::{countdown, providers};
 
-/// True iff the provider registered under `slug` is eligible as an auto-swap
-/// candidate — i.e. it exposes both a usage signal (so we can compare
-/// candidates) and a way to switch to it. An unknown slug returns `false`:
-/// the safest thing when a Row's `provider_id` doesn't correspond to any
-/// registered provider is to leave it out of the auto-swap decision.
-/// The swap-decision rows for one provider's captured accounts. Claude keeps
-/// its dedicated `State::accounts` slot; every other provider lives in
-/// `State::providers[slug]`.
+/// The swap-decision rows for one provider's captured accounts.
 pub(crate) fn provider_rows(state: &State, slug: &str) -> Vec<Row> {
-    if slug == CLAUDE_SLUG {
-        state.accounts.iter().map(row_from_account).collect()
-    } else {
-        state
-            .provider_accounts(slug)
-            .map(|pa| {
-                pa.accounts
-                    .iter()
-                    .map(|a| row_from_provider_account(slug, a))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
+    state
+        .provider_accounts(slug)
+        .map(|pa| {
+            pa.accounts
+                .iter()
+                .map(|a| row_from_provider_account(slug, a))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -42,23 +29,22 @@ pub(crate) struct Row {
     /// Slug of the provider that owns this row's account (matches a registered
     /// `Provider::provider_id`). Threaded through swap decisions so we can
     /// consult `providers::get(...).capabilities()` without re-reading state.
-    /// In v1 every row is `"claude"`; a Row whose slug isn't registered is
-    /// simply skipped as an auto-swap candidate.
+    /// A Row whose slug isn't registered is simply skipped as an auto-swap
+    /// candidate.
     pub(crate) provider_id: String,
     /// True when the OAuth token endpoint has permanently rejected this
     /// account's refresh token. Filtered out of the auto-swap picker and
     /// surfaced by the menu as a re-login row.
     pub(crate) needs_relogin: bool,
-    /// The account's Claude subscription has lapsed (see
-    /// `Account::no_subscription`). Rendered as the plan instead of usage,
-    /// never a swap target, and a reason to swap AWAY when active.
+    /// The account's subscription has lapsed (see
+    /// `ProviderAccount::no_subscription`). Rendered as the plan instead of
+    /// usage, never a swap target, and a reason to swap AWAY when active.
     pub(crate) no_subscription: bool,
     /// Short plan label ("Max 20x", "Pro", "Free", …) when known.
     pub(crate) plan: Option<String>,
     pub(crate) email: String,
     pub(crate) session: Cell,
     pub(crate) weekly: Cell,
-    pub(crate) opus: Option<Cell>,
     pub(crate) error: Option<String>,
     /// Unix epoch seconds when the cached usage was fetched (None = no data yet).
     pub(crate) fetched_at: Option<i64>,
@@ -80,76 +66,22 @@ impl Cell {
     }
 }
 
-/// Short plan label from the captured `oauthAccount` ("Ultra", "Max 20x", "Pro", …).
-/// A lapsed subscription is always "Free", whatever was captured.
-pub(crate) fn claude_plan_label(a: &Account) -> Option<String> {
-    if a.no_subscription {
-        return Some(a.plan.clone().unwrap_or_else(|| "Free".to_string()));
-    }
-    let get = |k: &str| a.oauth_account.as_ref()?.get(k)?.as_str();
-    let inferred = usage::plan_label(
-        None,
-        get("organizationType"),
-        get("organizationRateLimitTier"),
-    );
-    // A profile response without a display name only repeats the old tier
-    // mapping. It must not mask the vendor's explicit name saved by Claude.
-    if a.plan.is_some() && a.plan != inferred {
-        return a.plan.clone();
-    }
-    usage::plan_label(
-        get("planDisplayName"),
-        get("organizationType"),
-        get("organizationRateLimitTier"),
-    )
-}
-
-/// Build a display row from an account's cached usage (never fetches).
-pub(crate) fn row_from_account(a: &Account) -> Row {
-    let c = a.cached_usage.as_ref();
-    Row {
-        // `State::accounts` is Claude's dedicated slot (state v2 keeps it
-        // that way rather than folding it into `State::providers` — see
-        // `store.rs`'s `State` doc), so every row built from it is Claude's.
-        provider_id: CLAUDE_SLUG.to_string(),
-        needs_relogin: a.needs_relogin,
-        no_subscription: a.no_subscription,
-        plan: claude_plan_label(a),
-        email: a.key().to_string(),
-        session: cell_from_parts(
-            c.and_then(|c| c.session_pct),
-            c.and_then(|c| c.session_reset.as_deref()),
-        ),
-        weekly: cell_from_parts(
-            c.and_then(|c| c.weekly_pct),
-            c.and_then(|c| c.weekly_reset.as_deref()),
-        ),
-        opus: c.and_then(|c| {
-            c.opus_pct
-                .map(|p| cell_from_parts(Some(p), c.opus_reset.as_deref()))
-        }),
-        error: last_refresh_error(&fetch_tracker_key(CLAUDE_SLUG, a.key())),
-        fetched_at: c.map(|c| c.fetched_at),
-        reported: c.map(|c| c.reported.clone()).unwrap_or_default(),
-    }
-}
-
-/// Build a display row from a non-Claude provider's captured account
-/// (`State::providers[slug]`). Mirrors `row_from_account` exactly, just
-/// reading `ProviderAccount`'s generic `cached_usage` instead of `Account`'s.
-/// No `opus` window — that's a Claude-specific bucket (see `window_order`
-/// filtering it back out for providers that don't declare it).
+/// Build a display row from `slug`'s captured account (never fetches).
 pub(crate) fn row_from_provider_account(slug: &str, a: &ProviderAccount) -> Row {
     let c = a.cached_usage.as_ref();
-    Row {
-        provider_id: slug.to_string(),
-        needs_relogin: a.needs_relogin,
-        no_subscription: a.no_subscription,
-        plan: match (&a.plan, a.no_subscription) {
+    let plan = match providers::get(slug) {
+        Some(p) => p.plan_label(a),
+        None => match (&a.plan, a.no_subscription) {
             (Some(p), _) => Some(p.clone()),
             (None, true) => Some("Free".to_string()),
             (None, false) => None,
         },
+    };
+    Row {
+        provider_id: slug.to_string(),
+        needs_relogin: a.needs_relogin,
+        no_subscription: a.no_subscription,
+        plan,
         email: a.key.clone(),
         session: cell_from_parts(
             c.and_then(|c| c.session_pct),
@@ -159,115 +91,10 @@ pub(crate) fn row_from_provider_account(slug: &str, a: &ProviderAccount) -> Row 
             c.and_then(|c| c.weekly_pct),
             c.and_then(|c| c.weekly_reset.as_deref()),
         ),
-        opus: c.and_then(|c| {
-            c.opus_pct
-                .map(|p| cell_from_parts(Some(p), c.opus_reset.as_deref()))
-        }),
         error: last_refresh_error(&fetch_tracker_key(slug, &a.key)),
         fetched_at: c.map(|c| c.fetched_at),
         reported: c.map(|c| c.reported.clone()).unwrap_or_default(),
     }
-}
-
-/// Convert a fetched `Usage` into the cacheable snapshot.
-pub(crate) fn cached_from_usage(u: &usage::Usage) -> CachedUsage {
-    let parts = |w: &Option<usage::Window>| {
-        w.as_ref()
-            .map(|w| (w.utilization, w.resets_at.clone()))
-            .unwrap_or((None, None))
-    };
-    let (session_pct, session_reset) = parts(&u.five_hour);
-    let (weekly_pct, weekly_reset) = parts(&u.seven_day);
-    let (opus_pct, opus_reset) = parts(&u.seven_day_opus);
-    CachedUsage {
-        session_pct,
-        weekly_pct,
-        session_reset,
-        weekly_reset,
-        opus_pct,
-        opus_reset,
-        fetched_at: Utc::now().timestamp(),
-        // Same provider-agnostic shape every provider's snapshot carries.
-        reported: usage::reported_usage(u),
-    }
-}
-
-/// How long a prepaid wallet reading is reused before `prepaid/credits` is
-/// asked again. The balance only moves on top-ups and credit spend, so one
-/// request per account every few minutes is plenty; without this every poll
-/// (down to 30 s) cost an extra request per credits-enabled account.
-const PREPAID_REFRESH_SECS: i64 = 10 * 60;
-
-/// Per-account `(attempted_at, fetched balance)` of the last `prepaid/credits`
-/// request. A failed attempt is recorded too (as `None`), so an erroring
-/// endpoint is not retried every poll.
-type PrepaidCache = std::collections::HashMap<String, (i64, Option<providers::trait_def::Money>)>;
-static PREPAID_CACHE: std::sync::Mutex<Option<PrepaidCache>> = std::sync::Mutex::new(None);
-
-/// Fill in the real prepaid wallet balance for an account with credits on.
-/// `/usage` reports `spend.balance: null` even when the wallet holds money, so
-/// the balance comes from the org's `prepaid/credits` endpoint, at most once
-/// per [`PREPAID_REFRESH_SECS`] per account. Best-effort: on a failed fetch
-/// keep the balance from the previous snapshot rather than blanking it.
-pub(crate) fn attach_prepaid_balance(cu: &mut CachedUsage, acct: &Account) {
-    attach_prepaid_balance_with(cu, acct, Utc::now().timestamp(), |token, org| {
-        usage::fetch_prepaid_balance(token, org)
-    });
-}
-
-fn attach_prepaid_balance_with(
-    cu: &mut CachedUsage,
-    acct: &Account,
-    now: i64,
-    fetch: impl FnOnce(&str, &str) -> Option<providers::trait_def::Money>,
-) {
-    let Some(credits) = cu.reported.credits.as_mut() else {
-        return;
-    };
-    // Credits off: no wallet to show. A balance `/usage` reported itself
-    // needs no second request.
-    if !credits.enabled || credits.balance.is_some() {
-        return;
-    }
-    let key = acct.key().to_ascii_lowercase();
-    let previous = || {
-        acct.cached_usage
-            .as_ref()?
-            .reported
-            .credits
-            .as_ref()?
-            .balance
-            .clone()
-    };
-    let recent = {
-        let guard = PREPAID_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-        guard
-            .as_ref()
-            .and_then(|m| m.get(&key))
-            .filter(|(at, _)| (0..PREPAID_REFRESH_SECS).contains(&(now - at)))
-            .map(|(_, m)| m.clone())
-    };
-    if let Some(cached) = recent {
-        credits.balance = cached.or_else(previous);
-        return;
-    }
-    let org = acct
-        .oauth_account
-        .as_ref()
-        .and_then(|o| o.get("organizationUuid"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty());
-    let Some(org) = org else {
-        credits.balance = previous();
-        return;
-    };
-    let fetched = fetch(&acct.access_token, org);
-    PREPAID_CACHE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get_or_insert_with(Default::default)
-        .insert(key, (now, fetched.clone()));
-    credits.balance = fetched.or_else(previous);
 }
 
 impl Row {
@@ -316,8 +143,6 @@ pub(crate) fn cached_from_usage_snapshot(snap: &UsageSnapshot) -> CachedUsage {
         weekly_pct: None,
         session_reset: None,
         weekly_reset: None,
-        opus_pct: None,
-        opus_reset: None,
         fetched_at: snap.fetched_at.timestamp(),
         reported: snap.reported.clone(),
     };
@@ -356,7 +181,7 @@ pub(crate) fn row_to_account_usage(r: &Row) -> countdown::AccountUsage {
 
 /// Parse a cached-usage snapshot into the `countdown::AccountUsage` the lock
 /// predicates operate on (RFC3339 reset strings → `DateTime<Utc>`, epoch
-/// seconds → `DateTime`). Used by `refresh_usage_cache` to decide, per
+/// seconds → `DateTime`). Used by the usage poll to decide, per
 /// account, whether the account is locked-until-reset and can skip its network
 /// refresh this cycle.
 pub(crate) fn cached_to_account_usage(cu: &CachedUsage) -> countdown::AccountUsage {

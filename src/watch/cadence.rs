@@ -2,7 +2,7 @@
 
 use chrono::Utc;
 
-use crate::poll::claude::v2_active_floor_secs;
+use crate::poll::v2_active_floor_secs;
 use crate::rows::Row;
 use crate::watch::cycle::CycleOutcome;
 use crate::{autoswap, logging};

@@ -3,23 +3,19 @@
 use crate::lifecycle::RefreshGuard;
 use anyhow::{anyhow, bail, Context, Result};
 
-use crate::poll::claude::log_manual_switch;
+use crate::poll::log_manual_switch;
 use crate::poll::trackers::{fetch_tracker_key, reset_usage_fetch_tracker};
 use crate::providers::require;
-use crate::providers::{Provider, CLAUDE_SLUG};
+use crate::providers::Provider;
 use crate::state_ops::{provider_active, with_state_lock};
 use crate::store::State;
-use crate::switching::claude::switch_to_if_still_active;
 use crate::switching::manual_pick::pick_tier;
 use crate::{autoswap, credentials, lifecycle, logging, providers, store};
 
-/// Make `key` the active login for the non-Claude provider `slug` (state
-/// v2's `State::providers[slug]`). Mirrors `switch_to`'s contract for Claude:
-/// rewrites the vendor's on-disk credential file via
-/// `ActiveSlot::write_active_account`, then commits the new `active` selection
-/// to state.json under the state lock. Returns the account key as the
-/// display label (non-Claude providers have no separate display-name
-/// resolution step the way Claude's identity backfill does). `hold` marks a
+/// Make `key` the active login for `slug`: writes the vendor CLI's active
+/// credential slot via `ActiveSlot::write_active_account`, then commits the
+/// new `active` selection to state.json under the state lock. Returns the
+/// account's display label. `hold` marks a
 /// manual choice auto-swap must respect; `false` clears any earlier hold.
 pub(crate) fn switch_to_provider_account(slug: &str, key: &str, hold: bool) -> Result<String> {
     let key = switch_provider_with_intent(slug, key, hold)?;
@@ -74,7 +70,7 @@ pub(crate) fn switch_provider_expecting(
         .and_then(|accounts| accounts.pending_switch.as_ref())
         .is_some_and(|pending| pending.key == key && pending.renewed_account.is_some());
     if !renewal_pending {
-        lifecycle::ensure_provider_fresh(provider, key)?;
+        prepare_target(provider, key)?;
     }
     let refresh = lifecycle::refresh_lock()?;
     let status = lifecycle::client_status(provider)?;
@@ -237,14 +233,16 @@ fn commit_provider_switch_guarded(
 ) -> Result<Option<String>> {
     let Some((acct, identity, drain_token)) = with_state_lock(|_| {
         // Absorb any lagging on-disk rotation for the OUTGOING account BEFORE we
-        // overwrite the vendor's credential file — the same guard Claude's
-        // `switch_to_guarded` applies (main.rs, `absorb_before_switch`). Without
+        // overwrite the vendor's credential file. Without
         // it, a single-use refresh token the vendor CLI rotated since our last
         // poll is left at its stale (now-dead) value, and a later switch-BACK
         // writes that dead token → forced interactive login, defeating the
         // "capture once, never re-login" guarantee. absorb rewrites state.json
         // under the reentrant lock, so load AFTER it to pick up the rotation.
         credentials::absorb_before_switch(provider);
+        // Same for a rotation the vendor CLI keeps outside any watched file
+        // (e.g. the macOS keychain): adopt it into the outgoing account.
+        lifecycle::refresh_provider_active_account(slug);
         let mut state = State::load()?;
         if let Some(expect) = expect_active {
             let pa = state.provider_accounts(slug);
@@ -354,6 +352,14 @@ fn commit_provider_switch_guarded(
             .provider_accounts_mut(slug)
             .active
             .replace(acct.key.clone());
+        // A pending live-write marker is only meaningful while its account
+        // stays active with an unwritten renewal: the account leaving the
+        // slot no longer owns it, and the incoming one was just written.
+        for k in prev.iter().chain(std::iter::once(&acct.key)) {
+            if let Some(a) = state.find_provider_account_mut(slug, k) {
+                a.live_write_pending = None;
+            }
+        }
         // A login renewal (explicit `renewal` marker staged by `persist_login`)
         // must not touch the user's pick, hold, or the swap memory.
         let renewal = renewal
@@ -387,13 +393,11 @@ fn commit_provider_switch_guarded(
         // The vendor credential file is already switched at this point; if
         // recording it in state.json fails, say so explicitly rather than
         // surfacing a bare io error that reads as "the whole switch failed"
-        // (matches the Claude sibling path's context).
         state.save().context(
             "the login was switched but recording it in state.json failed; \
              run `usagio switch` again to reconcile the bookkeeping",
         )?;
-        // Same as Claude's `switch_to_guarded`: the account we left must not
-        // re-escalate later on a stale 429 count.
+        // The account we left must not re-escalate later on a stale 429 count.
         if manual {
             log_manual_switch(slug, prev.as_deref(), &acct.key);
         }
@@ -402,6 +406,28 @@ fn commit_provider_switch_guarded(
         }
         Ok(Some(acct.key))
     })
+}
+
+/// Phase 1 of a switch (no lock): make the target's token usable and resolve
+/// any identity it was captured without. An inactive account is refreshed
+/// (usagio owns its token); the active one adopts the vendor slot instead
+/// (`ensure_provider_fresh` never POSTs for a vendor-owned login).
+fn prepare_target(provider: &dyn Provider, key: &str) -> Result<()> {
+    let slug = provider.provider_id();
+    if let Err(e) = lifecycle::ensure_fresh_with_fallback(provider, key) {
+        if lifecycle::is_auth_error(&e) {
+            let hint = provider
+                .cli_login_hint()
+                .map(|h| format!("run `{h}` for it or "))
+                .unwrap_or_default();
+            bail!(
+                "account {key} needs re-login (refresh token rejected); {hint}click the \
+                 account row in the menu"
+            );
+        }
+        return Err(e).with_context(|| format!("token refresh for {slug}:{key} failed"));
+    }
+    lifecycle::backfill_identity(provider, key)
 }
 
 /// Resolve a provider by slug, mapping "not registered" to a clear error.
@@ -418,11 +444,8 @@ pub(crate) fn switch_if_still_active(
     target: &str,
     expect_active: &str,
 ) -> Result<Option<String>> {
-    if slug == CLAUDE_SLUG {
-        return switch_to_if_still_active(provider_by_slug(slug)?, target, expect_active);
-    }
     let provider = provider_by_slug(slug)?;
-    lifecycle::ensure_provider_fresh(provider, target)?;
+    prepare_target(provider, target)?;
     let refresh = lifecycle::refresh_lock()?;
     let status = lifecycle::client_status(provider)?;
     switch_provider_if_still_active(&refresh, provider, &status, target, expect_active)

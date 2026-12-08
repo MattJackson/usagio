@@ -12,7 +12,7 @@
 //!
 //! Codex evolves quickly — recheck paths against upstream when re-verifying.
 
-use super::{tokenize, ItemKind, LedgerError, LedgerItem};
+use crate::context_ledger::{tokenize, ItemKind, LedgerError, LedgerItem};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -109,9 +109,12 @@ pub(crate) fn collect(project: Option<&Path>) -> Result<Vec<LedgerItem>, LedgerE
     // MCP servers from config.toml
     let config = codex_dir.join("config.toml");
     if config.exists() {
-        let read = super::read_capped_max(&config, super::MAX_CONFIG_FILE_BYTES)
-            .ok_or_else(|| "not a regular file or unreadable".to_string())
-            .and_then(|b| String::from_utf8(b).map_err(|e| e.to_string()));
+        let read = crate::context_ledger::read_capped_max(
+            &config,
+            crate::context_ledger::MAX_CONFIG_FILE_BYTES,
+        )
+        .ok_or_else(|| "not a regular file or unreadable".to_string())
+        .and_then(|b| String::from_utf8(b).map_err(|e| e.to_string()));
         match read {
             Err(e) => ledger_warn!("could not read {}: {}", config.display(), e),
             Ok(text) => match toml::from_str::<toml::Value>(&text) {
@@ -133,11 +136,11 @@ pub(crate) fn collect(project: Option<&Path>) -> Result<Vec<LedgerItem>, LedgerE
                                 let json = serde_json::to_value(cfg).map_err(|e| e.to_string());
                                 (
                                     name.clone(),
-                                    json.and_then(|j| super::mcp::codex_launch(&j, cwd.as_deref())),
+                                    json.and_then(|j| codex_launch(&j, cwd.as_deref())),
                                 )
                             })
                             .collect();
-                        for (name, result) in super::probe_launches(servers) {
+                        for (name, result) in crate::context_ledger::probe_launches(servers) {
                             match result {
                                 Ok(summary) => items.push(LedgerItem {
                                     kind: ItemKind::McpTools,
@@ -172,7 +175,7 @@ fn push_file_if_exists(
     name: &str,
     limit: Option<usize>,
 ) {
-    let Some(mut bytes) = super::read_capped(&path) else {
+    let Some(mut bytes) = crate::context_ledger::read_capped(&path) else {
         return;
     };
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
@@ -182,7 +185,7 @@ fn push_file_if_exists(
         bytes.truncate(l);
     }
     let text = String::from_utf8_lossy(&bytes);
-    let token_count = tokenize::count_tokens(&text, tokenize::TokenizerHint::OpenAi);
+    let token_count = tokenize::count_tokens(&text, tokenize::TokenizerHint::O200k);
     items.push(LedgerItem {
         kind,
         name: name.to_string(),
@@ -194,4 +197,151 @@ fn push_file_if_exists(
     });
 }
 
-use super::file_mtime;
+use crate::context_ledger::file_mtime;
+
+use crate::context_ledger::mcp::Launch;
+use serde_json::Value;
+
+/// Variables Codex passes from its own environment to every stdio MCP server
+/// (`rmcp-client` `DEFAULT_ENV_VARS`); the child otherwise starts empty.
+#[cfg(unix)]
+const CODEX_DEFAULT_ENV_VARS: &[&str] = &[
+    "HOME",
+    "LOGNAME",
+    "PATH",
+    "SHELL",
+    "USER",
+    "__CF_USER_TEXT_ENCODING",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TMPDIR",
+    "TZ",
+];
+#[cfg(windows)]
+const CODEX_DEFAULT_ENV_VARS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SHELL",
+    "COMSPEC",
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "USERNAME",
+    "USERDOMAIN",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PROGRAMDATA",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "POWERSHELL",
+    "PWSH",
+];
+
+/// Resolve a Codex `[mcp_servers.<name>]` table (as JSON) to a launch, the
+/// way Codex starts it: a `url` server is streamable HTTP; a `command` server
+/// runs in an EMPTY environment holding only Codex's default variables, the
+/// `env_vars` names (plain strings or `{name, source}`) copied from ours, and
+/// then `env`; in `cwd`, else `fallback_cwd` (the session directory). Codex
+/// does no `${VAR}` expansion.
+pub(crate) fn codex_launch(
+    config: &Value,
+    fallback_cwd: Option<&std::path::Path>,
+) -> Result<Launch, String> {
+    if config.get("url").is_some() {
+        return Err("http transport not yet supported".into());
+    }
+    let command = match config.get("command") {
+        Some(Value::String(c)) => c.clone(),
+        _ => return Err("bad stdio config: missing string `command`".into()),
+    };
+    let strings = |key: &str| -> Result<Vec<String>, String> {
+        match config.get(key) {
+            None => Ok(Vec::new()),
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(String::from)
+                        .ok_or_else(|| format!("bad stdio config: `{key}` entries must be strings"))
+                })
+                .collect(),
+            Some(_) => Err(format!("bad stdio config: `{key}` must be an array")),
+        }
+    };
+    let args = strings("args")?;
+    let mut names: Vec<String> = CODEX_DEFAULT_ENV_VARS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    match config.get("env_vars") {
+        None => {}
+        Some(Value::Array(a)) => {
+            for v in a {
+                let (name, source) = match v {
+                    Value::String(n) => (n.clone(), None),
+                    Value::Object(o) => match o.get("name").and_then(|n| n.as_str()) {
+                        Some(n) => (n.to_string(), o.get("source").and_then(|s| s.as_str())),
+                        None => {
+                            return Err("bad stdio config: env_vars entry without `name`".into())
+                        }
+                    },
+                    _ => return Err("bad stdio config: bad env_vars entry".into()),
+                };
+                match source {
+                    None | Some("local") => names.push(name),
+                    Some("remote") => {
+                        return Err(format!(
+                        "env_vars entry `{name}` uses source `remote` (remote stdio, not probed)"
+                    ))
+                    }
+                    Some(other) => {
+                        return Err(format!("unsupported env_vars source `{other}`"));
+                    }
+                }
+            }
+        }
+        Some(_) => return Err("bad stdio config: `env_vars` must be an array".into()),
+    }
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut set = |k: String, v: String| {
+        env.retain(|(ek, _)| ek != &k);
+        env.push((k, v));
+    };
+    for name in names {
+        if let Ok(v) = std::env::var(&name) {
+            set(name, v);
+        }
+    }
+    match config.get("env") {
+        None => {}
+        Some(Value::Object(o)) => {
+            for (k, v) in o {
+                let v = v
+                    .as_str()
+                    .ok_or_else(|| format!("bad stdio config: env `{k}` must be a string"))?;
+                set(k.clone(), v.to_string());
+            }
+        }
+        Some(_) => return Err("bad stdio config: `env` must be a table".into()),
+    }
+    let cwd = match config.get("cwd") {
+        None => fallback_cwd.map(|p| p.to_path_buf()),
+        Some(Value::String(c)) => Some(std::path::PathBuf::from(c)),
+        Some(_) => return Err("bad stdio config: `cwd` must be a string".into()),
+    };
+    Ok(Launch {
+        command,
+        args,
+        env,
+        clear_env: true,
+        cwd,
+    })
+}

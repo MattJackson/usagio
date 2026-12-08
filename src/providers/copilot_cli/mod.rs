@@ -25,6 +25,10 @@ struct CopilotCliProvider;
 // ladder), then GET `https://api.github.com/user` + `/user/emails`
 // with the resulting token to label the account.
 impl Provider for CopilotCliProvider {
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/copilot-cli.png").as_slice())
+    }
+
     fn provider_id(&self) -> &'static str {
         "copilot-cli"
     }

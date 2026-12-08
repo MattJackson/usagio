@@ -5,10 +5,8 @@ use chrono::Utc;
 
 use crate::notifications::notify;
 use crate::providers::require;
-use crate::providers::CLAUDE_SLUG;
 use crate::state_ops::with_state_lock;
-use crate::store::{Account, CachedUsage, ProviderAccount, State};
-use crate::switching::identity::update_claude_identity;
+use crate::store::{ProviderAccount, State};
 use crate::switching::provider::{commit_provider_switch, provider_by_slug};
 use crate::{lifecycle, logging, login, providers, store};
 
@@ -17,29 +15,20 @@ use crate::{lifecycle, logging, login, providers, store};
 // ---------------------------------------------------------------------------
 
 pub(crate) fn cmd_capture(args: &[String]) -> Result<()> {
-    // Mirror the menu's `menubar::actions::handle_capture` dispatch exactly — the CLI is
-    // the headless twin of the "Capture ▸ <provider>" menu items, sharing the
-    // same `capture_current` / `capture_current_generic` code. Claude uses the
-    // dedicated `state.accounts` bucket; every other registered provider uses
-    // the generic `state.providers[slug]` slot. No arg defaults to Claude
-    // (back-compat with the original Claude-only `usagio capture`).
+    // The headless twin of the menu's "Capture ▸ <provider>" items. No arg
+    // captures the first registered provider that can capture a login.
     // Slugs are lowercase; match a `Codex` the way a `Codex:` qualifier is.
-    let slug = args
-        .first()
-        .map_or_else(|| CLAUDE_SLUG.to_string(), |s| s.to_ascii_lowercase());
-    let slug = slug.as_str();
-    if slug == CLAUDE_SLUG {
-        let (email, existed) = capture_current()?;
-        println!(
-            "{} {email} — it's the active login.",
-            if existed { "Refreshed" } else { "Captured" }
-        );
-        return Ok(());
-    }
-    // Validate the provider up front for a clean error (and its display name)
-    // before touching the keychain — same guard the menu path applies.
-    let provider = provider_by_slug(slug)?;
-    let (key, existed) = capture_current_generic(slug)?;
+    let slug = match args.first() {
+        Some(s) => s.to_ascii_lowercase(),
+        None => providers::all()
+            .iter()
+            .find(|p| p.login_capture().is_some())
+            .map(|p| p.provider_id().to_string())
+            .context("no provider in this build can capture a login")?,
+    };
+    // Validate the provider up front for a clean error (and its display name).
+    let provider = provider_by_slug(&slug)?;
+    let (key, existed) = capture_current_generic(&slug)?;
     println!(
         "{} {} {key} — it's the active {} login.",
         if existed { "Refreshed" } else { "Captured" },
@@ -49,134 +38,66 @@ pub(crate) fn cmd_capture(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Capture the account currently in the keychain, keyed by its email. Returns
-/// (email, existed_already). Shared by the CLI and the menu bar.
-///
-/// Delegates identity resolution (email lookup + `~/.claude.json` snapshot)
-/// to `providers::claude`'s `LoginCapture::capture_current_login` — the same
-/// logic every other provider's capture path (`capture_current_generic`)
-/// already dispatches through — instead of re-deriving it inline (v0.5.2
-/// simplification-02). Persistence still targets `state.accounts` (the
-/// dedicated Claude bucket, epoch-MILLIS `expires_at`) rather than
-/// `state.providers["claude"]` (the generic v2 slot, epoch-SECONDS
-/// `expires_at`): those are different on-disk shapes, and Claude's rows are
-/// read from `state.accounts` everywhere else (`build_snapshot`, `switch_to`,
-/// `remove_account`, …), so routing storage through
-/// `capture_current_generic` as well would silently split a Claude account
-/// across two incompatible buckets.
-pub(crate) fn capture_current() -> Result<(String, bool)> {
-    let provider = provider_by_slug(CLAUDE_SLUG)?;
-    let captured = require(provider.login_capture())
-        .and_then(|c| c.capture_current_login())
-        .map_err(|e| anyhow!("{e}"))?
-        .ok_or_else(|| {
-            anyhow!(
-                "no claude.ai login found (keychain / ~/.claude/.credentials.json) — run \
-                 `claude` and /login first"
-            )
-        })?;
-    // `Account::from_keychain_blob` parses `expires_at` (epoch millis) out of
-    // the verbatim blob exactly as before — reusing it here keeps this an
-    // identity-resolution dedup, not a token-parsing rewrite.
-    let mut acct = Account::from_keychain_blob(&captured.secret_blob)?;
-    let email = captured.identity.email.clone().context(
-        "could not determine this account's email (offline?) — connect and try `capture` again",
-    )?;
-    acct.email = Some(email.clone());
-    // `capture_current_login` packs both fields into one native_blob (see its
-    // doc comment in `providers/claude/mod.rs`); unpack them back into
-    // `Account`'s dedicated fields.
-    acct.oauth_account = captured
-        .identity
-        .native_blob
-        .get("oauthAccount")
-        .cloned()
-        .filter(|v| !v.is_null());
-    acct.user_id = captured
-        .identity
-        .native_blob
-        .get("userID")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-
-    let (at_prefix, rt_prefix, expires_at) = (
-        logging::token_fingerprint(&acct.access_token),
-        logging::token_fingerprint(&acct.refresh_token),
-        acct.expires_at,
-    );
-    let existed = with_state_lock(|_| {
-        let mut state = State::load()?;
-        let existing = state.find(&email);
-        let existed = existing.is_some();
-        // Re-capturing only refreshes identity/tokens — keep the usage snapshot
-        // the scheduler already fetched, so `list`/menu don't blank to "no data".
-        acct.cached_usage = merged_cached_usage(existing);
-        state.upsert(acct);
-        state.active = Some(email.clone());
-        state.save()?;
-        Ok(existed)
-    })?;
-    logging::log(&format!(
-        "event=capture account={email} existed={existed} at_prefix={at_prefix} \
-         rt_prefix={rt_prefix} expires_at={expires_at}"
-    ));
-    Ok((email, existed))
+/// `captured` as a stored account, keeping what a fresh login doesn't carry
+/// over from the `existing` record (usage, notification and plan state). A
+/// provider with an `IdentityRefresh` keeps the richer stored identity and
+/// folds in what the login reported.
+fn account_from_login(
+    provider: &dyn providers::trait_def::Provider,
+    key: String,
+    captured: providers::trait_def::CapturedAccount,
+    existing: Option<&ProviderAccount>,
+) -> ProviderAccount {
+    let mut acct = ProviderAccount::from_captured(key, captured);
+    let Some(old) = existing else {
+        return acct;
+    };
+    acct.cached_usage = old.cached_usage.clone();
+    acct.notif_state = old.notif_state.clone();
+    acct.plan = old.plan.clone();
+    acct.identity_refresh_after = old.identity_refresh_after;
+    if let Some(refresh) = provider.identity_refresh() {
+        let live = acct.identity_snapshot();
+        acct.identity_email = old.identity_email.clone().or(acct.identity_email);
+        acct.identity_uuid = old.identity_uuid.clone().or(acct.identity_uuid);
+        acct.identity_display_name = old
+            .identity_display_name
+            .clone()
+            .or(acct.identity_display_name);
+        if !old.identity_native_blob.is_null() {
+            acct.identity_native_blob = old.identity_native_blob.clone();
+        }
+        if let Some(update) = refresh.merge_live_identity(&acct, &live) {
+            acct.apply_identity_update(&update);
+        }
+    }
+    acct
 }
 
-/// The cached usage to keep when (re)capturing an account: the snapshot we
-/// already had for this email, if any (capture only refreshes identity/tokens; a
-/// freshly captured account has no snapshot of its own). Pure, for tests.
-fn merged_cached_usage(existing: Option<&Account>) -> Option<CachedUsage> {
-    existing.and_then(|a| a.cached_usage.clone())
-}
-
-/// Capture whatever `slug` (a non-Claude provider) currently has logged in
-/// on this host and persist it into state v2's `State::providers[slug]`
-/// slot, exactly like `capture_current` does for Claude's `accounts` list.
-/// Closes the gap documented in `menubar.rs::handle_capture`'s prior
-/// "persistence lands in a later phase" notification. Returns the account
-/// key and whether it already existed (so callers can say "Captured" vs.
-/// "Refreshed").
+/// Capture whatever `slug` currently has logged in on this host into
+/// `State::providers[slug]`, and make it that provider's active account.
+/// Returns the account key and whether it already existed (so callers can say
+/// "Captured" vs. "Refreshed"). Shared by the CLI and the menu bar.
 pub(crate) fn capture_current_generic(slug: &str) -> Result<(String, bool)> {
     let provider = provider_by_slug(slug)?;
     let captured = require(provider.login_capture())
         .and_then(|c| c.capture_current_login())
         .map_err(|e| anyhow!("{e}"))?
-        .ok_or_else(|| anyhow!("nothing to capture — is {slug} logged in on this host?"))?;
+        .ok_or_else(|| match provider.cli_login_hint() {
+            Some(h) => anyhow!("nothing to capture — run `{h}` first"),
+            None => anyhow!("nothing to capture — is {slug} logged in on this host?"),
+        })?;
     let key = provider.account_identifier(&captured.identity);
-    let expires_at = Utc::now().timestamp() + captured.tokens.expires_in_secs;
 
     let existed = with_state_lock(|_| {
         let mut state = State::load()?;
         state.adopt_legacy_provider_key(slug, &key);
         let existing = state.find_provider_account(slug, &key).cloned();
         let existed = existing.is_some();
-        let acct = ProviderAccount {
-            key: key.clone(),
-            secret_blob: captured.secret_blob.clone(),
-            access_token: captured.tokens.access.clone(),
-            refresh_token: captured.tokens.refresh.clone().unwrap_or_default(),
-            expires_at,
-            identity_email: captured.identity.email.clone(),
-            identity_uuid: captured.identity.uuid.clone(),
-            identity_display_name: captured.identity.display_name.clone(),
-            identity_native_blob: captured.identity.native_blob.clone(),
-            // Re-capturing only refreshes identity/tokens — keep any usage
-            // snapshot the scheduler already fetched (mirrors
-            // `merged_cached_usage` above for Claude).
-            cached_usage: existing.as_ref().and_then(|a| a.cached_usage.clone()),
-            notif_state: existing
-                .as_ref()
-                .map(|a| a.notif_state.clone())
-                .unwrap_or_default(),
-            needs_relogin: false,
-            no_subscription: false,
-            plan: None,
-        };
+        let acct = account_from_login(provider, key.clone(), captured, existing.as_ref());
         state.upsert_provider_account(slug, acct);
         // Capture always reflects whatever is currently logged in, so it
-        // also becomes the active account for this provider — matching
-        // Claude's `capture_current`, which sets `state.active` the same way.
+        // also becomes the active account for this provider.
         state.provider_accounts_mut(slug).active = Some(key.clone());
         state.save()?;
         Ok(existed)
@@ -189,9 +110,9 @@ pub(crate) fn capture_current_generic(slug: &str) -> Result<(String, bool)> {
 
 /// Save a login the user just completed in usagio's sign-in window or browser
 /// ("Renew login…"). Unlike `capture`, it never changes which account is
-/// active. Active Codex renewals are staged until the client drains, then
-/// published and verified through the shared handoff. Claude retains its
-/// existing live-login update path.
+/// active. A renewal of the ACTIVE account is staged as a pending switch and
+/// published through the shared handoff (immediately when the client is idle
+/// or has no handoff; otherwise once it drains — retried every poll).
 ///
 /// `new_store` is the sign-in window store a brand-new sign-in used; it's
 /// remembered on the account so later renewals reuse that session.
@@ -202,33 +123,13 @@ pub(crate) fn persist_login(
 ) -> Result<login::Renewed> {
     let slug = provider.provider_id();
     let key = provider.account_identifier(&captured.identity);
-    if slug == CLAUDE_SLUG {
-        return persist_claude_login(provider, key, captured, new_store);
-    }
-    let expires_at = Utc::now().timestamp() + captured.tokens.expires_in_secs;
     let active = with_state_lock(|_| {
         let mut state = State::load()?;
         state.adopt_legacy_provider_key(slug, &key);
         let existing = state.find_provider_account(slug, &key).cloned();
-        let acct = ProviderAccount {
-            key: key.clone(),
-            secret_blob: captured.secret_blob.clone(),
-            access_token: captured.tokens.access.clone(),
-            refresh_token: captured.tokens.refresh.clone().unwrap_or_default(),
-            expires_at,
-            identity_email: captured.identity.email.clone(),
-            identity_uuid: captured.identity.uuid.clone(),
-            identity_display_name: captured.identity.display_name.clone(),
-            identity_native_blob: captured.identity.native_blob.clone(),
-            cached_usage: existing.as_ref().and_then(|a| a.cached_usage.clone()),
-            notif_state: existing
-                .as_ref()
-                .map(|a| a.notif_state.clone())
-                .unwrap_or_default(),
-            needs_relogin: false,
-            no_subscription: existing.as_ref().is_some_and(|a| a.no_subscription),
-            plan: existing.as_ref().and_then(|a| a.plan.clone()),
-        };
+        let mut acct =
+            account_from_login(provider, key.clone(), captured.clone(), existing.as_ref());
+        acct.no_subscription = existing.as_ref().is_some_and(|a| a.no_subscription);
         if let Some(store) = new_store {
             state
                 .provider_accounts_mut(slug)
@@ -307,101 +208,40 @@ pub(crate) fn persist_login(
             )),
         }
     }
+    let login_expires_at = provider
+        .token_lifecycle()
+        .and_then(|t| t.login_expires_at_ms(&captured.secret_blob));
     Ok(login::Renewed {
         key,
-        login_expires_at: None,
+        login_expires_at,
         made_live,
     })
 }
 
-fn persist_claude_login(
-    provider: &dyn providers::trait_def::Provider,
-    email: String,
-    captured: providers::trait_def::CapturedAccount,
-    new_store: Option<&str>,
-) -> Result<login::Renewed> {
-    let fresh = Account::from_keychain_blob(&captured.secret_blob)?;
-    let native = &captured.identity.native_blob;
-    let (blob, active) = with_state_lock(|_| {
-        let mut state = State::load()?;
-        let active = state
-            .active
-            .as_deref()
-            .is_some_and(|a| a.eq_ignore_ascii_case(&email));
-        match state.find_mut(&email) {
-            Some(a) => {
-                a.adopt_login(&fresh);
-                if let Some(identity) = native.get("oauthAccount").filter(|v| v.is_object()) {
-                    update_claude_identity(a, identity);
-                }
-            }
-            None => {
-                let mut acct = fresh.clone();
-                acct.email = Some(email.clone());
-                acct.oauth_account = native.get("oauthAccount").cloned().filter(|v| !v.is_null());
-                state.upsert(acct);
-            }
-        }
-        if let (Some(store), Some(a)) = (new_store, state.find_mut(&email)) {
-            a.login_store = Some(store.to_string());
-        }
-        state.save()?;
-        let a = state
-            .find(&email)
-            .context("account vanished while saving")?;
-        let identity = providers::trait_def::IdentitySnapshot {
-            native_blob: serde_json::json!({
-                "oauthAccount": a.oauth_account.clone().unwrap_or_else(|| native["oauthAccount"].clone()),
-                "userID": a.user_id,
-            }),
-            ..captured.identity.clone()
-        };
-        // Inside the lock, so a concurrent switch can't land between the
-        // "is it active" check and this write.
-        if active {
-            if let Err(e) = require(provider.active_slot())
-                .and_then(|slot| slot.write_active_account(&a.keychain_blob, &identity))
-            {
-                // Durable marker so the next poll's CAS republishes this exact
-                // grant instead of adopting the old slot over it.
-                let fp = logging::token_fingerprint(&a.refresh_token);
-                if let Some(a) = state.find_mut(&email) {
-                    a.live_write_pending = Some(fp);
-                }
-                state.save()?;
-                return Err(anyhow!(
-                    "saved, but making it live failed (will be retried on the next poll): {e}"
-                ));
-            }
-        }
-        Ok((a.keychain_blob.clone(), active))
-    })?;
-    Ok(login::Renewed {
-        key: email,
-        login_expires_at: store::blob_refresh_token_expires_at(&blob),
-        made_live: active,
-    })
-}
-
-/// Once per expiry, tell the user a renewable login is about to die (Claude
-/// Code itself starts nagging "Your login expires in N days" at the same
-/// point). Lapsed-plan accounts are skipped — they render as their plan.
+/// Once per expiry, tell the user a renewable login is about to die (the
+/// vendor CLI itself starts nagging at the same point). Only providers with a
+/// browser sign-in (a way to renew) and a stated login lifetime take part.
+/// Lapsed-plan accounts are skipped — they render as their plan.
 pub(crate) fn warn_expiring_logins() {
-    if providers::get(CLAUDE_SLUG)
-        .and_then(|p| p.login_flow())
-        .is_none()
-    {
-        return;
-    }
     let now = Utc::now().timestamp_millis();
     let due = with_state_lock(|_| {
         let mut st = State::load()?;
         let mut due = Vec::new();
-        for a in st.accounts.iter_mut().filter(|a| !a.no_subscription) {
-            let at = a.refresh_token_expires_at();
-            if login::should_warn_expiry(at, now, a.notif_state.login_expiry_warned) {
-                a.notif_state.login_expiry_warned = at;
-                due.push((a.key().to_string(), at.unwrap_or(now)));
+        for provider in providers::all() {
+            let (Some(_), Some(lifecycle)) = (provider.login_flow(), provider.token_lifecycle())
+            else {
+                continue;
+            };
+            let slug = provider.provider_id();
+            let Some(pa) = st.providers.get_mut(slug) else {
+                continue;
+            };
+            for a in pa.accounts.iter_mut().filter(|a| !a.no_subscription) {
+                let at = lifecycle.login_expires_at_ms(&a.secret_blob);
+                if login::should_warn_expiry(at, now, a.notif_state.login_expiry_warned) {
+                    a.notif_state.login_expiry_warned = at;
+                    due.push((a.key.clone(), at.unwrap_or(now)));
+                }
             }
         }
         if !due.is_empty() {
@@ -410,7 +250,7 @@ pub(crate) fn warn_expiring_logins() {
         Ok(due)
     })
     .unwrap_or_default();
-    for (email, at) in due {
+    for (key, at) in due {
         let days = ((at - now) / 86_400_000).max(0);
         let when = if days >= 1 {
             format!("in {days}d")
@@ -418,7 +258,7 @@ pub(crate) fn warn_expiring_logins() {
             "today".to_string()
         };
         notify(&format!(
-            "{email}: login expires {when} — Renew login… in usagio"
+            "{key}: login expires {when} — Renew login… in usagio"
         ));
     }
 }

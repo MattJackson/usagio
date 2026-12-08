@@ -22,7 +22,9 @@
 //!   (`mcpServers` + `projects.<path>.mcpServers`), `<project>/.mcp.json`,
 //!   and (legacy fallback) `~/.claude/settings.json` `mcpServers`
 
-use super::{tokenize, ItemKind, LedgerError, LedgerItem};
+use crate::context_ledger::{
+    injected_frontmatter, push_frontmatter_if_exists, tokenize, ItemKind, LedgerError, LedgerItem,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -107,7 +109,7 @@ pub(crate) fn collect(project: Option<&Path>) -> Result<Vec<LedgerItem>, LedgerE
     let mut skill_dirs = vec![claude_dir.join("skills")];
     if let Some(proj) = &proj_abs {
         skill_dirs.extend(
-            super::dirs_up_to_git_root(proj)
+            crate::context_ledger::dirs_up_to_git_root(proj)
                 .into_iter()
                 .map(|d| d.join(".claude").join("skills")),
         );
@@ -277,7 +279,7 @@ pub(crate) fn collect(project: Option<&Path>) -> Result<Vec<LedgerItem>, LedgerE
             }
         }
     }
-    for (name, result) in super::probe_servers(servers) {
+    for (name, result) in crate::context_ledger::probe_servers(servers) {
         let path = origin.remove(&name).unwrap_or_else(|| settings.clone());
         match result {
             Ok(summary) => {
@@ -744,7 +746,7 @@ fn push_listing_text(
         push_text(items, &path, label, d);
         return;
     }
-    let Some(bytes) = super::read_capped(&path) else {
+    let Some(bytes) = crate::context_ledger::read_capped(&path) else {
         return;
     };
     let full = String::from_utf8_lossy(&bytes);
@@ -760,7 +762,7 @@ fn push_text(items: &mut Vec<LedgerItem>, path: &Path, label: &str, text: &str) 
         name: label.to_string(),
         path: path.to_path_buf(),
         mtime: file_mtime(path),
-        token_count: tokenize::count_tokens(text, tokenize::TokenizerHint::Anthropic),
+        token_count: tokenize::count_tokens(text, tokenize::TokenizerHint::Approx),
         content_bytes: text.len(),
         tool_count: None,
     });
@@ -795,7 +797,7 @@ impl Imports<'_> {
         if hop > MAX_IMPORT_HOPS {
             return;
         }
-        let Some(bytes) = super::read_capped(file) else {
+        let Some(bytes) = crate::context_ledger::read_capped(file) else {
             return;
         };
         let text = String::from_utf8_lossy(&bytes);
@@ -1066,7 +1068,10 @@ fn object_entries(
 /// malformed -> `None` with a stderr diagnostic (so the ledger's understated
 /// baseline is explained rather than looking like "no MCP servers").
 fn read_json_logged(path: &Path) -> Option<serde_json::Value> {
-    let bytes = match super::read_capped_max(path, super::MAX_CONFIG_FILE_BYTES) {
+    let bytes = match crate::context_ledger::read_capped_max(
+        path,
+        crate::context_ledger::MAX_CONFIG_FILE_BYTES,
+    ) {
         Some(b) => b,
         None => {
             if path.exists() {
@@ -1084,64 +1089,12 @@ fn read_json_logged(path: &Path) -> Option<serde_json::Value> {
     }
 }
 
-/// The part of a skill/agent file Claude Code injects every turn: the
-/// frontmatter `name` and `description` (including indented continuation
-/// lines). Everything else (the body) only loads when the skill/agent is
-/// used. `None` when there is no frontmatter block.
-fn injected_frontmatter(text: &str) -> Option<String> {
-    let mut lines = text.lines();
-    if lines.next()?.trim_end() != "---" {
-        return None;
-    }
-    let mut out = String::new();
-    let mut keep = false;
-    for line in lines {
-        if line.trim_end() == "---" {
-            return Some(out);
-        }
-        let continuation = line.starts_with([' ', '\t']) || line.trim().is_empty();
-        if !continuation {
-            let key = line.split(':').next().unwrap_or("").trim();
-            keep = matches!(key, "name" | "description" | "when_to_use");
-        }
-        if keep {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    None // unterminated frontmatter
-}
-
-pub(super) fn push_frontmatter_if_exists(
-    items: &mut Vec<LedgerItem>,
-    path: PathBuf,
-    kind: ItemKind,
-    name: &str,
-) {
-    let Some(bytes) = super::read_capped(&path) else {
-        return;
-    };
-    let full = String::from_utf8_lossy(&bytes);
-    // No usable frontmatter: fall back to the whole file rather than 0.
-    let text = injected_frontmatter(&full).unwrap_or_else(|| full.to_string());
-    let token_count = tokenize::count_tokens(&text, tokenize::TokenizerHint::Anthropic);
-    items.push(LedgerItem {
-        kind,
-        name: name.to_string(),
-        mtime: file_mtime(&path),
-        path,
-        token_count,
-        content_bytes: text.len(),
-        tool_count: None,
-    });
-}
-
 fn push_file_if_exists(items: &mut Vec<LedgerItem>, path: PathBuf, kind: ItemKind, name: &str) {
-    let Some(bytes) = super::read_capped(&path) else {
+    let Some(bytes) = crate::context_ledger::read_capped(&path) else {
         return;
     };
     let text = String::from_utf8_lossy(&bytes);
-    let token_count = tokenize::count_tokens(&text, tokenize::TokenizerHint::Anthropic);
+    let token_count = tokenize::count_tokens(&text, tokenize::TokenizerHint::Approx);
     items.push(LedgerItem {
         kind,
         name: name.to_string(),
@@ -1153,7 +1106,7 @@ fn push_file_if_exists(items: &mut Vec<LedgerItem>, path: PathBuf, kind: ItemKin
     });
 }
 
-use super::file_mtime;
+use crate::context_ledger::file_mtime;
 
 #[cfg(test)]
 mod tests {

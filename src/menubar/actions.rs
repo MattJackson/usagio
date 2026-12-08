@@ -7,16 +7,14 @@ use super::poller::{
 use super::signin::{
     handle_open_account, handle_renew, handle_sign_in, sweep_sign_in_stores_later,
 };
-use crate::cli::capture::{capture_current, capture_current_generic};
+use crate::cli::capture::capture_current_generic;
 use crate::notifications::notify;
 use crate::picking::optimize_now;
 use crate::providers;
 use crate::providers::require;
 use crate::providers::trait_def::{ResetGrant, SESSION_LIMIT_KEY, WEEKLY_LIMIT_KEY};
-use crate::providers::CLAUDE_SLUG;
-use crate::state_ops::{remove_account, remove_provider_account_generic, with_state_lock};
+use crate::state_ops::{remove_provider_account_generic, with_state_lock};
 use crate::store::State;
-use crate::switching::claude::switch_to;
 use crate::switching::provider::switch_to_provider_account;
 use crate::watch::cycle::SwapGuards;
 
@@ -55,15 +53,28 @@ pub(super) fn handle_click(id: &str) {
         // Off the UI thread (a switch can refresh a token over the network)
         // and ordered against queued Switch clicks by the generation counter.
         ("autoswap", Some("now"), None) => {
-            spawn_latest_switch(CLAUDE_SLUG, |guard| match optimize_now() {
-                Ok(Some(email)) => {
-                    guard.for_provider(CLAUDE_SLUG).last_swap = Some(std::time::Instant::now());
-                    notify(&format!("Switched to {email}"));
-                    request_poll_now();
+            // Every switchable provider with accounts moves to its best pick.
+            let Ok(st) = State::load() else { return };
+            for p in providers::all() {
+                let slug = p.provider_id();
+                if !crate::switching::provider::provider_supports_swap(slug)
+                    || st
+                        .provider_accounts(slug)
+                        .is_none_or(|pa| pa.accounts.is_empty())
+                {
+                    continue;
                 }
-                Ok(None) => notify("Already on the best account"),
-                Err(e) => notify(&format!("Optimize failed: {e}")),
-            })
+                let name = p.display_name();
+                spawn_latest_switch(slug, move |guard| match optimize_now(slug) {
+                    Ok(Some(key)) => {
+                        guard.for_provider(slug).last_swap = Some(std::time::Instant::now());
+                        notify(&format!("Switched {name} to {key}"));
+                        request_poll_now();
+                    }
+                    Ok(None) => notify(&format!("{name}: already on the best account")),
+                    Err(e) => notify(&format!("{name}: optimize failed: {e}")),
+                })
+            }
         }
         ("autoswap", Some(t), None) => {
             if let Ok(v) = t.parse::<f64>() {
@@ -107,25 +118,19 @@ static REFRESH_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// De-duplicated via `REFRESH_IN_FLIGHT`: a second click while a refresh is
 /// still running notifies instead of spawning another thread. See
 /// `try_start_refresh` for the testable core.
-/// Emails of every account currently flagged `needs_relogin`, across the
-/// Claude slot and all provider slots, sorted for a stable notification body.
+/// Emails of every account currently flagged `needs_relogin`, across all
+/// provider slots, sorted for a stable notification body.
 /// Reads state directly (no network) so it reflects whatever the just-finished
 /// refresh cycle persisted.
 fn accounts_needing_relogin() -> Vec<String> {
     let st = State::load().unwrap_or_default();
     let mut out: Vec<String> = st
-        .accounts
-        .iter()
+        .providers
+        .values()
+        .flat_map(|p| p.accounts.iter())
         // A Free account renders as its plan, not "re-login" — don't nag about it.
         .filter(|a| a.needs_relogin && !a.no_subscription)
-        .map(|a| a.key().to_string())
-        .chain(
-            st.providers
-                .values()
-                .flat_map(|p| p.accounts.iter())
-                .filter(|a| a.needs_relogin && !a.no_subscription)
-                .map(|a| a.key.clone()),
-        )
+        .map(|a| a.key.clone())
         .collect();
     out.sort();
     out.dedup();
@@ -230,12 +235,10 @@ fn try_start_refresh(spawn: impl FnOnce()) {
     spawn();
 }
 
-/// Capture the current login for `slug`. For Claude, use the full v1 flow
-/// (persists into state.json + preserves cached usage). For every other
-/// provider, dispatch through the trait (`capture_current_generic`), which
+/// Capture the current login for `slug` (`capture_current_generic`), which
 /// persists the account into `State::providers[slug]`.
 fn handle_capture(slug: &str) {
-    if slug != CLAUDE_SLUG && providers::get(slug).is_none() {
+    if providers::get(slug).is_none() {
         notify(&format!(
             "Capture failed: provider '{slug}' is not registered"
         ));
@@ -277,26 +280,9 @@ fn run_pending_captures(slug: &str) {
 }
 
 fn capture_serialized(slug: &str) {
-    if slug == CLAUDE_SLUG {
-        match capture_current() {
-            Ok((email, existed)) => {
-                notify(&format!(
-                    "{} {email}",
-                    if existed { "Refreshed" } else { "Captured" }
-                ));
-                // Capture makes this login the active account.
-                request_poll_now();
-            }
-            Err(e) => notify(&format!("Capture failed: {e}")),
-        }
-        return;
-    }
     let Some(provider) = providers::get(slug) else {
         return;
     };
-    // State v2 (codex-switch-e2e): every non-Claude provider now has a real
-    // multi-account slot (`State::providers[slug]`) to persist into, closing
-    // the gap this used to leave as "persistence lands in a later phase".
     match capture_current_generic(slug) {
         Ok((key, existed)) => {
             notify(&format!(
@@ -311,8 +297,8 @@ fn capture_serialized(slug: &str) {
     }
 }
 
-/// Clicking a ready reset asks for confirmation before spending it. Claude
-/// only; a click id for any other slug is ignored. `target` is
+/// Clicking a ready reset asks for confirmation before spending it. Only for a
+/// provider with a `ResetClaim`; a click id for any other slug is ignored. `target` is
 /// `<account>:<grant id>` (the grant the clicked row names), or just
 /// `<account>` from a menu built before rows carried grant ids — then the
 /// first ready grant is used. Runs off the UI thread — the claim does a token
@@ -323,7 +309,7 @@ fn handle_claim(slug: &str, target: &str) {
     let (key, grant_id) = split_claim_target(target);
     let grants = State::load()
         .ok()
-        .and_then(|st| st.find(key).cloned())
+        .and_then(|st| st.find_provider_account(slug, key).cloned())
         .and_then(|a| a.cached_usage)
         .map(|c| c.reported.reset_grants)
         .unwrap_or_default();
@@ -376,7 +362,7 @@ fn reset_name(g: &ResetGrant) -> &'static str {
     }
 }
 
-/// The extra-usage allowance a Claude reset can clear.
+/// The extra-usage allowance a reset can clear (the provider's limit key).
 const EXTRA_USAGE_KEY: &str = "seven_day_overage_included";
 
 fn handle_claim_with(
@@ -385,11 +371,12 @@ fn handle_claim_with(
     grants: &[ResetGrant],
     grant_id: Option<&str>,
     ask: impl FnOnce(String, Box<dyn FnOnce() + Send>),
-    claim: impl FnOnce(String, Option<String>) + Send + 'static,
+    claim: impl FnOnce(String, String, Option<String>) + Send + 'static,
 ) {
-    if slug != CLAUDE_SLUG {
+    if providers::get(slug).is_none_or(|p| p.reset_claim().is_none()) {
         return;
     }
+    let slug_owned = slug.to_string();
     let key_owned = key.to_string();
     let grant = chosen_grant(grants, grant_id)
         .map(|g| g.id.clone())
@@ -397,7 +384,7 @@ fn handle_claim_with(
     // `ask` runs `on_yes` only once the user confirms (later, on the UI thread).
     ask(
         claim_question(key, grants, grant_id),
-        Box::new(move || claim(key_owned, grant)),
+        Box::new(move || claim(slug_owned, key_owned, grant)),
     );
 }
 
@@ -510,16 +497,17 @@ fn cleared_phrase(cleared: &[String]) -> String {
     }
 }
 
-fn spawn_claim(key: String, grant_id: Option<String>) {
+fn spawn_claim(slug: String, key: String, grant_id: Option<String>) {
     std::thread::spawn(move || {
-        use crate::providers::claude::usage::ClaimOutcome;
-        let before = State::load()
-            .ok()
-            .and_then(|st| st.find(&key).and_then(|a| a.cached_usage.clone()));
-        let res = crate::switching::claude::claim_claude_reset(&key, grant_id.as_deref());
-        log_claim_decision(&key, grant_id.as_deref(), before.as_ref(), &res);
+        use crate::providers::ClaimOutcome;
+        let before = State::load().ok().and_then(|st| {
+            st.find_provider_account(&slug, &key)
+                .and_then(|a| a.cached_usage.clone())
+        });
+        let res = crate::switching::reset::claim_reset(&slug, &key, grant_id.as_deref());
+        log_claim_decision(&slug, &key, grant_id.as_deref(), before.as_ref(), &res);
         crate::logging::log(&format!(
-            "event=reset_claim provider=claude account={key} grant={} outcome={}",
+            "event=reset_claim provider={slug} account={key} grant={} outcome={}",
             grant_id.as_deref().unwrap_or("-"),
             match &res {
                 Ok(ClaimOutcome::Reset { .. }) => "reset".to_string(),
@@ -530,7 +518,7 @@ fn spawn_claim(key: String, grant_id: Option<String>) {
         // A capped account's cache is normally trusted until its reset time;
         // expire it so the next poll shows what the claim actually changed.
         if res.is_ok() {
-            expire_cached_usage(&key);
+            expire_cached_usage(&slug, &key);
         }
         match res {
             Ok(ClaimOutcome::Reset { cleared }) => {
@@ -555,12 +543,13 @@ fn spawn_claim(key: String, grant_id: Option<String>) {
 /// a claim writes the "after" reading to the history log, so the two together
 /// show what a claim of this grant family really does.
 fn log_claim_decision(
+    slug: &str,
     key: &str,
     grant_id: Option<&str>,
     before: Option<&crate::store::CachedUsage>,
-    res: &Result<crate::providers::claude::usage::ClaimOutcome, String>,
+    res: &Result<crate::providers::ClaimOutcome, String>,
 ) {
-    use crate::providers::claude::usage::ClaimOutcome;
+    use crate::providers::ClaimOutcome;
     let (outcome, cleared, error) = match res {
         Ok(ClaimOutcome::Reset { cleared }) => ("reset".to_string(), cleared.clone(), None),
         Ok(ClaimOutcome::NoChange(s)) => (s.clone(), Vec::new(), None),
@@ -568,7 +557,7 @@ fn log_claim_decision(
     };
     let v = serde_json::json!({
         "ts": chrono::Utc::now().timestamp(),
-        "provider": CLAUDE_SLUG,
+        "provider": slug,
         "engine": "claim",
         "action": "claim",
         "reason": "manual",
@@ -586,20 +575,23 @@ fn log_claim_decision(
 
 /// Mark `key`'s cached usage as old so the next poll refetches it even if it
 /// reads as locked until reset, and drop auto-swap's leave memory for it.
-fn expire_cached_usage(key: &str) {
+fn expire_cached_usage(slug: &str, key: &str) {
     let res = crate::credentials::with_state_lock_absorb(|st| {
-        if let Some(c) = st.find_mut(key).and_then(|a| a.cached_usage.as_mut()) {
+        if let Some(c) = st
+            .find_provider_account_mut(slug, key)
+            .and_then(|a| a.cached_usage.as_mut())
+        {
             c.fetched_at = 0;
         }
         // Without this, an account auto-swap just left stays unservable for
         // the post-leave settle window even though its limit was cleared.
-        if let Some(m) = st.swap_memory.get_mut(CLAUDE_SLUG) {
+        if let Some(m) = st.swap_memory.get_mut(slug) {
             m.note_reset_claimed(key);
         }
         Ok(())
     });
     if let Err(e) = res {
-        crate::logging::log(&format!("expire_cached_usage({key}): {e}"));
+        crate::logging::log(&format!("expire_cached_usage({slug}/{key}): {e}"));
     }
 }
 
@@ -679,19 +671,12 @@ fn spawn_latest_switch(slug: &str, work: impl FnOnce(&mut SwapGuards) + Send + '
 }
 
 fn switch_serialized(guard: &mut SwapGuards, slug: &str, key: &str) {
-    // State v2 (codex-switch-e2e): dispatch by provider slug instead of
-    // hard-gating on Claude — `capabilities().supports_switching` already
-    // keeps the "Switch to this account" row from being built for a
-    // non-switching provider, and `switch_to_provider_account` itself
-    // re-checks that capability as belt-and-suspenders against a stray click id
-    // shaped like `switch:<slug>:<key>` reaching this function directly.
+    // `capabilities().supports_switching` keeps the "Switch to this account"
+    // row from being built for a non-switching provider, and
+    // `switch_to_provider_account` re-checks it against a stray click id.
     // `hold`: the choice is recorded in state.json, so the poller (and a
     // `usagio switch` from the CLI) honour it the same way.
-    let result = if slug == CLAUDE_SLUG {
-        switch_to(key, true)
-    } else {
-        switch_to_provider_account(slug, key, true)
-    };
+    let result = switch_to_provider_account(slug, key, true);
     match result {
         Ok(label) => {
             if crate::switching::provider::provider_switch_pending(slug, key) {
@@ -752,15 +737,7 @@ fn handle_remove(slug: &str, key: &str) {
 }
 
 fn remove_confirmed(slug: &str, key: &str) {
-    // State v2 (codex-switch-e2e): a non-Claude provider's accounts can now
-    // actually render a "Remove…" row (see `build_snapshot`), so route it to
-    // the matching state.json bucket instead of the old blanket
-    // "not yet supported" refusal.
-    let result = if slug == CLAUDE_SLUG {
-        remove_account(key)
-    } else {
-        remove_provider_account_generic(slug, key)
-    };
+    let result = remove_provider_account_generic(slug, key);
     match result {
         Ok(_) => {
             notify(&format!("Removed {key}"));

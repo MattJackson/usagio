@@ -122,7 +122,7 @@ pub(super) fn u16len(s: &str) -> usize {
 }
 
 /// Human-facing label for one window row inside an account submenu. Preserves
-/// the v1 "Session"/"Weekly"/"Opus" copy for the Claude windows so a menu that
+/// the "Session"/"Weekly" copy for the fixed windows so a menu that
 /// used to read `Session  85%  · resets in 3h` still does after the refactor.
 /// Unknown window ids fall through to the provider's own short `label` so a
 /// future provider still surfaces something readable.
@@ -130,7 +130,6 @@ fn stat_display_label(w: &WindowView) -> &str {
     match w.id.as_str() {
         "session" => "Session",
         "weekly" => "Weekly",
-        "opus" => "Opus",
         _ => w.label.as_str(),
     }
 }

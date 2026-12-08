@@ -1,21 +1,17 @@
 //! Token counting for context items.
 //!
-//! Real tokenizers per model family (via tiktoken-rs for OpenAI), and a plain
-//! chars-per-token approximation as a fallback for Anthropic/others (their
-//! server-side tokenizer isn't publicly available in a Rust crate today).
+//! The o200k BPE (via tiktoken-rs, behind the `tiktoken` feature) where a
+//! model family uses it, and a chars-per-token approximation for the rest (no
+//! Rust tokenizer exists for them).
 //!
 //! For the ledger UX, ±20% accuracy is fine — this is a signal, not a bill.
 
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum TokenizerHint {
-    /// Use OpenAI cl100k_base / o200k_base via tiktoken-rs. Accurate.
-    OpenAi,
-    /// Approximate — Anthropic doesn't ship a Rust tokenizer.
-    Anthropic,
-    /// Approximate — used for unknown provider defaults.
-    /// Constructed by the fallback path in future providers; kept present so
-    /// callers don't have to be updated when a new stub provider lands.
-    #[allow(dead_code)]
+    /// The o200k_base BPE via tiktoken-rs (behind the `tiktoken` feature). Accurate
+    /// for o200k-family models; falls back to `Approx` without the feature.
+    O200k,
+    /// chars/3.6 approximation, for tokenizers with no Rust implementation.
     Approx,
 }
 
@@ -26,20 +22,20 @@ pub(crate) fn count_tokens(text: &str, hint: TokenizerHint) -> usize {
         return 0;
     }
     match hint {
-        TokenizerHint::OpenAi => openai_tokens(text).unwrap_or_else(|| approx(text)),
-        TokenizerHint::Anthropic | TokenizerHint::Approx => approx(text),
+        TokenizerHint::O200k => o200k_tokens(text).unwrap_or_else(|| approx(text)),
+        TokenizerHint::Approx => approx(text),
     }
 }
 
 #[cfg(feature = "tiktoken")]
-fn openai_tokens(text: &str) -> Option<usize> {
+fn o200k_tokens(text: &str) -> Option<usize> {
     use tiktoken_rs::o200k_base;
     let bpe = o200k_base().ok()?;
     Some(bpe.encode_with_special_tokens(text).len())
 }
 
 #[cfg(not(feature = "tiktoken"))]
-fn openai_tokens(_text: &str) -> Option<usize> {
+fn o200k_tokens(_text: &str) -> Option<usize> {
     None
 }
 
@@ -58,7 +54,7 @@ mod approx_tests {
 
     #[test]
     fn empty_zero() {
-        assert_eq!(count_tokens("", TokenizerHint::Anthropic), 0);
+        assert_eq!(count_tokens("", TokenizerHint::Approx), 0);
     }
 
     #[test]
@@ -67,7 +63,7 @@ mod approx_tests {
         // 44 chars → ~12 tokens by approx (44*11/40 = 12.1 → 13 with ceil).
         // Real BPE would give ~10. Within ±30%.
         let t = "The quick brown fox jumps over the lazy dog.";
-        let n = count_tokens(t, TokenizerHint::Anthropic);
+        let n = count_tokens(t, TokenizerHint::Approx);
         assert!((8..=16).contains(&n), "got {}", n);
     }
 
@@ -77,8 +73,8 @@ mod approx_tests {
     #[test]
     fn openai_hint_falls_back_to_approx() {
         let t = "a".repeat(1000);
-        assert_eq!(count_tokens(&t, TokenizerHint::OpenAi), 275);
-        assert_eq!(count_tokens("a", TokenizerHint::OpenAi), 1);
-        assert_eq!(count_tokens("aaaa", TokenizerHint::OpenAi), 2);
+        assert_eq!(count_tokens(&t, TokenizerHint::O200k), 275);
+        assert_eq!(count_tokens("a", TokenizerHint::O200k), 1);
+        assert_eq!(count_tokens("aaaa", TokenizerHint::O200k), 2);
     }
 }

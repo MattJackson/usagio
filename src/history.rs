@@ -56,7 +56,7 @@ fn log_history_failure(msg: &str) {
     }
 }
 
-pub(crate) fn append_history(rows: &[Row], active: Option<&str>) {
+pub(crate) fn append_history(slug: &str, rows: &[Row], active: Option<&str>) {
     let ts = Utc::now().timestamp();
     for r in rows {
         if !r.has_data() {
@@ -64,6 +64,7 @@ pub(crate) fn append_history(rows: &[Row], active: Option<&str>) {
         }
         log_event(&serde_json::json!({
             "ts": ts,
+            "provider": slug,
             "account": r.email,
             "active": active == Some(r.email.as_str()),
             "session": r.session.pct,

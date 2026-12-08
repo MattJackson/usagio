@@ -175,38 +175,48 @@ fn scope_name(scope: &serde_json::Value) -> Option<String> {
 /// scope is skipped when `seven_day_opus` already carries it (it has its own
 /// fixed window).
 fn scoped_limits(u: &Usage) -> Vec<UsageWindow> {
-    let has_opus_window = u
+    // The dedicated `seven_day_opus` window is reported as the "Opus" scoped
+    // limit; a `limits[]` entry for the same scope is then a duplicate.
+    let opus = u
         .seven_day_opus
         .as_ref()
-        .is_some_and(|w| w.utilization.is_some());
-    let limits = u.limits.as_ref().and_then(|l| l.as_array());
-    limits
-        .into_iter()
-        .flatten()
-        .filter_map(|l| {
-            let kind = l.get("kind").and_then(|x| x.as_str()).unwrap_or("");
-            let group = l.get("group").and_then(|x| x.as_str()).unwrap_or("");
-            if kind != "weekly_scoped" && !(group == "weekly" && kind.ends_with("_scoped")) {
-                return None;
-            }
-            let percent = l.get("percent")?.as_f64()?;
-            let name = scope_name(l.get("scope")?)?;
-            if has_opus_window && name.eq_ignore_ascii_case("opus") {
-                return None;
-            }
-            let resets_at = l
-                .get("resets_at")
-                .and_then(|x| x.as_str())
+        .filter(|w| w.utilization.is_some())
+        .map(|w| UsageWindow {
+            id: "scoped:opus".to_string(),
+            label: "Opus 7d".to_string(),
+            utilization: w.utilization,
+            resets_at: w
+                .resets_at
+                .as_deref()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|d| d.with_timezone(&chrono::Utc));
-            Some(UsageWindow {
-                id: format!("scoped:{}", name.to_ascii_lowercase()),
-                label: format!("{name} 7d"),
-                utilization: Some(percent),
-                resets_at,
-            })
+                .map(|d| d.with_timezone(&chrono::Utc)),
+        });
+    let has_opus_window = opus.is_some();
+    let limits = u.limits.as_ref().and_then(|l| l.as_array());
+    let rest = limits.into_iter().flatten().filter_map(|l| {
+        let kind = l.get("kind").and_then(|x| x.as_str()).unwrap_or("");
+        let group = l.get("group").and_then(|x| x.as_str()).unwrap_or("");
+        if kind != "weekly_scoped" && !(group == "weekly" && kind.ends_with("_scoped")) {
+            return None;
+        }
+        let percent = l.get("percent")?.as_f64()?;
+        let name = scope_name(l.get("scope")?)?;
+        if has_opus_window && name.eq_ignore_ascii_case("opus") {
+            return None;
+        }
+        let resets_at = l
+            .get("resets_at")
+            .and_then(|x| x.as_str())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&chrono::Utc));
+        Some(UsageWindow {
+            id: format!("scoped:{}", name.to_ascii_lowercase()),
+            label: format!("{name} 7d"),
+            utilization: Some(percent),
+            resets_at,
         })
-        .collect()
+    });
+    opus.into_iter().chain(rest).collect()
 }
 
 /// The `cedar_ember` reset grants on this account, read leniently. A grant is
@@ -334,19 +344,8 @@ pub(crate) fn fetch(access_token: &str) -> std::result::Result<Usage, FetchError
     }
 }
 
-/// What the reset-claim endpoint reported. The happy path is `Reset`; the rest
-/// are benign "nothing happened" states the UI surfaces verbatim so the user
-/// knows why a click did nothing (e.g. the grant was already spent, or the
-/// account isn't actually at a limit yet).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ClaimOutcome {
-    /// The reset was applied; `cleared` lists the limit keys the server says
-    /// it cleared (e.g. `five_hour`), empty when it doesn't say.
-    Reset { cleared: Vec<String> },
-    /// A non-success outcome the server named (`already_used`, `not_limited`,
-    /// `cooldown`, `ineligible`, `unavailable`, or anything new).
-    NoChange(String),
-}
+// What the reset-claim endpoint reported: the shared `ClaimOutcome`.
+pub(crate) use crate::providers::trait_def::ClaimOutcome;
 
 impl ClaimOutcome {
     /// Read a claim response. The live endpoint answers

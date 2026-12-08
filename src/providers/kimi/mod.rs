@@ -27,6 +27,10 @@ struct KimiProvider;
 // service `kimi-code`, decode the OAuth refresh material, and emit a
 // single CapturedAccount for the currently-active slot.
 impl Provider for KimiProvider {
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/kimi.png").as_slice())
+    }
+
     fn provider_id(&self) -> &'static str {
         "kimi"
     }
