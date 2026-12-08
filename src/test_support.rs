@@ -1,13 +1,12 @@
 //! Shared test fixtures: mock providers, mock HTTP servers, and seeded
 //! accounts used by tests across modules.
 
-use crate::claude_local::write_claude_identity;
-use crate::poll::claude::{refresh_usage_cache, RefreshOutcome};
-use crate::poll::trackers::{claim_subscription_check, note_polled_active};
+use crate::poll::providers::{refresh_provider_usage_caches, ProviderRefresh};
+use crate::poll::trackers::claim_subscription_check;
 use crate::providers::trait_def::Provider;
 use crate::providers::CLAUDE_SLUG;
 use crate::rows::{Cell, Row};
-use crate::store::{Account, CachedUsage, State};
+use crate::store::{CachedUsage, ProviderAccount, State};
 use crate::{providers, store};
 use chrono::{DateTime, Duration, Utc};
 
@@ -91,13 +90,15 @@ pub(crate) fn escalation_test_email(tag: &str) -> String {
 
 // --- merged_cached_usage (re-capture preserves usage) ---
 
-pub(crate) fn acct_with_cache(cache: Option<CachedUsage>) -> Account {
-    let mut a = Account::from_keychain_blob(
-        r#"{"claudeAiOauth":{"accessToken":"t","refreshToken":"r","expiresAt":0}}"#,
-    )
-    .unwrap();
-    a.cached_usage = cache;
-    a
+pub(crate) fn acct_with_cache(cache: Option<CachedUsage>) -> ProviderAccount {
+    ProviderAccount {
+        key: "t@e.com".into(),
+        secret_blob: mock_claude_blob("t", "r", 0),
+        access_token: "t".into(),
+        refresh_token: "r".into(),
+        cached_usage: cache,
+        ..Default::default()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -219,10 +220,6 @@ impl crate::providers::ActiveSlot for MockActiveSlotProvider {
     }
     fn read_active_slot(&self) -> crate::providers::trait_def::PResult<Option<String>> {
         Ok(self.slot.lock().unwrap().clone())
-    }
-    fn mirror_rotated_token(&self, blob: &str) -> crate::providers::trait_def::PResult<()> {
-        *self.slot.lock().unwrap() = Some(blob.to_string());
-        Ok(())
     }
 }
 
@@ -520,23 +517,28 @@ pub(crate) fn usage_body(session: f64, weekly: f64) -> String {
 }
 
 /// A Claude account whose token is good for another hour (`expires_in_ms`
-/// negative for an already-expired one).
-pub(crate) fn claude_account(email: &str, expires_in_ms: i64) -> Account {
-    let exp = Utc::now().timestamp_millis() + expires_in_ms;
-    let mut a = Account::from_keychain_blob(&format!(
-        r#"{{"claudeAiOauth":{{"accessToken":"at-{email}","refreshToken":"rt-{email}","expiresAt":{exp}}}}}"#
-    ))
-    .unwrap();
-    a.email = Some(email.to_string());
-    a
+/// negative for an already-expired one). `expires_at` is stored in seconds;
+/// the blob carries millis, as Claude Code writes it.
+pub(crate) fn claude_account(email: &str, expires_in_ms: i64) -> ProviderAccount {
+    let exp_ms = Utc::now().timestamp_millis() + expires_in_ms;
+    ProviderAccount {
+        key: email.to_string(),
+        secret_blob: mock_claude_blob(&format!("at-{email}"), &format!("rt-{email}"), exp_ms),
+        access_token: format!("at-{email}"),
+        refresh_token: format!("rt-{email}"),
+        expires_at: exp_ms.div_euclid(1000),
+        identity_email: Some(email.to_string()),
+        ..Default::default()
+    }
 }
 
-pub(crate) fn seed_claude_state(accounts: Vec<Account>, active: Option<&str>) {
+/// Save a state holding only `accounts` under Claude, `active` selected.
+pub(crate) fn seed_claude_state(accounts: Vec<ProviderAccount>, active: Option<&str>) {
     let mut st = State::default();
     for a in accounts {
-        st.upsert(a);
+        st.upsert_provider_account(CLAUDE_SLUG, a);
     }
-    st.active = active.map(str::to_string);
+    st.provider_accounts_mut(CLAUDE_SLUG).active = active.map(str::to_string);
     st.save().unwrap();
 }
 
@@ -561,12 +563,15 @@ pub(crate) fn read_log() -> String {
 
 // --- mutation-hardening: switching, identity, keychain sync ---
 
-pub(crate) fn claude_account_with_identity(email: &str, expires_in_ms: i64) -> Account {
+pub(crate) fn claude_account_with_identity(email: &str, expires_in_ms: i64) -> ProviderAccount {
     let mut a = claude_account(email, expires_in_ms);
-    a.oauth_account = Some(serde_json::json!({
-        "emailAddress": email,
-        "accountUuid": format!("uuid-{email}"),
-    }));
+    a.identity_uuid = Some(format!("uuid-{email}"));
+    a.identity_native_blob = serde_json::json!({
+        "oauthAccount": {
+            "emailAddress": email,
+            "accountUuid": format!("uuid-{email}"),
+        },
+    });
     a
 }
 
@@ -592,27 +597,18 @@ pub(crate) fn with_claude_home<R>(json_email: &str, f: impl FnOnce(&std::path::P
     })
 }
 
-/// Put `blob` where the vendor CLI's active login lives on this OS.
-pub(crate) fn prime_active_slot(blob: &str) {
+/// Put `account` into the vendor CLI's active slot (credential + identity),
+/// as a switch would.
+pub(crate) fn prime_active_account(account: &ProviderAccount) {
     providers::get(CLAUDE_SLUG)
         .unwrap()
         .active_slot()
         .unwrap()
-        .mirror_rotated_token(blob)
+        .write_active_account(&account.secret_blob, &account.identity_snapshot())
         .unwrap();
 }
 
-pub(crate) fn prime_active_account(account: &Account) {
-    let identity = account.oauth_account.clone().unwrap_or_else(|| {
-        serde_json::json!({
-            "emailAddress": account.email,
-        })
-    });
-    write_claude_identity(&identity, None).unwrap();
-    prime_active_slot(&account.keychain_blob);
-}
-
-// --- mutation-hardening: the Claude usage refresh policy ---
+// --- mutation-hardening: the usage refresh policy ---
 
 pub(crate) fn uniq(tag: &str) -> String {
     escalation_test_email(tag)
@@ -625,21 +621,19 @@ pub(crate) fn cu(session: f64, weekly: f64, age: i64) -> CachedUsage {
         weekly_pct: Some(weekly),
         session_reset: None,
         weekly_reset: None,
-        opus_pct: None,
-        opus_reset: None,
         fetched_at: Utc::now().timestamp() - age,
         reported: Default::default(),
     }
 }
 
-pub(crate) fn account_with_cache(email: &str, cache: Option<CachedUsage>) -> Account {
+pub(crate) fn account_with_cache(email: &str, cache: Option<CachedUsage>) -> ProviderAccount {
     let mut a = claude_account_with_identity(email, 3_600_000);
     a.cached_usage = cache;
     a
 }
 
 pub(crate) struct Fx {
-    pub(crate) accounts: Vec<Account>,
+    pub(crate) accounts: Vec<ProviderAccount>,
     pub(crate) active: Option<String>,
     pub(crate) force: bool,
     pub(crate) status: u16,
@@ -653,7 +647,7 @@ pub(crate) struct Fx {
 }
 
 impl Fx {
-    pub(crate) fn new(accounts: Vec<Account>, active: Option<&str>) -> Self {
+    pub(crate) fn new(accounts: Vec<ProviderAccount>, active: Option<&str>) -> Self {
         Fx {
             accounts,
             active: active.map(str::to_string),
@@ -680,10 +674,11 @@ impl Fx {
     }
 }
 
-/// Run one `refresh_usage_cache` pass against mock endpoints inside a scratch
-/// `$HOME`; `check` sees the outcome, the usage-endpoint hit count and the
-/// token-endpoint hit count while the scratch state still exists.
-pub(crate) fn run_refresh<R>(fx: Fx, check: impl FnOnce(&RefreshOutcome, usize, usize) -> R) -> R {
+/// Run one generic usage-refresh pass over Claude accounts against mock
+/// endpoints inside a scratch `$HOME`; `check` sees the outcome, the
+/// usage-endpoint hit count and the token-endpoint hit count while the
+/// scratch state still exists.
+pub(crate) fn run_refresh<R>(fx: Fx, check: impl FnOnce(&ProviderRefresh, usize, usize) -> R) -> R {
     let _poll = POLL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     with_claude_home("scratch-json@e.com", |_| {
         let (url, hits) = spawn_mock_usage_server(fx.status, fx.body.clone());
@@ -702,22 +697,27 @@ pub(crate) fn run_refresh<R>(fx: Fx, check: impl FnOnce(&RefreshOutcome, usize, 
         for a in &fx.accounts {
             // Throttle the lapse probe so a 403/429 never reaches the profile
             // endpoint.
-            claim_subscription_check(a.key(), now, false);
+            claim_subscription_check(
+                &crate::poll::trackers::fetch_tracker_key(CLAUDE_SLUG, &a.key),
+                now,
+                false,
+            );
         }
         if let Some(active) = &fx.active {
-            let account = fx.accounts.iter().find(|a| a.key() == active).unwrap();
+            let account = fx.accounts.iter().find(|a| &a.key == active).unwrap();
             prime_active_account(account);
         }
         seed_claude_state(fx.accounts.clone(), fx.active.as_deref());
         if let Some(before) = fx.before {
             before();
         }
-        if fx.just_switched {
-            note_polled_active(Some("someone-else@e.com"));
+        let polled = if fx.just_switched {
+            Some("someone-else@e.com")
         } else {
-            note_polled_active(fx.active.as_deref());
-        }
-        let out = refresh_usage_cache(fx.force);
+            fx.active.as_deref()
+        };
+        crate::poll::trackers::note_polled_provider_active(CLAUDE_SLUG, polled);
+        let out = refresh_provider_usage_caches(fx.force, crate::watch::cadence::TRIGGER_PCT);
         crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeUsage, None);
         crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeToken, None);
         let token_hits = token.as_ref().map(|(_, h)| hit_count(h)).unwrap_or(0);
@@ -730,7 +730,7 @@ pub(crate) fn fetches(fx: Fx) -> usize {
     run_refresh(fx, |_, hits, _| hits)
 }
 
-pub(crate) fn claude_expired(email: &str) -> Account {
+pub(crate) fn claude_expired(email: &str) -> ProviderAccount {
     let mut a = claude_account_with_identity(email, -60_000);
     a.cached_usage = Some(cu(10.0, 10.0, 2000));
     a
@@ -761,6 +761,7 @@ pub(crate) fn codex_account(
         needs_relogin: false,
         no_subscription: false,
         plan: None,
+        ..Default::default()
     }
 }
 
@@ -801,17 +802,6 @@ pub(crate) fn codex_login_response(email: &str, account_id: &str) -> serde_json:
     });
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
     serde_json::json!({"id_token": format!("e30.{payload}.sig"), "access_token": "renewed-at", "refresh_token": "renewed-rt"})
-}
-
-/// [`crate::lifecycle::active_refresh_cas`] under the state lock it requires.
-pub(crate) fn locked_active_refresh_cas(
-    provider: &dyn Provider,
-    acct: &mut Account,
-) -> crate::lifecycle::ActiveRefreshOutcome {
-    crate::credentials::with_state_lock(|lock| {
-        Ok(crate::lifecycle::active_refresh_cas(lock, provider, acct))
-    })
-    .unwrap()
 }
 
 /// [`crate::lifecycle::prepare_handoff`] under the refresh and state locks it
