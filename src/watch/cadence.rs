@@ -246,7 +246,7 @@ pub(crate) fn next_interval_v2(
     trigger: f64,
     actionable: bool,
 ) -> u64 {
-    use autoswap::policy::{ACTIVE_BAND_429_CAP_S, ACTIVE_TIGHT_FLOOR_S};
+    use autoswap::policy::{ACTIVE_BAND_429_CAP_S, ACTIVE_DRAIN_FLOOR_S, ACTIVE_TIGHT_FLOOR_S};
     use autoswap::Urgency;
     if rate_limited {
         let doubled = (current.max(ACTIVE_TIGHT_FLOOR_S) * 2).min(WATCH_MAX_INTERVAL_SECS);
@@ -259,7 +259,7 @@ pub(crate) fn next_interval_v2(
     match urgency {
         Urgency::Draining | Urgency::Blocked => {
             if actionable {
-                ACTIVE_TIGHT_FLOOR_S
+                ACTIVE_DRAIN_FLOOR_S
             } else {
                 base
             }

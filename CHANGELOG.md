@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every provider now runs through one code path. Claude used its own (account storage, polling, switching, token refresh, plan/profile refresh); it now uses the same one as Codex and the rest, with Claude-only behaviour (profile refresh, prepaid balance, reset claims) behind provider hooks.
 - `state.json` moves to schema 3: Claude's accounts move from the top-level list into `providers.claude`, like every other provider's. The move happens once, on first run; older usagio versions can't read the new file.
 - Threshold, pace and reset-back notifications, the usage history and swap counts now cover every provider, not only Claude. History lines carry a `provider` field.
+- Auto-swap leaves an account earlier. Providers report whole percents, so a reading of 99 can be one request from the limit: 99 now counts as used up (never a target, leave now) and a draining account moves at 98 instead of 99. Over the trigger, the active account is read every 30 s instead of 60, and when the active account is draining or blocked, candidate checks are no longer held back by the per-minute request cap (the per-cycle and hourly caps still apply).
+- An expired Antigravity login on the active account is refreshed by usagio when agy isn't running to refresh it (Google refresh tokens survive reuse, so agy's copy stays valid).
 - Claude's Opus weekly limit shows as a per-model limit ("Opus 7d") with the others, instead of its own column.
 - `usagio list` shows one section per provider. `switch`, `capture` and `renew` with no account or provider use the first registered provider that applies (Claude).
 

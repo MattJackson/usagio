@@ -140,10 +140,13 @@ fn active_cache_lb_blocked(cu: &CachedUsage, now: DateTime<Utc>) -> bool {
     })
 }
 
-/// v2's active fetch floor: TIGHT (in band) is 60 s, not 30 s.
+/// v2's active fetch floor: 30 s at or over the trigger (Draining: the move
+/// waits on this reading), 60 s in the band just below it.
 pub(crate) fn v2_active_floor_secs(max_pct: Option<f64>, trigger: f64, base: u64) -> u64 {
     let Some(pct) = max_pct else { return base };
-    if pct >= trigger - WATCH_TIGHT_BAND {
+    if pct >= trigger {
+        autoswap::policy::ACTIVE_DRAIN_FLOOR_S
+    } else if pct >= trigger - WATCH_TIGHT_BAND {
         autoswap::policy::ACTIVE_TIGHT_FLOOR_S
     } else {
         tier_interval_for_pct(pct, trigger, base)

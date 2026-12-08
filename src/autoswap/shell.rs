@@ -103,7 +103,23 @@ impl Budget {
         reset_pending: bool,
         verify_this_cycle: usize,
     ) -> std::result::Result<(), Defer> {
-        if self.requests_last_minute(now) >= PROVIDER_REQ_PER_MIN {
+        self.allow_with(key, now, is_active, reset_pending, verify_this_cycle, false)
+    }
+
+    /// [`Budget::allow`], where `urgent` (the active account is draining or
+    /// blocked: its work fails once it runs out) lets a verification read past the
+    /// per-minute cap. The per-cycle, per-account and hourly caps still hold,
+    /// so a blocked stretch can't turn into a request storm.
+    pub(crate) fn allow_with(
+        &self,
+        key: &str,
+        now: i64,
+        is_active: bool,
+        reset_pending: bool,
+        verify_this_cycle: usize,
+        urgent: bool,
+    ) -> std::result::Result<(), Defer> {
+        if !(urgent && !is_active) && self.requests_last_minute(now) >= PROVIDER_REQ_PER_MIN {
             return Err(Defer::PerMinute);
         }
         if is_active {
@@ -207,7 +223,8 @@ pub(crate) fn decide_with_reads(
             let pending = has_pending(&snap.accounts[idx], now);
             let acc = &mut snap.accounts[idx];
             acc.attempted = true;
-            match budget.allow(&key, now_ts, is_active, pending, verify_this_cycle) {
+            let urgent = last.urgency >= Urgency::Draining;
+            match budget.allow_with(&key, now_ts, is_active, pending, verify_this_cycle, urgent) {
                 Err(why) => {
                     budget.deferred += 1;
                     acc.unverified = true;
