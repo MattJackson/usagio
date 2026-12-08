@@ -410,7 +410,13 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
     } else if pending_would_block {
         (Tier::Unknown, false)
     } else {
-        let basis = soft_runway >= MIN_LANDING_MIN && post_leave_ok && !trigger_latched;
+        // A missing post-leave reading gates the switch (`verified`), not the
+        // ranking: once a settled read is possible the account ranks with
+        // the Ready ones in reset order, so `evidence_pick` asks to read it
+        // instead of passing over room that expires sooner.
+        let settle_possible =
+            post_leave_ok || left_at.is_some_and(|l| now_ts >= l + POST_LEAVE_SETTLE_S);
+        let basis = soft_runway >= MIN_LANDING_MIN && settle_possible && !trigger_latched;
         if basis && verified {
             (Tier::Ready, true)
         } else {

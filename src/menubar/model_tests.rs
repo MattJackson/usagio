@@ -983,7 +983,7 @@ fn build_snapshot_buckets_accounts_by_provider_with_their_own_active() {
 
     let snap = build_snapshot();
     assert!(snap.autoswap);
-    assert_eq!(snap.threshold, 88.0);
+    assert_eq!(snap.threshold, 99.0, "a saved trigger_pct is ignored");
     assert_eq!(snap.tray_icon_mode.as_deref(), Some("codex"));
     let claude = snap
         .sections

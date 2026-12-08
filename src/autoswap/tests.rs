@@ -2264,3 +2264,57 @@ fn claimed_reset_on_a_just_left_account_serves_it_at_once() {
     let d = decide(&s);
     assert_eq!(switched(&d).map(|(to, _)| to), Some("dev8"), "{d:?}");
 }
+
+#[test]
+fn a_recently_left_account_that_resets_sooner_is_read_not_passed_over() {
+    // 2026-12-08: dev10 hit the trigger; dev3 (weekly 73, resets 16:00) was
+    // passed over for matthew@ (weekly 5, resets 17:00) because dev3's last
+    // reading predated a manual switch away from it, so it ranked as
+    // Draining and was never asked for a fresh reading.
+    let now = at(12, 0, 0);
+    let left = now - Duration::minutes(6);
+    let mk = |soon_read: DateTime<Utc>| {
+        let mut s = snap(
+            now,
+            "act",
+            vec![
+                acct("act", 96.0, 20.0, now - Duration::seconds(30)),
+                acct("late", 10.0, 5.0, now - Duration::seconds(30))
+                    .wreset(Some(now + Duration::hours(17))),
+                acct("soon", 10.0, 73.0, soon_read).wreset(Some(now + Duration::hours(16))),
+            ],
+        );
+        s.memory
+            .left_at
+            .insert("soon".to_string(), left.timestamp());
+        s
+    };
+
+    // Reading taken 8 s before the switch away.
+    let s = mk(left - Duration::seconds(8));
+    let soon = assessed(&s, "soon");
+    assert!(!soon.post_leave_ok);
+    assert!(!soon.verified, "still not a switch target unread");
+    assert!(soon.ready_basis, "but it ranks with the Ready accounts");
+    let d = decide(&s);
+    assert_eq!(d.action, Action::NeedReading, "{d:?}");
+    assert_eq!(d.need_reading.first().map(String::as_str), Some("soon"));
+    assert_eq!(
+        d.diag.cands.first().map(|c| c.key.as_str()),
+        Some("soon"),
+        "the log lists candidates in rank order"
+    );
+
+    // A fresh reading after the leave: switch to the sooner reset.
+    let s = mk(now - Duration::seconds(10));
+    assert_eq!(switched(&decide(&s)), Some(("soon", Kind::Trigger)));
+
+    // Within the settle window a read can't clear the gate yet: don't rank
+    // it ahead (no wasted read).
+    let mut s = mk(left - Duration::seconds(8));
+    s.memory.left_at.insert(
+        "soon".to_string(),
+        (now - Duration::seconds(30)).timestamp(),
+    );
+    assert!(!assessed(&s, "soon").ready_basis);
+}

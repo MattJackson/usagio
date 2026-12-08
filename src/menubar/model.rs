@@ -400,7 +400,7 @@ fn acctview_from_row(
 pub(super) fn build_snapshot() -> Snapshot {
     let st = cached_state();
     let autoswap = !st.autoswap_disabled;
-    let threshold = st.trigger_pct.unwrap_or(TRIGGER_PCT);
+    let threshold = st.trigger();
     // One `now` for every ordering decision this snapshot makes, so the
     // per-section sort and the flat `account_order` agree to the instant.
     let now = now_utc();
