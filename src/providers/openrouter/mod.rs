@@ -31,6 +31,10 @@ struct OpenRouterProvider;
 // when the key has no label set), and persist the key bytes to the
 // keychain under `openrouter/<label>`.
 impl Provider for OpenRouterProvider {
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/openrouter.png").as_slice())
+    }
+
     fn provider_id(&self) -> &'static str {
         "openrouter"
     }

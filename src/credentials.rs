@@ -220,148 +220,74 @@ pub(crate) fn is_active_key(key: &str, active: Option<&str>) -> bool {
     active.is_some_and(|a| a.eq_ignore_ascii_case(key))
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum FlagOutcome {
-    Flagged,
-    Rotated,
-    AlreadyFlagged,
-    Missing,
-}
-
-/// Set `needs_relogin` on `email` under the state lock, but only if the
-/// account still holds `failed_refresh_token` (the grant that just got
-/// `invalid_grant`). Returns whether the flag was newly set.
-pub(crate) fn flag_needs_relogin_if_unchanged(
-    email: &str,
-    failed_refresh_token: &str,
-) -> Result<FlagOutcome> {
-    with_state_lock(|_| {
-        let mut st = State::load()?;
-        let Some(a) = st.find_mut(email) else {
-            return Ok(FlagOutcome::Missing);
-        };
-        if a.refresh_token != failed_refresh_token {
-            return Ok(FlagOutcome::Rotated);
-        }
-        if a.needs_relogin {
-            return Ok(FlagOutcome::AlreadyFlagged);
-        }
-        a.needs_relogin = true;
-        st.save()?;
-        Ok(FlagOutcome::Flagged)
-    })
-}
-
-/// Proactively refresh any INACTIVE Claude account whose stored access
+/// Proactively refresh every provider's INACTIVE accounts whose stored access
 /// token is within REFRESH_SKEW_SECS of expiry. The active account is
-/// deliberately skipped — let the vendor CLI own its own rotation so our
-/// refresh can't race the tokens it's about to write.
-pub(crate) fn refresh_inactive_if_stale(_active_email_hint: Option<&str>) {
-    // Snapshot {accounts, active} atomically under the state lock, ONCE.
-    // Using the hint the caller computed outside the lock is unsafe: a
-    // switch that lands between the caller's read and this function's
-    // iteration could make the "inactive" list include what is now the
-    // active account, which we'd then proactively refresh — reintroducing
-    // the race with `claude`'s own rotation that this whole path is
-    // designed to avoid. That's still true; the fix below is just to stop
-    // re-reading and re-parsing the WHOLE state.json file twice per
-    // inactive account when this one snapshot already has everything
-    // needed to decide whether to refresh (efficiency-01, v0.5.1 audit).
-    // Re-checking "is this still inactive" against a fresher on-disk state
-    // only matters again once we're about to WRITE — a stale in-memory
-    // snapshot can't corrupt anything by being read from, only by being
-    // written back over a newer value, and the write path below already
-    // re-loads and re-checks `active` under the lock immediately before
-    // saving.
-    let (accounts, active_at_snapshot): (Vec<crate::store::Account>, Option<String>) =
-        match with_state_lock(|_| {
-            let st = State::load()?;
-            let active = st.active.clone();
-            let accounts = st
-                .accounts
-                .iter()
-                .filter(|a| !a.needs_relogin)
-                .filter(|a| !is_active_key(a.key(), active.as_deref()))
-                .cloned()
-                .collect();
-            Ok((accounts, active))
-        }) {
-            Ok(t) => t,
-            Err(e) => {
-                crate::logging::log(&format!("credentials: snapshot failed: {e:#}"));
-                return;
-            }
-        };
-    for mut acct in accounts {
-        let email = acct.key().to_string();
-        // The snapshot's `active` is authoritative enough to skip on: if a
-        // switch promoted this account after the snapshot, the write-back
-        // below re-checks `active` under the lock immediately before saving
-        // and no-ops if so — so a stale skip decision here can only cause a
-        // harmless extra refresh attempt, never a clobbered write.
-        if is_active_key(&email, active_at_snapshot.as_deref()) {
+/// deliberately skipped — the vendor CLI owns its rotation, so our refresh
+/// can't race the tokens it's about to write (`ensure_provider_fresh`
+/// re-checks ownership under the lock before any request).
+pub(crate) fn refresh_inactive_if_stale() {
+    for provider in crate::providers::all() {
+        if provider.token_lifecycle().is_none() {
             continue;
         }
-        match crate::providers::claude::oauth::ensure_fresh(&mut acct, REFRESH_SKEW_SECS) {
-            // `ensure_fresh` saved any rotation itself.
-            Ok(_) => {}
-            Err(crate::providers::claude::oauth::RefreshError::InvalidGrant) => {
-                // Before flagging, run the last-chance fallback: another
-                // process may have rotated the credential on disk while we
-                // held a stale grant.
-                let claude = match crate::providers::get("claude") {
-                    Some(p) => p,
-                    None => continue,
-                };
-                let key = AccountKey::new("claude", &email);
-                if !last_chance_fallback(claude, &key) {
-                    crate::logging::log(&format!(
-                        "event=needs_relogin account={email} reason=invalid_grant"
-                    ));
-                    // R2-EH-01 (round-2 codeaudit): log a state.json write
-                    // failure instead of discarding it. The flag is only set
-                    // if the account still holds the refresh token that just
-                    // failed (a concurrent rotation/re-login must not be
-                    // clobbered). The grant really is dead, so the alert also
-                    // fires when the save fails; it is skipped only when the
-                    // token rotated or the account was already flagged.
-                    let alert = || {
-                        crate::notifications::notify(&format!(
-                            "{email}: re-login required — run `usagio capture`"
-                        ))
-                    };
-                    // When the save keeps failing the flag never persists and
-                    // the dead grant is retried every interval; alert once per
-                    // process per (account, refresh token) on that path.
-                    let alert_once = || {
-                        if first_relogin_alert(&email, &acct.refresh_token) {
-                            alert()
-                        }
-                    };
-                    match flag_needs_relogin_if_unchanged(&email, &acct.refresh_token) {
-                        Ok(FlagOutcome::Flagged) => alert(),
-                        Ok(FlagOutcome::Rotated) => crate::logging::log(&format!(
-                            "credentials: {email}: refresh token changed since the \
-                             invalid_grant; not flagging needs_relogin"
-                        )),
-                        Ok(FlagOutcome::AlreadyFlagged) => crate::logging::log(&format!(
-                            "credentials: {email}: already flagged needs_relogin"
-                        )),
-                        Ok(FlagOutcome::Missing) => {}
-                        Err(e) => {
-                            crate::logging::log(&format!(
-                                "credentials: flag_needs_relogin({email}): save failed: {e:#}"
-                            ));
-                            alert_once();
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                crate::logging::log(&format!(
-                    "credentials: inactive refresh for {email} failed: {e}"
-                ));
-            }
+        refresh_inactive_for(&**provider);
+    }
+}
+
+fn refresh_inactive_for(provider: &dyn Provider) {
+    let slug = provider.provider_id();
+    let now = chrono::Utc::now().timestamp();
+    // One snapshot under the lock; the refresh itself re-loads and re-checks.
+    let stale: Vec<(String, String)> = match with_state_lock(|_| {
+        let st = State::load()?;
+        let active = st.active_key(slug).map(String::from);
+        Ok(st
+            .provider_accounts(slug)
+            .map(|pa| {
+                pa.accounts
+                    .iter()
+                    .filter(|a| !a.needs_relogin && !a.refresh_token.is_empty())
+                    .filter(|a| !is_active_key(&a.key, active.as_deref()))
+                    .filter(|a| a.expires_at.saturating_sub(now) <= REFRESH_SKEW_SECS)
+                    .map(|a| (a.key.clone(), a.refresh_token.clone()))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }) {
+        Ok(t) => t,
+        Err(e) => {
+            crate::logging::log(&format!("credentials: snapshot failed: {e:#}"));
+            return;
+        }
+    };
+    for (key, sent) in stale {
+        let Err(e) = crate::lifecycle::ensure_provider_fresh(provider, &key) else {
+            continue;
+        };
+        let auth = matches!(
+            e.downcast_ref::<crate::providers::ProviderError>(),
+            Some(crate::providers::ProviderError::Auth)
+        );
+        if !auth {
+            crate::logging::log(&format!(
+                "credentials: inactive refresh for {slug}:{key} failed: {e:#}"
+            ));
+            continue;
+        }
+        // Another process may have rotated the credential on disk while we
+        // held a stale grant: adopt it instead of asking for a re-login.
+        if last_chance_fallback(provider, &AccountKey::new(slug, &key)) {
+            continue;
+        }
+        crate::logging::log(&format!(
+            "event=needs_relogin provider={slug} account={key} reason=invalid_grant"
+        ));
+        // The refresh already flagged the account (if it still held `sent`).
+        // Alert once per process per (account, grant).
+        if first_relogin_alert(&format!("{slug}:{key}"), &sent) {
+            crate::notifications::notify(&format!(
+                "{key}: re-login required — run `usagio capture {slug}`"
+            ));
         }
     }
 }
@@ -746,7 +672,7 @@ fn fsnotify_watcher_supervisor(
             // second, fully redundant disk read + JSON parse on every single
             // debounced credential-file-change event, forever, for zero
             // effect on behavior.
-            refresh_inactive_if_stale(None);
+            refresh_inactive_if_stale();
         }));
         if let Err(payload) = result {
             let reason = payload

@@ -4,10 +4,14 @@
 //! a review can find the whole policy in one place.
 
 /// The single definition of "blocked": a window at or above this percent.
-pub(crate) const BLOCKED_PCT: f64 = 99.5;
-/// Drain exit: leaving a Draining account needs a reading with `lb ≥ 99`
-/// (never a projection).
-pub(crate) const DRAIN_EXIT_PCT: f64 = 99.0;
+/// Providers report whole percents and a reading of 99 can be 99.9, one
+/// request from refusing work (and a refused job in Claude Code doesn't
+/// retry), so 99 already counts as used up: never a target, and a reason to
+/// leave now.
+pub(crate) const BLOCKED_PCT: f64 = 99.0;
+/// Drain exit: leaving a Draining account needs a reading with `lb ≥ 98`
+/// (never a projection), one whole point before it is blocked.
+pub(crate) const DRAIN_EXIT_PCT: f64 = 98.0;
 /// A candidate needs this many minutes of runway (floored rate) to be Ready.
 pub(crate) const MIN_LANDING_MIN: f64 = 15.0;
 /// Drain targets need at least this much hard runway…
@@ -69,6 +73,9 @@ pub(crate) const EPOCH_MATCH_TOLERANCE_S: i64 = 300;
 pub(crate) const REBALANCE_HORIZON_H: i64 = 6;
 /// Active poll floor in the TIGHT band / Draining (seconds).
 pub(crate) const ACTIVE_TIGHT_FLOOR_S: u64 = 60;
+/// Active poll floor while Draining or Blocked with somewhere to go: the move
+/// waits on this reading, so it must come fast.
+pub(crate) const ACTIVE_DRAIN_FLOOR_S: u64 = 30;
 /// Active 429 backoff cap while in band or Draining (seconds).
 pub(crate) const ACTIVE_BAND_429_CAP_S: u64 = 120;
 /// Display hysteresis: relative margin and minimum dwell.

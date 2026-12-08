@@ -1,7 +1,7 @@
 //! `usagio context [--provider <slug>] [--project <path>]` subcommand.
 //!
-//! When no `--provider` is given, iterates the fixed built-in list (claude,
-//! codex, opencode); it is not tied to the provider trait registry. An
+//! When no `--provider` is given, iterates every registered provider with a
+//! `ContextSource`, in registry order. An
 //! unknown provider name prints `unknown provider` to stderr, and the command
 //! exits non-zero if no provider produced a ledger at all.
 
@@ -12,11 +12,7 @@ use std::path::PathBuf;
 pub(crate) fn run(provider: Option<String>, project: Option<PathBuf>) -> anyhow::Result<()> {
     let providers = match provider {
         Some(p) => vec![p],
-        None => vec![
-            "claude".to_string(),
-            "codex".to_string(),
-            "opencode".to_string(),
-        ],
+        None => super::context_provider_slugs(),
     };
     // L8 (round-1 codeaudit): render one section per provider unconditionally
     // so the output order matches the iteration order (deterministic) and a

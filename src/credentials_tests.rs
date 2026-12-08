@@ -9,6 +9,8 @@ use crate::providers::trait_def::{
 };
 use crate::providers::CredentialSync;
 use crate::providers::LoginCapture;
+use crate::providers::CLAUDE_SLUG;
+use crate::store::ProviderAccount;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -487,137 +489,104 @@ fn spawn_watchers_creates_missing_parent_dir() {
 
 // -----------------------------------------------------------------------------
 // refresh_inactive_if_stale: snapshot must come from inside the state lock,
-// and the mid-tick re-check must skip an account that has BECOME active since
-// the snapshot. We validate the pure state-inspection behaviour: if the only
-// account is also the active one, the function returns without doing any
-// provider-visible work — proving the filter honors the intra-lock snapshot
-// rather than the (possibly stale) hint the caller passed.
+// and the active account is always skipped. If the only account is also the
+// active one, the function returns without doing any provider-visible work.
 // -----------------------------------------------------------------------------
+
+/// A Claude account whose token is good for another hour.
+fn far_future_account(email: &str) -> ProviderAccount {
+    let exp = chrono::Utc::now().timestamp() + 3600;
+    ProviderAccount {
+        key: email.to_string(),
+        secret_blob: crate::test_support::mock_claude_blob("tok", "rt", exp * 1000),
+        access_token: "tok".into(),
+        refresh_token: "rt".into(),
+        expires_at: exp,
+        identity_email: Some(email.to_string()),
+        ..Default::default()
+    }
+}
+
+/// Save a state holding `accounts` under Claude, `active` selected.
+fn seed_state(accounts: Vec<ProviderAccount>, active: Option<&str>) {
+    with_state_lock(|_| {
+        let mut st = State::default();
+        for a in accounts {
+            st.upsert_provider_account(CLAUDE_SLUG, a);
+        }
+        st.provider_accounts_mut(CLAUDE_SLUG).active = active.map(String::from);
+        st.save()
+    })
+    .unwrap();
+}
+
+fn claude_acct<'a>(st: &'a State, email: &str) -> &'a ProviderAccount {
+    st.find_provider_account(CLAUDE_SLUG, email).unwrap()
+}
+
 #[test]
 fn refresh_inactive_if_stale_skips_currently_active_account() {
-    use crate::store::{Account, State};
     with_isolated_home(|| {
-        // Seed state.json: one account, marked active. If the fn refreshed it
-        // we'd race the vendor CLI's rotation — which is the whole bug.
-        with_state_lock(|_| {
-            let mut st = State::default();
-            let a = Account {
-                email: Some("only@e.com".into()),
-                access_token: "tok".into(),
-                refresh_token: "rt".into(),
-                // Well in the future so ensure_fresh would be a no-op if it
-                // did (incorrectly) run — the assertion below still holds
-                // because we assert nothing FLIPPED, not that no call was made.
-                expires_at: (chrono::Utc::now().timestamp() + 3600) * 1000,
-                keychain_blob: String::new(),
-                oauth_account: None,
-                user_id: None,
-                cached_usage: None,
-                notif_state: crate::notifications::NotifState::default(),
-                needs_relogin: false,
-                live_write_pending: None,
-                no_subscription: false,
-                plan: None,
-                profile_refresh_after: None,
-                login_store: None,
-            };
-            st.accounts.push(a);
-            st.active = Some("only@e.com".into());
-            st.save()
-        })
-        .unwrap();
+        // One account, marked active. If the fn refreshed it we'd race the
+        // vendor CLI's rotation — which is the whole bug.
+        seed_state(vec![far_future_account("only@e.com")], Some("only@e.com"));
 
-        // Pass a DELIBERATELY WRONG hint (None) — the fn must ignore it and
-        // read `active` from inside the state lock. If it trusted the hint it
-        // would proceed to ensure_fresh (network) on the active account.
-        refresh_inactive_if_stale(None);
+        refresh_inactive_if_stale();
 
         // State unchanged, active preserved, no needs_relogin flip.
         let st = State::load().unwrap();
-        assert_eq!(st.active.as_deref(), Some("only@e.com"));
-        assert!(!st.accounts[0].needs_relogin);
+        assert_eq!(st.active_key(CLAUDE_SLUG), Some("only@e.com"));
+        assert!(!claude_acct(&st, "only@e.com").needs_relogin);
     });
 }
 
 // -----------------------------------------------------------------------------
-// efficiency-01 (v0.5.1 audit): `refresh_inactive_if_stale` now snapshots
-// {active, accounts} ONCE under the lock and iterates the in-memory Vec
-// instead of re-reading+re-parsing the whole state.json twice per inactive
-// account. These tests are regression coverage for that refactor: fresh
-// (not-near-expiry) inactive accounts must come out completely untouched,
-// and ALL of them must still be considered from the single snapshot, not
-// just the first.
+// efficiency-01 (v0.5.1 audit): `refresh_inactive_if_stale` snapshots
+// {active, accounts} ONCE under the lock and iterates the in-memory Vec.
+// Fresh (not-near-expiry) inactive accounts must come out completely
+// untouched, and ALL of them must still be considered from the snapshot.
 // -----------------------------------------------------------------------------
-fn far_future_account(email: &str) -> crate::store::Account {
-    crate::store::Account {
-        email: Some(email.to_string()),
-        access_token: "tok".into(),
-        refresh_token: "rt".into(),
-        expires_at: (chrono::Utc::now().timestamp() + 3600) * 1000,
-        keychain_blob: String::new(),
-        oauth_account: None,
-        user_id: None,
-        cached_usage: None,
-        notif_state: crate::notifications::NotifState::default(),
-        needs_relogin: false,
-        live_write_pending: None,
-        no_subscription: false,
-        plan: None,
-        profile_refresh_after: None,
-        login_store: None,
-    }
-}
 
 #[test]
 fn refresh_inactive_if_stale_leaves_fresh_inactive_account_untouched() {
-    use crate::store::State;
     with_isolated_home(|| {
-        with_state_lock(|_| {
-            let mut st = State::default();
-            st.accounts.push(far_future_account("inactive@e.com"));
-            st.active = None;
-            st.save()
-        })
-        .unwrap();
+        seed_state(vec![far_future_account("inactive@e.com")], None);
 
-        refresh_inactive_if_stale(None);
+        refresh_inactive_if_stale();
 
         let st = State::load().unwrap();
-        assert_eq!(st.accounts.len(), 1);
-        assert_eq!(st.accounts[0].access_token, "tok");
-        assert!(!st.accounts[0].needs_relogin);
+        let accounts = &st.provider_accounts(CLAUDE_SLUG).unwrap().accounts;
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].access_token, "tok");
+        assert!(!accounts[0].needs_relogin);
     });
 }
 
 #[test]
 fn refresh_inactive_if_stale_considers_every_account_from_one_snapshot() {
-    use crate::store::State;
     with_isolated_home(|| {
-        with_state_lock(|_| {
-            let mut st = State::default();
-            st.accounts.push(far_future_account("first@e.com"));
-            st.accounts.push(far_future_account("second@e.com"));
-            st.accounts.push(far_future_account("third@e.com"));
-            st.active = Some("first@e.com".into());
-            st.save()
-        })
-        .unwrap();
+        seed_state(
+            vec![
+                far_future_account("first@e.com"),
+                far_future_account("second@e.com"),
+                far_future_account("third@e.com"),
+            ],
+            Some("first@e.com"),
+        );
 
         // first@e.com is active and must be skipped; second/third are
         // inactive-but-fresh and must be considered (and left alone, since
-        // neither is near expiry) — proving the snapshot loop reaches every
-        // entry, not just the one the old per-iteration re-read happened to
-        // still see.
-        refresh_inactive_if_stale(None);
+        // neither is near expiry).
+        refresh_inactive_if_stale();
 
         let st = State::load().unwrap();
-        assert_eq!(st.accounts.len(), 3);
+        assert_eq!(st.provider_accounts(CLAUDE_SLUG).unwrap().accounts.len(), 3);
         for email in ["first@e.com", "second@e.com", "third@e.com"] {
-            let a = st.find(email).unwrap();
+            let a = claude_acct(&st, email);
             assert_eq!(a.access_token, "tok");
             assert!(!a.needs_relogin);
         }
-        assert_eq!(st.active.as_deref(), Some("first@e.com"));
+        assert_eq!(st.active_key(CLAUDE_SLUG), Some("first@e.com"));
     });
 }
 
@@ -1056,35 +1025,40 @@ fn spawn_token_server(status: u16, on_post: impl Fn() + Send + 'static) -> (Stri
     (format!("http://{addr}/v1/oauth/token"), hits)
 }
 
-/// An already-expired account (forces `ensure_fresh` to hit the token
-/// endpoint) with a parseable keychain blob.
-fn expired_account(email: &str) -> crate::store::Account {
-    let blob = serde_json::json!({
-        "claudeAiOauth": {
-            "accessToken": "stale-at", "refreshToken": "stale-rt", "expiresAt": 0,
-        }
-    })
-    .to_string();
-    let mut a = crate::store::Account::from_keychain_blob(&blob).unwrap();
-    a.email = Some(email.to_string());
-    a
+/// An already-expired Claude account (forces a refresh to hit the token
+/// endpoint) with a parseable credential blob.
+fn expired_account(email: &str) -> ProviderAccount {
+    ProviderAccount {
+        key: email.to_string(),
+        secret_blob: crate::test_support::mock_claude_blob("stale-at", "stale-rt", 0),
+        access_token: "stale-at".into(),
+        refresh_token: "stale-rt".into(),
+        expires_at: 0,
+        identity_email: Some(email.to_string()),
+        ..Default::default()
+    }
 }
 
-fn seed_state(accounts: Vec<crate::store::Account>, active: Option<&str>) {
-    with_state_lock(|_| {
-        let st = crate::store::State {
-            accounts,
-            active: active.map(String::from),
-            ..Default::default()
-        };
-        st.save()
-    })
-    .unwrap();
+fn claude() -> &'static dyn Provider {
+    crate::providers::get(CLAUDE_SLUG).unwrap()
+}
+
+/// Rewrite one field of the saved Claude slot behind the state lock's back,
+/// as a concurrent process would.
+fn poke_state_json(
+    edit: impl Fn(&mut serde_json::Value) + Send + 'static,
+) -> impl Fn() + Send + 'static {
+    let state_json = crate::store::config_dir().unwrap().join("state.json");
+    move || {
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state_json).unwrap()).unwrap();
+        edit(&mut v["providers"][CLAUDE_SLUG]);
+        std::fs::write(&state_json, serde_json::to_vec(&v).unwrap()).unwrap();
+    }
 }
 
 #[test]
 fn refresh_inactive_if_stale_refreshes_an_expired_inactive_account_and_persists_it() {
-    use crate::store::State;
     with_isolated_home(|| {
         seed_state(
             vec![
@@ -1096,14 +1070,14 @@ fn refresh_inactive_if_stale_refreshes_an_expired_inactive_account_and_persists_
         let (url, hits) = spawn_token_server(200, || {});
         let _u = TokenUrlGuard::set(&url);
 
-        refresh_inactive_if_stale(None);
+        refresh_inactive_if_stale();
 
         let st = State::load().unwrap();
-        let inactive = st.find("inactive@e.com").unwrap();
+        let inactive = claude_acct(&st, "inactive@e.com");
         assert_eq!(inactive.access_token, "mock-refreshed-access-token");
         assert_eq!(inactive.refresh_token, "mock-refreshed-refresh-token");
         // The active account is never refreshed (the vendor CLI owns it).
-        assert_eq!(st.find("active@e.com").unwrap().access_token, "stale-at");
+        assert_eq!(claude_acct(&st, "active@e.com").access_token, "stale-at");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     });
 }
@@ -1113,19 +1087,18 @@ fn refresh_carries_the_refresh_token_expiry_into_the_saved_blob() {
     // Claude Code warns "Your login expires in N days" off the blob's
     // refreshTokenExpiresAt; a rotation that left it at the capture-time
     // value produced a false warning on every switch.
-    use crate::store::State;
     with_isolated_home(|| {
         seed_state(vec![expired_account("rt@example.com")], None);
         let (url, _hits) = spawn_token_server(200, || {});
         let _u = TokenUrlGuard::set(&url);
 
-        refresh_inactive_if_stale(None);
+        refresh_inactive_if_stale();
 
-        let at = State::load()
+        let st = State::load().unwrap();
+        let at = claude()
+            .token_lifecycle()
             .unwrap()
-            .find("rt@example.com")
-            .unwrap()
-            .refresh_token_expires_at()
+            .login_expires_at_ms(&claude_acct(&st, "rt@example.com").secret_blob)
             .expect("refreshTokenExpiresAt recorded");
         let want = chrono::Utc::now().timestamp_millis() + 2_419_200_000;
         assert!((want - at).abs() < 60_000, "expiry ≈ now + 28d, got {at}");
@@ -1137,60 +1110,48 @@ fn ensure_fresh_adopts_a_rotation_already_saved_instead_of_reposting() {
     // dev2's false re-login: two refreshers held the same single-use refresh
     // token; the loser's POST got invalid_grant. The second refresher must
     // pick up the first one's saved rotation and never spend the dead token.
-    use crate::store::State;
     with_isolated_home(|| {
+        let exp = chrono::Utc::now().timestamp() + 3600;
         let mut saved = expired_account("twice@example.com");
-        saved.set_tokens(
-            "rotated-at".into(),
-            "rotated-rt".into(),
-            chrono::Utc::now().timestamp_millis() + 3_600_000,
-        );
+        saved.secret_blob =
+            crate::test_support::mock_claude_blob("rotated-at", "rotated-rt", exp * 1000);
+        saved.access_token = "rotated-at".into();
+        saved.refresh_token = "rotated-rt".into();
+        saved.expires_at = exp;
         seed_state(vec![saved], None);
         let (url, hits) = spawn_token_server(400, || {});
         let _u = TokenUrlGuard::set(&url);
 
-        let mut stale = expired_account("twice@example.com");
-        let changed = crate::providers::claude::oauth::ensure_fresh(&mut stale, 900).unwrap();
+        let fresh = crate::lifecycle::ensure_provider_fresh(claude(), "twice@example.com").unwrap();
 
-        assert!(changed);
-        assert_eq!(stale.refresh_token, "rotated-rt");
+        assert_eq!(fresh.refresh_token, "rotated-rt");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "no POST");
-        assert!(
-            !State::load()
-                .unwrap()
-                .find("twice@example.com")
-                .unwrap()
-                .needs_relogin
-        );
+        assert!(!claude_acct(&State::load().unwrap(), "twice@example.com").needs_relogin);
     });
 }
 
 #[test]
-fn ensure_fresh_reports_the_grant_it_sent_when_that_grant_is_rejected() {
-    // The caller's copy holds an older grant; ensure_fresh adopts the newer
-    // saved (still expired) rotation and sends that. On invalid_grant the
-    // caller must see the token that was rejected, or its re-login CAS
-    // compares against the wrong one and skips flagging a dead account.
+fn ensure_fresh_flags_the_saved_grant_when_that_grant_is_rejected() {
+    // The refresh always sends the SAVED grant (here a newer, still expired
+    // rotation); on invalid_grant that same saved grant is what gets flagged.
     with_isolated_home(|| {
         let mut saved = expired_account("sent@example.com");
-        saved.set_tokens("rotated-at".into(), "rotated-rt".into(), 1);
+        saved.secret_blob = crate::test_support::mock_claude_blob("rotated-at", "rotated-rt", 1);
+        saved.access_token = "rotated-at".into();
+        saved.refresh_token = "rotated-rt".into();
         seed_state(vec![saved], None);
         let (url, hits) = spawn_token_server(400, || {});
         let _u = TokenUrlGuard::set(&url);
 
-        let mut stale = expired_account("sent@example.com");
-        let err = crate::providers::claude::oauth::ensure_fresh(&mut stale, 900).unwrap_err();
+        let err =
+            crate::lifecycle::ensure_provider_fresh(claude(), "sent@example.com").unwrap_err();
 
-        assert!(matches!(
-            err,
-            crate::providers::claude::oauth::RefreshError::InvalidGrant
-        ));
+        assert!(crate::lifecycle::is_auth_error(&err), "{err:#}");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(stale.refresh_token, "rotated-rt", "the grant actually sent");
-        assert_eq!(
-            flag_needs_relogin_if_unchanged("sent@example.com", &stale.refresh_token).unwrap(),
-            FlagOutcome::Flagged
-        );
+        let st = State::load().unwrap();
+        let a = claude_acct(&st, "sent@example.com");
+        assert_eq!(a.refresh_token, "rotated-rt", "the grant actually sent");
+        assert!(a.needs_relogin);
     });
 }
 
@@ -1198,24 +1159,20 @@ fn ensure_fresh_reports_the_grant_it_sent_when_that_grant_is_rejected() {
 fn a_refresh_in_flight_never_overwrites_a_renewed_login() {
     // "Renew login…" saved a brand-new login while a poll's refresh of the
     // old grant was on the wire; the older family must not win on expiry.
-    use crate::store::State;
     with_isolated_home(|| {
         seed_state(vec![expired_account("renewed@example.com")], None);
-        let state_json = crate::store::config_dir().unwrap().join("state.json");
-        let (url, hits) = spawn_token_server(200, move || {
-            let mut v: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&state_json).unwrap()).unwrap();
-            v["accounts"][0]["refresh_token"] = "renewed-rt".into();
-            std::fs::write(&state_json, serde_json::to_vec(&v).unwrap()).unwrap();
-        });
+        let (url, hits) = spawn_token_server(
+            200,
+            poke_state_json(|slot| slot["accounts"][0]["refresh_token"] = "renewed-rt".into()),
+        );
         let _u = TokenUrlGuard::set(&url);
 
-        refresh_inactive_if_stale(None);
+        refresh_inactive_if_stale();
 
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         let st = State::load().unwrap();
         assert_eq!(
-            st.find("renewed@example.com").unwrap().refresh_token,
+            claude_acct(&st, "renewed@example.com").refresh_token,
             "renewed-rt"
         );
     });
@@ -1223,7 +1180,6 @@ fn a_refresh_in_flight_never_overwrites_a_renewed_login() {
 
 #[test]
 fn ensure_fresh_never_spends_the_grant_of_an_account_that_went_active() {
-    use crate::store::State;
     with_isolated_home(|| {
         seed_state(
             vec![expired_account("now-active@example.com")],
@@ -1231,16 +1187,12 @@ fn ensure_fresh_never_spends_the_grant_of_an_account_that_went_active() {
         );
         let (url, hits) = spawn_token_server(200, || {});
         let _u = TokenUrlGuard::set(&url);
-        let mut stale = expired_account("now-active@example.com");
-        let changed = crate::providers::claude::oauth::ensure_fresh(&mut stale, 900).unwrap();
-        assert!(!changed);
+        let got =
+            crate::lifecycle::ensure_provider_fresh(claude(), "now-active@example.com").unwrap();
+        assert_eq!(got.refresh_token, "stale-rt");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "no POST");
         assert_eq!(
-            State::load()
-                .unwrap()
-                .find("now-active@example.com")
-                .unwrap()
-                .refresh_token,
+            claude_acct(&State::load().unwrap(), "now-active@example.com").refresh_token,
             "stale-rt"
         );
     });
@@ -1248,7 +1200,6 @@ fn ensure_fresh_never_spends_the_grant_of_an_account_that_went_active() {
 
 #[test]
 fn active_key_case_mismatch_still_blocks_every_refresh_site() {
-    use crate::store::State;
     with_isolated_home(|| {
         seed_state(
             vec![expired_account("now-active@example.com")],
@@ -1257,12 +1208,12 @@ fn active_key_case_mismatch_still_blocks_every_refresh_site() {
         let (url, hits) = spawn_token_server(200, || {});
         let _u = TokenUrlGuard::set(&url);
 
-        // lifecycle::adopt_saved_rotation / save_rotation via ensure_fresh.
-        let mut stale = expired_account("now-active@example.com");
-        let changed = crate::providers::claude::oauth::ensure_fresh(&mut stale, 900).unwrap();
-        assert!(!changed);
+        // lifecycle::ensure_provider_fresh (reactive refresh).
+        let got =
+            crate::lifecycle::ensure_provider_fresh(claude(), "now-active@example.com").unwrap();
+        assert_eq!(got.refresh_token, "stale-rt");
         // credentials.rs background refresh.
-        refresh_inactive_if_stale(None);
+        refresh_inactive_if_stale();
 
         assert_eq!(
             hits.load(std::sync::atomic::Ordering::SeqCst),
@@ -1270,11 +1221,7 @@ fn active_key_case_mismatch_still_blocks_every_refresh_site() {
             "the vendor-owned active account's grant must never be POSTed"
         );
         assert_eq!(
-            State::load()
-                .unwrap()
-                .find("now-active@example.com")
-                .unwrap()
-                .refresh_token,
+            claude_acct(&State::load().unwrap(), "now-active@example.com").refresh_token,
             "stale-rt"
         );
     });
@@ -1282,7 +1229,6 @@ fn active_key_case_mismatch_still_blocks_every_refresh_site() {
 
 #[test]
 fn refresh_inactive_if_stale_skips_accounts_already_flagged_needs_relogin() {
-    use crate::store::State;
     with_isolated_home(|| {
         let mut flagged = expired_account("dead@e.com");
         flagged.needs_relogin = true;
@@ -1290,7 +1236,7 @@ fn refresh_inactive_if_stale_skips_accounts_already_flagged_needs_relogin() {
         let (url, hits) = spawn_token_server(200, || {});
         let _u = TokenUrlGuard::set(&url);
 
-        refresh_inactive_if_stale(None);
+        refresh_inactive_if_stale();
 
         assert_eq!(
             hits.load(std::sync::atomic::Ordering::SeqCst),
@@ -1298,53 +1244,23 @@ fn refresh_inactive_if_stale_skips_accounts_already_flagged_needs_relogin() {
             "a flagged account must not be re-tried every tick"
         );
         let st = State::load().unwrap();
-        assert_eq!(st.find("dead@e.com").unwrap().access_token, "stale-at");
-    });
-}
-
-#[test]
-fn refresh_inactive_if_stale_does_not_write_back_over_an_account_that_became_active() {
-    use crate::store::State;
-    with_isolated_home(|| {
-        seed_state(vec![expired_account("race@e.com")], None);
-        let state_json = crate::store::config_dir().unwrap().join("state.json");
-        // While the (mock) network refresh is in flight, a switch promotes the
-        // account to active — the write-back must then be a no-op.
-        let (url, hits) = spawn_token_server(200, move || {
-            let mut v: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&state_json).unwrap()).unwrap();
-            v["active"] = serde_json::json!("race@e.com");
-            std::fs::write(&state_json, serde_json::to_vec(&v).unwrap()).unwrap();
-        });
-        let _u = TokenUrlGuard::set(&url);
-
-        refresh_inactive_if_stale(None);
-
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let st = State::load().unwrap();
-        assert_eq!(st.active.as_deref(), Some("race@e.com"));
-        assert_eq!(
-            st.find("race@e.com").unwrap().access_token,
-            "stale-at",
-            "refreshed tokens must not clobber what is now the active account"
-        );
+        assert_eq!(claude_acct(&st, "dead@e.com").access_token, "stale-at");
     });
 }
 
 #[test]
 fn refresh_inactive_if_stale_flags_needs_relogin_on_invalid_grant() {
-    use crate::store::State;
     with_isolated_home(|| {
         seed_state(vec![expired_account("revoked@e.com")], None);
         let (url, hits) = spawn_token_server(400, || {});
         let _u = TokenUrlGuard::set(&url);
 
-        refresh_inactive_if_stale(None);
+        refresh_inactive_if_stale();
 
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         let st = State::load().unwrap();
         assert!(
-            st.find("revoked@e.com").unwrap().needs_relogin,
+            claude_acct(&st, "revoked@e.com").needs_relogin,
             "a rejected grant with no on-disk rotation must flag the account"
         );
     });
@@ -1419,44 +1335,6 @@ fn install_then_respawn_watchers_rebuilds_the_registered_watcher() {
 // relogin-flag-race / active-case-compare (codeaudit r1 C4)
 // -----------------------------------------------------------------------------
 
-fn claude_account_with_refresh(email: &str, refresh: &str) -> crate::store::Account {
-    let blob = format!(
-        r#"{{"claudeAiOauth":{{"accessToken":"at","refreshToken":"{refresh}","expiresAt":123}}}}"#
-    );
-    let mut a = crate::store::Account::from_keychain_blob(&blob).unwrap();
-    a.email = Some(email.to_string());
-    a
-}
-
-#[test]
-fn flag_needs_relogin_skips_account_whose_refresh_token_rotated() {
-    with_isolated_home(|| {
-        let mut st = State::default();
-        st.accounts
-            .push(claude_account_with_refresh("a@e.com", "new-rt"));
-        st.save().unwrap();
-        // The invalid_grant verdict was for the OLD token; another process
-        // has since rotated it. Must not flag.
-        let flagged = flag_needs_relogin_if_unchanged("a@e.com", "old-rt").unwrap();
-        assert_eq!(
-            flagged,
-            FlagOutcome::Rotated,
-            "stale verdict must not flag a rotated account"
-        );
-        assert!(!State::load().unwrap().accounts[0].needs_relogin);
-        // Same token that failed -> flag.
-        assert_eq!(
-            flag_needs_relogin_if_unchanged("a@e.com", "new-rt").unwrap(),
-            FlagOutcome::Flagged
-        );
-        assert_eq!(
-            flag_needs_relogin_if_unchanged("a@e.com", "new-rt").unwrap(),
-            FlagOutcome::AlreadyFlagged
-        );
-        assert!(State::load().unwrap().accounts[0].needs_relogin);
-    });
-}
-
 #[test]
 fn active_key_comparison_is_case_insensitive() {
     assert!(is_active_key("Alice@E.com", Some("alice@e.com")));
@@ -1519,17 +1397,17 @@ fn refresh_inactive_if_stale_refreshes_every_expired_inactive_account() {
         let (url, hits) = spawn_token_server(200, || {});
         let _u = TokenUrlGuard::set(&url);
 
-        refresh_inactive_if_stale(None);
+        refresh_inactive_if_stale();
 
         let st = State::load().unwrap();
         for email in ["one@e.com", "two@e.com"] {
             assert_eq!(
-                st.find(email).unwrap().access_token,
+                claude_acct(&st, email).access_token,
                 "mock-refreshed-access-token",
                 "{email} was not refreshed"
             );
         }
-        assert_eq!(st.find("active@e.com").unwrap().access_token, "stale-at");
+        assert_eq!(claude_acct(&st, "active@e.com").access_token, "stale-at");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     });
 }
@@ -1545,13 +1423,13 @@ fn a_dead_grant_does_not_stop_the_loop_before_the_next_inactive_account() {
         let (url, hits) = spawn_token_server(400, || {});
         let _u = TokenUrlGuard::set(&url);
 
-        refresh_inactive_if_stale(None);
+        refresh_inactive_if_stale();
 
         // Each account spent its own POST and was flagged on its own.
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
         let st = State::load().unwrap();
         for email in ["one@e.com", "two@e.com"] {
-            assert!(st.find(email).unwrap().needs_relogin, "{email} not flagged");
+            assert!(claude_acct(&st, email).needs_relogin, "{email} not flagged");
         }
     });
 }

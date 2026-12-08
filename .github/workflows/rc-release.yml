@@ -74,6 +74,10 @@ jobs:
             "target/aarch64-apple-darwin/release/${BIN}" \
             "target/x86_64-apple-darwin/release/${BIN}"
 
+      - name: Install librsvg for icon generation
+        # generate-icns.sh needs `rsvg-convert` (same step as release.yml).
+        run: brew install librsvg
+
       - name: Build usagio.app bundle (for Login Items icon)
         # Same bundle step as release.yml — ad-hoc signed only, not
         # notarised. See the equivalent step there for the full rationale.

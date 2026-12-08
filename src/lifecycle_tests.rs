@@ -1,117 +1,145 @@
 use super::*;
 use crate::cli::capture::capture_current_generic;
-use crate::providers::claude::oauth;
 use crate::providers::trait_def::ClientHandoff;
-use crate::providers::Provider;
-use crate::store::{Account, State};
-use crate::test_support::locked_active_refresh_cas;
+use crate::providers::{Provider, CLAUDE_SLUG};
+use crate::store::State;
 use crate::test_support::locked_prepare_handoff;
 use crate::test_support::{
-    codex_account, codex_auth_json, codex_id_token, hit_count, mock_claude_blob, read_log,
-    spawn_mock_token_server, spawn_mock_usage_server, MockActiveSlotProvider,
+    claude_account_with_identity, codex_account, codex_auth_json, codex_id_token, hit_count,
+    mock_claude_blob, prime_active_account, read_log, seed_claude_state, spawn_mock_token_server,
+    spawn_mock_usage_server, with_claude_home, MockActiveSlotProvider, POLL_ACTIVE_LOCK,
 };
 use crate::{providers, store};
 use chrono::Utc;
 
+// --- Active-account adoption (`refresh_provider_active_account`) -----------
+//
+// Driven through the real Claude provider inside a scratch `$HOME`: the
+// vendor slot is the test keychain store (macOS) or the scratch
+// `~/.claude/.credentials.json` (elsewhere), and `~/.claude.json` carries the
+// slot identity. `POLL_ACTIVE_LOCK` serializes use of the shared slot.
+
+/// A Claude account whose stored credential is exactly `blob`'s tokens.
+fn claude_acct(email: &str, access: &str, refresh: &str, expires_ms: i64) -> ProviderAccount {
+    let mut a = claude_account_with_identity(email, 3_600_000);
+    a.secret_blob = mock_claude_blob(access, refresh, expires_ms);
+    a.access_token = access.into();
+    a.refresh_token = refresh.into();
+    a.expires_at = expires_ms.div_euclid(1000);
+    a
+}
+
+/// Save `stored` as Claude's active account while the vendor slot holds
+/// `slot` (credential + identity), then run `f`.
+fn with_active_claude<R>(
+    stored: &ProviderAccount,
+    slot: &ProviderAccount,
+    f: impl FnOnce() -> R,
+) -> R {
+    let _poll = POLL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    with_claude_home(&slot.key, |_| {
+        prime_active_account(slot);
+        seed_claude_state(vec![stored.clone()], Some(&stored.key));
+        f()
+    })
+}
+
+fn stored_claude(key: &str) -> ProviderAccount {
+    State::load()
+        .unwrap()
+        .find_provider_account(CLAUDE_SLUG, key)
+        .cloned()
+        .unwrap()
+}
+
+fn claude_slot_blob() -> String {
+    providers::get(CLAUDE_SLUG)
+        .unwrap()
+        .active_slot()
+        .unwrap()
+        .read_active_slot()
+        .unwrap()
+        .unwrap()
+}
+
 // The mock-server bootstrap race that used to flake this path on macOS CI
 // ("parsing token response: Failed to read JSON: Invalid argument (os error
 // 22)") is fixed: `spawn_mock_token_server` now drains the full request before
-// responding and half-closes the write side gracefully (see its doc comment),
-// which is the read-loop-until-\r\n\r\n fix the old TODO called for.
+// responding and half-closes the write side gracefully (see its doc comment).
 #[test]
 fn active_refresh_never_posts_token_for_active_account() {
-    use crate::store::ScopedConfigDir;
+    // The whole point of the v0.5.5 fix is that usagio NEVER mints a token for
+    // the active account (a POST would rotate Anthropic's single-use refresh
+    // token and burn the copy Claude Code holds → /login). So this server must
+    // receive ZERO hits, even though the stored token is long expired.
+    let acct = claude_acct("active@example.com", "active-at", "active-rt", 0);
+    with_active_claude(&acct, &acct, || {
+        let (base_url, hits) = spawn_mock_token_server();
+        crate::endpoints::set_test_override(
+            crate::endpoints::Endpoint::ClaudeToken,
+            Some(&format!("{base_url}/v1/oauth/token")),
+        );
+        refresh_provider_active_account(CLAUDE_SLUG);
+        crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeToken, None);
 
-    // `active_refresh_cas` logs via `logging::log`, which resolves
-    // `store::config_dir()` — that panics in tests without a
-    // `HOME_OVERRIDE` installed (see the tripwire in `store::config_dir`).
-    let _g = ScopedConfigDir::new();
-    // Point the OAuth refresh at a counting server. The whole point of the
-    // v0.5.5 fix is that usagio NEVER mints a token for the active account
-    // (a POST would rotate Anthropic's single-use refresh token and burn the
-    // copy Claude Code holds → /login). So this server must receive ZERO hits.
-    let (base_url, hits) = spawn_mock_token_server();
-    crate::endpoints::set_test_override(
-        crate::endpoints::Endpoint::ClaudeToken,
-        Some(&format!("{base_url}/v1/oauth/token")),
-    );
-
-    let blob = mock_claude_blob("active-at", "active-rt", 0);
-    let provider = MockActiveSlotProvider::new(&blob);
-    let mut acct = Account::from_keychain_blob(&blob).unwrap();
-    acct.email = Some("active@example.com".into());
-
-    let outcome = locked_active_refresh_cas(&provider, &mut acct);
-
-    crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeToken, None);
-
-    assert!(
-        matches!(outcome, ActiveRefreshOutcome::Adopted),
-        "outcome={outcome:?}"
-    );
-    // The contract: no HTTP refresh was ever attempted.
-    assert_eq!(
-        hits.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "usagio must not POST /token for the active account"
-    );
-    // Tokens are unchanged (adopted straight from the slot — Claude Code's).
-    assert_eq!(acct.access_token, "active-at");
-    assert_eq!(acct.refresh_token, "active-rt");
-    // The slot itself is untouched — usagio wrote nothing back.
-    let slot_blob = provider.slot.lock().unwrap().clone().unwrap();
-    let slot_acct = Account::from_keychain_blob(&slot_blob).unwrap();
-    assert_eq!(slot_acct.access_token, "active-at");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "usagio must not POST /token for the active account"
+        );
+        // Tokens are unchanged (the slot already holds Claude Code's copy).
+        let a = stored_claude("active@example.com");
+        assert_eq!(a.access_token, "active-at");
+        assert_eq!(a.refresh_token, "active-rt");
+        // The slot itself is untouched — usagio wrote nothing back.
+        assert_eq!(claude_slot_blob(), acct.secret_blob);
+    });
 }
 
 #[test]
 fn active_refresh_adopts_cc_rotation_from_slot() {
-    let _g = crate::store::ScopedConfigDir::new();
     // Claude Code has rotated its token behind us: the slot holds a DIFFERENT
     // (fresher) blob than our cached state. usagio must adopt it verbatim —
     // never refresh, never write back.
-    let cc_blob = mock_claude_blob("cc-rotated-at", "cc-rotated-rt", 999_999_999_999);
-    let provider = MockActiveSlotProvider::new(&cc_blob);
-
-    let stale_blob = mock_claude_blob("stale-at", "stale-rt", 0);
-    let mut acct = Account::from_keychain_blob(&stale_blob).unwrap();
-    acct.email = Some("active@example.com".into());
-    acct.needs_relogin = true; // was flagged; adopting a live grant clears it
-
-    let outcome = locked_active_refresh_cas(&provider, &mut acct);
-
-    assert!(
-        matches!(outcome, ActiveRefreshOutcome::Adopted),
-        "outcome={outcome:?}"
+    let mut stale = claude_acct("active@example.com", "stale-at", "stale-rt", 0);
+    stale.needs_relogin = true; // was flagged; adopting a live grant clears it
+    let cc = claude_acct(
+        "active@example.com",
+        "cc-rotated-at",
+        "cc-rotated-rt",
+        999_999_999_999,
     );
-    assert_eq!(acct.access_token, "cc-rotated-at");
-    assert_eq!(acct.refresh_token, "cc-rotated-rt");
-    assert_eq!(acct.expires_at, 999_999_999_999);
-    assert!(
-        !acct.needs_relogin,
-        "adopting the active slot clears a stale needs_relogin flag"
-    );
+    with_active_claude(&stale, &cc, || {
+        refresh_provider_active_account(CLAUDE_SLUG);
+        let a = stored_claude("active@example.com");
+        assert_eq!(a.access_token, "cc-rotated-at");
+        assert_eq!(a.refresh_token, "cc-rotated-rt");
+        assert_eq!(a.secret_blob, cc.secret_blob);
+        assert!(
+            (a.expires_at - 999_999_999).abs() <= 2,
+            "expiry adopted from the slot, got {}",
+            a.expires_at
+        );
+        assert!(
+            !a.needs_relogin,
+            "adopting the active slot clears a stale needs_relogin flag"
+        );
+        assert_eq!(claude_slot_blob(), cc.secret_blob, "never written back");
+    });
 }
 
 #[test]
 fn active_refresh_in_sync_is_a_noop_adopt() {
-    let _g = crate::store::ScopedConfigDir::new();
     // Slot and state already agree — the common case. Adopt (no-op) and never
     // POST.
-    let blob = mock_claude_blob("same-at", "same-rt", 7);
-    let provider = MockActiveSlotProvider::new(&blob);
-    let mut acct = Account::from_keychain_blob(&blob).unwrap();
-    acct.email = Some("active@example.com".into());
-
-    let outcome = locked_active_refresh_cas(&provider, &mut acct);
-
-    assert!(
-        matches!(outcome, ActiveRefreshOutcome::Adopted),
-        "outcome={outcome:?}"
-    );
-    assert_eq!(acct.access_token, "same-at");
-    assert_eq!(acct.refresh_token, "same-rt");
-    assert_eq!(acct.expires_at, 7);
+    let acct = claude_acct("active@example.com", "same-at", "same-rt", 7_000);
+    with_active_claude(&acct, &acct, || {
+        refresh_provider_active_account(CLAUDE_SLUG);
+        let a = stored_claude("active@example.com");
+        assert_eq!(a.access_token, "same-at");
+        assert_eq!(a.refresh_token, "same-rt");
+        assert_eq!(a.expires_at, 7);
+    });
 }
 
 fn with_inactive_codex_account<R>(exp: i64, f: impl FnOnce(&std::path::Path, &str) -> R) -> R {
@@ -213,38 +241,33 @@ fn adopting_a_vendor_blob_without_a_refresh_token_keeps_the_saved_one() {
 
 #[test]
 fn active_refresh_reports_whether_the_vendor_cli_rotated_since_the_last_cycle() {
-    let _g = crate::store::ScopedConfigDir::new();
-    let same = mock_claude_blob("same-at", "same-rt", 1);
-    let mut provider = MockActiveSlotProvider::new(&same);
-    provider.email = "log@example.com".into();
-    let mut acct = Account::from_keychain_blob(&same).unwrap();
-    acct.email = Some("log@example.com".into());
-    locked_active_refresh_cas(&provider, &mut acct);
-    assert!(read_log().contains("event=active_refresh_in_sync account=log@example.com"));
-    assert!(!read_log().contains("event=active_refresh_adopted"));
-    provider.rotate_externally(&mock_claude_blob("new-at", "new-rt", 2));
-    locked_active_refresh_cas(&provider, &mut acct);
-    assert!(read_log().contains("event=active_refresh_adopted account=log@example.com"));
-    assert_eq!(acct.access_token, "new-at");
+    let same = claude_acct("log@example.com", "same-at", "same-rt", 1_000);
+    with_active_claude(&same, &same, || {
+        refresh_provider_active_account(CLAUDE_SLUG);
+        assert!(!read_log().contains("event=active_refresh_adopted"));
+        prime_active_account(&claude_acct("log@example.com", "new-at", "new-rt", 2_000));
+        refresh_provider_active_account(CLAUDE_SLUG);
+        assert!(read_log().contains(&format!(
+            "event=active_refresh_adopted provider={CLAUDE_SLUG} account=log@example.com"
+        )));
+        assert_eq!(stored_claude("log@example.com").access_token, "new-at");
+    });
 }
 
 #[test]
 fn claude_active_adoption_rejects_other_accounts_credentials() {
-    let _cfg = crate::store::ScopedConfigDir::new();
-    let original = mock_claude_blob("a-at", "a-rt", 1);
-    let other = mock_claude_blob("b-at", "b-rt", 2);
-    let provider = MockActiveSlotProvider::new(&other);
-    let mut account = Account::from_keychain_blob(&original).unwrap();
-    account.email = Some("other@example.com".into());
-    account.needs_relogin = true;
-    assert!(matches!(
-        locked_active_refresh_cas(&provider, &mut account),
-        ActiveRefreshOutcome::RefreshFailed
-    ));
-    assert_eq!(account.keychain_blob, original);
-    assert_eq!(account.access_token, "a-at");
-    assert_eq!(account.refresh_token, "a-rt");
-    assert!(account.needs_relogin);
+    // The slot holds ANOTHER account's login: never adopt it into ours.
+    let mut mine = claude_acct("a@example.com", "a-at", "a-rt", 1_000);
+    mine.needs_relogin = true;
+    let other = claude_acct("b@example.com", "b-at", "b-rt", 2_000);
+    with_active_claude(&mine, &other, || {
+        refresh_provider_active_account(CLAUDE_SLUG);
+        let a = stored_claude("a@example.com");
+        assert_eq!(a.secret_blob, mine.secret_blob);
+        assert_eq!(a.access_token, "a-at");
+        assert_eq!(a.refresh_token, "a-rt");
+        assert!(a.needs_relogin);
+    });
 }
 
 #[test]
@@ -369,16 +392,19 @@ fn idempotent_drain_retries_failed_delivery_without_losing_intent() {
 #[test]
 fn failed_refresh_lock_never_sends_a_single_use_refresh_grant() {
     let _cfg = crate::store::ScopedConfigDir::new();
+    seed_claude_state(
+        vec![claude_acct("x@example.com", "expired", "single-use", 1)],
+        None,
+    );
     std::fs::create_dir_all(store::config_dir().unwrap().join("refresh.lock")).unwrap();
     let (url, hits) = spawn_mock_usage_server(500, "{}".into());
     crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeToken, Some(&url));
-    let mut account =
-        Account::from_keychain_blob(&mock_claude_blob("expired", "single-use", 1)).unwrap();
-    let result = ensure_claude_fresh(&mut account, 60);
+    let result = ensure_provider_fresh(providers::get(CLAUDE_SLUG).unwrap(), "x@example.com");
     crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeToken, None);
-    assert!(matches!(result, Err(oauth::RefreshError::Transient(_))));
+    let err = result.unwrap_err();
+    assert!(!is_auth_error(&err), "{err:#}");
     assert_eq!(hit_count(&hits), 0);
-    assert_eq!(account.refresh_token, "single-use");
+    assert_eq!(stored_claude("x@example.com").refresh_token, "single-use");
 }
 
 #[test]
@@ -388,11 +414,10 @@ fn unreadable_state_never_sends_a_single_use_refresh_grant() {
     std::fs::write(store::config_dir().unwrap().join("state.json"), "{corrupt").unwrap();
     let (url, hits) = spawn_mock_usage_server(500, "{}".into());
     crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeToken, Some(&url));
-    let mut account =
-        Account::from_keychain_blob(&mock_claude_blob("expired", "single-use", 1)).unwrap();
-    let result = ensure_claude_fresh(&mut account, 60);
+    let result = ensure_provider_fresh(providers::get(CLAUDE_SLUG).unwrap(), "x@example.com");
     crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeToken, None);
-    assert!(matches!(result, Err(oauth::RefreshError::Transient(_))));
+    let err = result.unwrap_err();
+    assert!(!is_auth_error(&err), "{err:#}");
     assert_eq!(hit_count(&hits), 0);
 }
 
@@ -422,57 +447,48 @@ fn a_uuid_only_record_does_not_match_a_uuidless_identity() {
 
 #[test]
 fn active_cas_adopts_a_vendor_rotation_even_with_a_lower_expiry() {
-    let _g = crate::store::ScopedConfigDir::new();
     // Claude Code rotated; the slot's expiry is LOWER than ours (clock step or
     // shorter server lifetime). Without a pending marker it must be adopted.
-    let cc_blob = mock_claude_blob("cc-at", "cc-rt", 1_000);
-    let provider = MockActiveSlotProvider::new(&cc_blob);
-    let mut acct =
-        Account::from_keychain_blob(&mock_claude_blob("old-at", "old-rt", 9_999_999_999_999))
-            .unwrap();
-    acct.email = Some("active@example.com".into());
-    let outcome = locked_active_refresh_cas(&provider, &mut acct);
-    assert!(
-        matches!(outcome, ActiveRefreshOutcome::Adopted),
-        "{outcome:?}"
-    );
-    assert_eq!(
-        acct.refresh_token, "cc-rt",
-        "vendor rotation was overwritten"
-    );
-    assert_eq!(provider.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let old = claude_acct("active@example.com", "old-at", "old-rt", 9_999_999_999_999);
+    let cc = claude_acct("active@example.com", "cc-at", "cc-rt", 1_000);
+    with_active_claude(&old, &cc, || {
+        refresh_provider_active_account(CLAUDE_SLUG);
+        assert_eq!(
+            stored_claude("active@example.com").refresh_token,
+            "cc-rt",
+            "vendor rotation was overwritten"
+        );
+        assert_eq!(claude_slot_blob(), cc.secret_blob, "slot was written");
+    });
 }
 
 #[test]
 fn active_cas_rewrites_the_slot_only_for_a_pending_live_write() {
-    let _g = crate::store::ScopedConfigDir::new();
-    let old_blob = mock_claude_blob("old-at", "old-rt", 1_000);
-    let new_blob = mock_claude_blob("new-at", "new-rt", 2_000);
-    let provider = MockActiveSlotProvider::new(&old_blob);
-    let mut acct = Account::from_keychain_blob(&new_blob).unwrap();
-    acct.email = Some("active@example.com".into());
-    acct.live_write_pending = Some(crate::logging::token_fingerprint("new-rt"));
-    let outcome = locked_active_refresh_cas(&provider, &mut acct);
-    assert!(
-        matches!(outcome, ActiveRefreshOutcome::Adopted),
-        "{outcome:?}"
-    );
-    assert_eq!(
-        acct.refresh_token, "new-rt",
-        "renewal was reverted to the slot"
-    );
-    assert_eq!(acct.live_write_pending, None, "marker not cleared");
-    assert_eq!(provider.writes.load(std::sync::atomic::Ordering::SeqCst), 1);
-    let slot =
-        Account::from_keychain_blob(&provider.slot.lock().unwrap().clone().unwrap()).unwrap();
-    assert_eq!(slot.refresh_token, "new-rt");
+    let old = claude_acct("active@example.com", "old-at", "old-rt", 1_000);
+    let mut renewed = claude_acct("active@example.com", "new-at", "new-rt", 2_000);
+    renewed.live_write_pending = Some(crate::logging::token_fingerprint("new-rt"));
+    with_active_claude(&renewed, &old, || {
+        refresh_provider_active_account(CLAUDE_SLUG);
+        let a = stored_claude("active@example.com");
+        assert_eq!(
+            a.refresh_token, "new-rt",
+            "renewal was reverted to the slot"
+        );
+        assert_eq!(a.live_write_pending, None, "marker not cleared");
+        assert_eq!(
+            claude_slot_blob(),
+            renewed.secret_blob,
+            "slot not rewritten"
+        );
+    });
     // A marker for some OTHER refresh token is stale: adopt the slot.
-    let mut other = Account::from_keychain_blob(&new_blob).unwrap();
-    other.email = Some("active@example.com".into());
+    let mut other = claude_acct("active@example.com", "new-at", "new-rt", 2_000);
     other.live_write_pending = Some(crate::logging::token_fingerprint("older-rt"));
-    *provider.slot.lock().unwrap() = Some(mock_claude_blob("v-at", "v-rt", 1));
-    locked_active_refresh_cas(&provider, &mut other);
-    assert_eq!(other.refresh_token, "v-rt");
+    let vendor = claude_acct("active@example.com", "v-at", "v-rt", 1_000);
+    with_active_claude(&other, &vendor, || {
+        refresh_provider_active_account(CLAUDE_SLUG);
+        assert_eq!(stored_claude("active@example.com").refresh_token, "v-rt");
+    });
 }
 
 #[test]

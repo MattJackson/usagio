@@ -1,6 +1,9 @@
 use super::*;
 use crate::providers::CLAUDE_SLUG;
 
+/// The variable Claude Code reads its token from (`Provider::env_override_var`).
+const CLAUDE_ENV_OVERRIDE_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
 // --- env-override guard (CLAUDE_CODE_OAUTH_TOKEN) ---
 
 #[test]
@@ -24,9 +27,8 @@ fn env_override_active_reads_shared_slug_map() {
 fn env_override_names_the_variable_that_bypasses_the_login() {
     assert_eq!(
         env_override_var_for(CLAUDE_SLUG),
-        Some("CLAUDE_CODE_OAUTH_TOKEN")
+        Some(CLAUDE_ENV_OVERRIDE_VAR)
     );
-    assert_eq!(CLAUDE_ENV_OVERRIDE_VAR, "CLAUDE_CODE_OAUTH_TOKEN");
     assert_eq!(env_override_var_for("codex"), None);
     assert_eq!(env_override_var_for("nope"), None);
 }

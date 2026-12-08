@@ -1312,7 +1312,8 @@ fn stat_display_label_names_claude_windows_and_falls_back_to_the_short_label() {
     };
     assert_eq!(stat_display_label(&w("session")), "Session");
     assert_eq!(stat_display_label(&w("weekly")), "Weekly");
-    assert_eq!(stat_display_label(&w("opus")), "Opus");
+    // Opus is a scoped limit now, not a fixed window: no special copy.
+    assert_eq!(stat_display_label(&w("opus")), "short");
     assert_eq!(stat_display_label(&w("something-new")), "short");
 }
 
@@ -1398,7 +1399,7 @@ fn submenu_info_rows_edge_cases_for_missing_data() {
     let mut a = acct("a@x.com", Some(50.0), Some(60.0), true);
     a.windows.push(WindowView {
         id: "opus".into(),
-        label: "Opus 7d".into(),
+        label: "Opus".into(),
         pct: Some(100.0),
         reset: "1d".into(),
     });

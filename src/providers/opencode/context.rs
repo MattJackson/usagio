@@ -16,7 +16,8 @@
 //! `.jsonc` may contain comments and trailing commas — strip both before
 //! parsing.
 
-use super::{tokenize, ItemKind, LedgerError, LedgerItem};
+use crate::context_ledger::ledger_warn;
+use crate::context_ledger::{tokenize, ItemKind, LedgerError, LedgerItem};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -53,7 +54,7 @@ pub(crate) fn collect(project: Option<&Path>) -> Result<Vec<LedgerItem>, LedgerE
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "agent".to_string());
-                super::claude::push_frontmatter_if_exists(
+                crate::context_ledger::push_frontmatter_if_exists(
                     &mut items,
                     path,
                     ItemKind::SubagentDef,
@@ -67,7 +68,7 @@ pub(crate) fn collect(project: Option<&Path>) -> Result<Vec<LedgerItem>, LedgerE
     // CLAUDE.md, then CONTEXT.md, only when no AGENTS.md is found.
     if let Some(proj) = project {
         let proj = fs::canonicalize(proj).unwrap_or_else(|_| proj.to_path_buf());
-        let dirs = super::dirs_up_to_git_root(&proj);
+        let dirs = crate::context_ledger::dirs_up_to_git_root(&proj);
         for fname in ["AGENTS.md", "CLAUDE.md", "CONTEXT.md"] {
             let before = items.len();
             for dir in &dirs {
@@ -298,9 +299,10 @@ fn read_config(path: &Path) -> Option<serde_json::Value> {
     if !path.exists() {
         return None;
     }
-    let read = super::read_capped_max(path, super::MAX_CONFIG_FILE_BYTES)
-        .ok_or_else(|| "not a regular file or unreadable".to_string())
-        .and_then(|b| String::from_utf8(b).map_err(|e| e.to_string()));
+    let read =
+        crate::context_ledger::read_capped_max(path, crate::context_ledger::MAX_CONFIG_FILE_BYTES)
+            .ok_or_else(|| "not a regular file or unreadable".to_string())
+            .and_then(|b| String::from_utf8(b).map_err(|e| e.to_string()));
     match read {
         Err(e) => {
             ledger_warn!("could not read {}: {}", path.display(), e);
@@ -331,7 +333,7 @@ fn collect_from_config(
     // `prompt` string
     if let Some(prompt) = val.get("prompt").and_then(|v| v.as_str()) {
         let config_path = merged.origin("prompt");
-        let tokens = tokenize::count_tokens(prompt, tokenize::TokenizerHint::Anthropic);
+        let tokens = tokenize::count_tokens(prompt, tokenize::TokenizerHint::Approx);
         items.push(LedgerItem {
             kind: ItemKind::Other,
             name: "opencode prompt".into(),
@@ -352,7 +354,7 @@ fn collect_from_config(
             .join("\n");
         if !joined.is_empty() {
             let config_path = merged.origin("rules");
-            let tokens = tokenize::count_tokens(&joined, tokenize::TokenizerHint::Anthropic);
+            let tokens = tokenize::count_tokens(&joined, tokenize::TokenizerHint::Approx);
             items.push(LedgerItem {
                 kind: ItemKind::GlobalInstructions,
                 name: "opencode rules".into(),
@@ -397,7 +399,7 @@ fn collect_from_config(
             .iter()
             .filter_map(|(name, cfg)| translate_mcp_entry(cfg).map(|c| (name.clone(), c)))
             .collect();
-        for (name, result) in super::probe_servers(servers) {
+        for (name, result) in crate::context_ledger::probe_servers(servers) {
             match result {
                 Ok(summary) => {
                     let config_path = merged.origin(&format!("mcp/{name}"));
@@ -445,7 +447,7 @@ pub(crate) fn expand_opencode_env(input: &str) -> String {
 }
 
 /// Convert an opencode `mcp` entry to the Claude-style `{command, args, env}`
-/// (or `{url}`) shape `mcp::claude_launch` understands. opencode local servers
+/// (or `{url}`) shape `crate::context_ledger::mcp::stdio_json_launch` understands. opencode local servers
 /// use `command` as an argv ARRAY and `environment` for env vars; entries with
 /// `"enabled": false` are not loaded at all (returns `None`). Entries already
 /// in Claude shape (string `command`) pass through unchanged.
@@ -491,11 +493,11 @@ fn translate_mcp_entry(cfg: &serde_json::Value) -> Option<serde_json::Value> {
 }
 
 fn push_file_if_exists(items: &mut Vec<LedgerItem>, path: PathBuf, kind: ItemKind, name: &str) {
-    let Some(bytes) = super::read_capped(&path) else {
+    let Some(bytes) = crate::context_ledger::read_capped(&path) else {
         return;
     };
     let text = String::from_utf8_lossy(&bytes);
-    let token_count = tokenize::count_tokens(&text, tokenize::TokenizerHint::Anthropic);
+    let token_count = tokenize::count_tokens(&text, tokenize::TokenizerHint::Approx);
     items.push(LedgerItem {
         kind,
         name: name.to_string(),
@@ -507,7 +509,7 @@ fn push_file_if_exists(items: &mut Vec<LedgerItem>, path: PathBuf, kind: ItemKin
     });
 }
 
-use super::file_mtime;
+use crate::context_ledger::file_mtime;
 
 /// Minimal JSONC comment stripper. Handles `// line` and `/* block */` — good
 /// enough for typical opencode configs; NOT a full spec-compliant JSONC parser

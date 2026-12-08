@@ -24,6 +24,10 @@ struct ZaiProvider;
 // TODO: derive account_id = `<nickname>-<last-4-of-key>`, persist
 // the key to the keychain under `zai/<account_id>`.
 impl Provider for ZaiProvider {
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/zai.png").as_slice())
+    }
+
     fn provider_id(&self) -> &'static str {
         "zai"
     }

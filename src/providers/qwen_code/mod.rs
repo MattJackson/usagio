@@ -23,6 +23,10 @@ struct QwenCodeProvider;
 // its `access_token` / `refresh_token` / `expiry_date` fields. Email
 // is not available at capture — the CLI never asks for it.
 impl Provider for QwenCodeProvider {
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/qwen-code.png").as_slice())
+    }
+
     fn provider_id(&self) -> &'static str {
         "qwen-code"
     }

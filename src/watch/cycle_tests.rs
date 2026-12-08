@@ -1,4 +1,5 @@
 use super::*;
+use crate::autoswap;
 use crate::cli::capture::capture_current_generic;
 use crate::poll::trackers::{
     claim_subscription_check, fetch_tracker_key, reset_usage_fetch_tracker,
@@ -12,7 +13,6 @@ use crate::test_support::{
     hit_count, prime_active_account, read_log, seed_claude_state, spawn_mock_usage_server, uniq,
     with_claude_home, POLL_ACTIVE_LOCK,
 };
-use crate::{autoswap, store};
 use chrono::{Duration, Utc};
 
 /// Two captured Codex accounts, `active` being the one logged in, with the
@@ -200,12 +200,16 @@ fn watch_cycle_polls_every_swappable_provider_and_swaps_the_exhausted_one() {
                     .access_token,
                 "cli-at"
             );
-            // History records Claude's rows only.
-            let history =
-                std::fs::read_to_string(store::config_dir().unwrap().join("history.jsonl"))
-                    .unwrap_or_default();
-            assert!(history.contains("calm@e.com"));
-            assert!(!history.contains("\"account\":\"hot@example.com\""));
+            // History records every provider's rows, each tagged with its slug.
+            let history = history_events();
+            let provider_of = |account: &str| {
+                history
+                    .iter()
+                    .find(|e| e.get("event").is_none() && e["account"] == account)
+                    .map(|e| e["provider"].clone())
+            };
+            assert_eq!(provider_of("calm@e.com"), Some(CLAUDE_SLUG.into()));
+            assert_eq!(provider_of("hot@example.com"), Some("codex".into()));
             out
         }
     });
@@ -326,7 +330,11 @@ fn watch_cycle_reports_the_claude_429_and_swaps_claude_accounts() {
         let b = uniq("wc-target");
         // Throttle the lapse probe so the 429 never reaches the profile endpoint.
         for k in [&a, &b] {
-            claim_subscription_check(k, Utc::now().timestamp(), false);
+            claim_subscription_check(
+                &fetch_tracker_key(CLAUDE_SLUG, k),
+                Utc::now().timestamp(),
+                false,
+            );
         }
         // Flipped for v2 (design §8.4, D1): the active reading is 61 s old
         // (due for a fetch, not yet blind), the fetch 429s. A 429 is no
@@ -340,9 +348,12 @@ fn watch_cycle_reports_the_claude_429_and_swaps_claude_accounts() {
         let out = watch_cycle(95.0, 95.0, &mut SwapGuards::default(), false).unwrap();
         crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeUsage, None);
         assert_eq!(hit_count(&hits), 1);
-        assert_eq!(State::load().unwrap().active.as_deref(), Some(a.as_str()));
-        reset_usage_fetch_tracker(&a);
-        reset_usage_fetch_tracker(&b);
+        assert_eq!(
+            State::load().unwrap().active_key(CLAUDE_SLUG),
+            Some(a.as_str())
+        );
+        reset_usage_fetch_tracker(&fetch_tracker_key(CLAUDE_SLUG, &a));
+        reset_usage_fetch_tracker(&fetch_tracker_key(CLAUDE_SLUG, &b));
         out
     });
     let claude = outcome

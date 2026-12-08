@@ -23,6 +23,10 @@ struct GeminiCliProvider;
 // (falling back to `~/.gemini/oauth_creds.json`) and pair the
 // credentials with the email cached in `~/.gemini/google_accounts.json`.
 impl Provider for GeminiCliProvider {
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/gemini-cli.png").as_slice())
+    }
+
     fn provider_id(&self) -> &'static str {
         "gemini-cli"
     }

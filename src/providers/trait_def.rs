@@ -719,6 +719,41 @@ pub(crate) trait Provider: Send + Sync + 'static {
         &[]
     }
 
+    /// The bundled 16px PNG shown beside this provider's rows, if any.
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        None
+    }
+
+    /// The command a user runs to sign in with the vendor CLI (shown in
+    /// "Fix: log in with `…`" hints). `None` = no CLI login to suggest.
+    fn cli_login_hint(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Env var whose presence pins the vendor CLI to a token of its own,
+    /// bypassing the stored login (so a switch would be silently ignored).
+    fn env_override_var(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// The plan label to show for `account`. Default: the label the provider
+    /// last reported, or "Free" for a lapsed subscription.
+    fn plan_label(&self, account: &crate::store::ProviderAccount) -> Option<String> {
+        match (&account.plan, account.no_subscription) {
+            (Some(p), _) => Some(p.clone()),
+            (None, true) => Some("Free".to_string()),
+            (None, false) => None,
+        }
+    }
+
+    /// Adopt this provider's accounts from a state.json written before every
+    /// provider lived under `providers.<slug>` (`root` is the whole raw file).
+    /// Called on load only when `providers.<slug>` is absent or empty.
+    fn adopt_legacy_state(&self, root: &Value) -> Option<LegacyAccounts> {
+        let _ = root;
+        None
+    }
+
     // --- Account identity helpers ---
 
     /// The key a stored account should have under this build's keying, when
@@ -793,6 +828,121 @@ pub(crate) trait Provider: Send + Sync + 'static {
     fn credential_sync(&self) -> Option<&dyn CredentialSync> {
         None
     }
+
+    /// Keeping a stored account's identity/plan metadata current, from the
+    /// vendor CLI's live identity and from the provider's profile endpoint.
+    fn identity_refresh(&self) -> Option<&dyn IdentityRefresh> {
+        None
+    }
+
+    /// Spending a banked usage-limit reset (`ReportedUsage::reset_grants`).
+    fn reset_claim(&self) -> Option<&dyn ResetClaim> {
+        None
+    }
+
+    /// Reading the vendor CLI's local session transcripts (Context Ledger).
+    fn context_source(&self) -> Option<&dyn ContextSource> {
+        None
+    }
+}
+
+/// Accounts recovered from a pre-v3 state.json by
+/// [`Provider::adopt_legacy_state`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LegacyAccounts {
+    pub(crate) accounts: Vec<crate::store::ProviderAccount>,
+    /// Raw entries that were not usable accounts; kept verbatim (each carries
+    /// a `key` so the save guard still counts it).
+    pub(crate) unparsed: Vec<Value>,
+    pub(crate) active: Option<String>,
+    /// Lowercased account key → sign-in window store.
+    pub(crate) login_stores: std::collections::HashMap<String, String>,
+}
+
+/// What an identity refresh learned about an account.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct IdentityUpdate {
+    pub(crate) identity: IdentitySnapshot,
+    /// New plan label, when the provider reported one.
+    pub(crate) plan: Option<String>,
+    /// Whether the subscription is active, when known.
+    pub(crate) subscription_active: Option<bool>,
+}
+
+/// Keeps stored identity metadata (plan, org, display name) current.
+pub(crate) trait IdentityRefresh: Send + Sync {
+    /// Merge the identity the vendor CLI currently reports (`live`, from
+    /// `ActiveSlot::read_active_identity`) into the stored ACTIVE account.
+    /// `None` = nothing to change (or `live` is a different login).
+    fn merge_live_identity(
+        &self,
+        account: &crate::store::ProviderAccount,
+        live: &IdentitySnapshot,
+    ) -> Option<IdentityUpdate>;
+
+    /// Re-read the account's identity/plan from the provider (one network
+    /// request). `None` = unreachable or unchanged-shape response.
+    fn fetch_identity(
+        &self,
+        access_token: &str,
+        account: &crate::store::ProviderAccount,
+    ) -> Option<IdentityUpdate>;
+
+    /// Minimum seconds between background `fetch_identity` calls per account.
+    fn refresh_interval_secs(&self) -> i64 {
+        1800
+    }
+
+    /// Back-off after a failed `fetch_identity`.
+    fn retry_interval_secs(&self) -> i64 {
+        300
+    }
+
+    /// Whether `account` lacks identity the provider needs to write it into
+    /// the active slot (then a switch calls `fetch_identity` first).
+    fn needs_backfill(&self, account: &crate::store::ProviderAccount) -> bool {
+        let _ = account;
+        false
+    }
+}
+
+/// What spending a reset grant did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClaimOutcome {
+    /// The reset went through; `cleared` names the limits it cleared.
+    Reset { cleared: Vec<String> },
+    /// The provider accepted the request but nothing changed (status text).
+    NoChange(String),
+}
+
+/// Spends a banked usage-limit reset. SPENDS a one-shot grant: only ever
+/// called from an explicit user action.
+pub(crate) trait ResetClaim: Send + Sync {
+    fn claim_reset(
+        &self,
+        access_token: &str,
+        account: &crate::store::ProviderAccount,
+        grant_id: &str,
+    ) -> std::result::Result<ClaimOutcome, String>;
+}
+
+/// What the vendor CLI loads into every turn's context (instructions, skills,
+/// MCP tools, …), for the Context Ledger (`usagio context`).
+pub(crate) trait ContextSource: Send + Sync {
+    /// Every context item the CLI would load for `project` (or globally).
+    fn collect_context(
+        &self,
+        project: Option<&std::path::Path>,
+    ) -> Result<Vec<crate::context_ledger::LedgerItem>, crate::context_ledger::LedgerError>;
+
+    /// Input price (USD per million tokens) of the CLI's default model, for
+    /// the per-turn cost estimate.
+    fn input_usd_per_million(&self) -> f64;
+
+    /// Other names `usagio context --provider` accepts for this provider.
+    fn context_aliases(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 /// A capability a caller cannot do without: `Unsupported` when absent.
@@ -825,6 +975,14 @@ pub(crate) trait LoginFlow: Send + Sync {
     /// provider (never trusted from the window) plus the credential blob the
     /// vendor CLI would have written.
     fn complete_login(&self, token_response: &Value) -> PResult<CapturedAccount>;
+
+    /// The credential to store when a fresh login (`fresh`) renews an account
+    /// already holding `stored`. Defaults to the fresh one; a provider whose
+    /// vendor CLI keeps other fields in the same credential merges them over.
+    fn merge_renewed_blob(&self, stored: &str, fresh: &str) -> String {
+        let _ = stored;
+        fresh.to_string()
+    }
 
     /// The vendor's account page for "Open account…", opened in the account's
     /// own sign-in window store (so it shows that account, signed in).
@@ -862,6 +1020,22 @@ pub(crate) trait TokenLifecycle: Send + Sync {
     /// for the reference implementation and its doc comment for why Codex's
     /// CAS is simpler than a keychain-backed provider's).
     fn supports_active_refresh(&self) -> bool;
+
+    /// Whether a refresh token survives being spent (Google: yes; Anthropic
+    /// and OpenAI rotate and single-use it). Then usagio may refresh the
+    /// ACTIVE login itself when it has expired (the vendor CLI isn't running
+    /// to do it) without invalidating the copy the vendor CLI holds.
+    fn refresh_token_reusable(&self) -> bool {
+        false
+    }
+
+    /// When the login in `blob` itself dies (unix MILLIS) — a refresh-token
+    /// lifetime the vendor states, after which only a new sign-in helps.
+    /// `None` when the provider doesn't say.
+    fn login_expires_at_ms(&self, blob: &str) -> Option<i64> {
+        let _ = blob;
+        None
+    }
 }
 
 /// The provider's usage endpoint.
@@ -869,12 +1043,27 @@ pub(crate) trait UsageSource: Send + Sync {
     /// Call the provider's usage endpoint with the given access token.
     fn fetch_usage(&self, access_token: &str) -> PResult<UsageSnapshot>;
 
-    /// [`Self::fetch_usage`] for a stored account, whose `secret_blob` may
-    /// carry request context the token alone lacks (Codex's ChatGPT
-    /// workspace id). Defaults to `fetch_usage`.
-    fn fetch_account_usage(&self, access_token: &str, secret_blob: &str) -> PResult<UsageSnapshot> {
-        let _ = secret_blob;
+    /// [`Self::fetch_usage`] for a stored account, whose blob, identity or
+    /// previous reading may carry request context the token alone lacks
+    /// (a workspace id, an org id). Defaults to `fetch_usage`.
+    fn fetch_account_usage(
+        &self,
+        access_token: &str,
+        account: &crate::store::ProviderAccount,
+    ) -> PResult<UsageSnapshot> {
+        let _ = account;
         self.fetch_usage(access_token)
+    }
+
+    /// A cheap, precise reading of just the fixed windows that skips the
+    /// usage endpoint (Claude: a zero-output-token request whose response
+    /// headers carry the utilization), for when precision matters: the active
+    /// account near its limit, or the usage endpoint answering 429. The
+    /// snapshot's `reported` is empty; the caller keeps the last full
+    /// reading's. `None` = the provider has no such reading.
+    fn fetch_quick_usage(&self, access_token: &str) -> Option<PResult<UsageSnapshot>> {
+        let _ = access_token;
+        None
     }
 }
 
@@ -897,38 +1086,16 @@ pub(crate) trait ActiveSlot: Send + Sync {
     /// Read whatever the vendor CLI currently considers the active identity.
     fn read_active_identity(&self) -> PResult<Option<IdentitySnapshot>>;
 
-    /// Persist `blob` to the vendor CLI's OS-native credential storage for
-    /// wherever `read_active_identity` would report as the current login.
-    ///
-    /// Called ONLY after usagio refreshes an INACTIVE account's token
-    /// server-side (see `credentials::refresh_inactive_if_stale`) — never for
-    /// the active account, which the vendor CLI itself owns rotation for.
-    /// Without this mirror step, state.json would race ahead of whatever
-    /// on-disk / keychain blob the vendor CLI reads on its next invocation,
-    /// silently reintroducing the "never re-login" regression this exists to
-    /// close.
-    ///
-    /// The default impl delegates to `write_active_account` using the
-    /// current identity.
-    fn mirror_rotated_token(&self, blob: &str) -> PResult<()> {
-        match self.read_active_identity()? {
-            Some(id) => self.write_active_account(blob, &id),
-            None => Err(ProviderError::NotLoggedIn),
-        }
-    }
-
     /// Read the vendor CLI's current OS-native credential blob for whichever
-    /// account it currently considers active — the same slot
-    /// `mirror_rotated_token` writes to (macOS keychain, or the on-disk
-    /// credentials file on Linux/Windows).
+    /// account it currently considers active — the slot `write_active_account`
+    /// writes (macOS keychain, or the on-disk credentials file on Linux/Windows).
     ///
     /// This is the read half of the compare-and-swap the ACTIVE account's
-    /// refresh cycle uses (`lifecycle::active_refresh_cas`): usagio reads this
+    /// refresh cycle uses (`lifecycle::refresh_provider_active_account`): usagio reads this
     /// slot before AND after its own `/token` POST to detect whether the
     /// vendor CLI rotated the same slot concurrently, without introducing any
     /// new OS-specific code outside `platform/*` — providers implement this
-    /// purely in terms of `Platform::secrets()` / `credential_paths()`, the
-    /// same primitives `mirror_rotated_token` already uses.
+    /// purely in terms of `Platform::secrets()` / `credential_paths()`.
     ///
     /// `Ok(None)` means the slot is empty (nothing captured yet).
     fn read_active_slot(&self) -> PResult<Option<String>>;

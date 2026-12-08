@@ -1,7 +1,7 @@
 //! Shared account identity and credential persistence rules.
 use crate::credentials::{with_state_lock, StateGuard};
 use crate::providers::{require, IdentitySnapshot, Provider, TokenGrant};
-use crate::store::{Account, ProviderAccount, State};
+use crate::store::{ProviderAccount, State};
 use crate::{logging, providers};
 use anyhow::{bail, Result};
 use chrono::Utc;
@@ -90,6 +90,70 @@ pub(crate) fn ensure_provider_fresh(provider: &dyn Provider, key: &str) -> Resul
         },
         |snapshot, refreshed| commit_provider_refresh(provider, slug, key, snapshot, refreshed),
     )
+}
+
+/// [`ensure_provider_fresh`] with a disk-fallback safety net for the reactive
+/// paths (switch, `usagio token`, reset claims): on a rejected grant the stored
+/// refresh token may just be behind a rotation the vendor CLI (or another
+/// usagio process) already wrote to disk, or fsnotify missed the event. Rescan
+/// every credential path (`credentials::last_chance_fallback`); if a usable
+/// blob for this account is there, adopt it and retry once.
+pub(crate) fn ensure_fresh_with_fallback(
+    provider: &dyn Provider,
+    key: &str,
+) -> Result<ProviderAccount> {
+    match ensure_provider_fresh(provider, key) {
+        Err(e) if is_auth_error(&e) => {
+            let target = providers::AccountKey::new(provider.provider_id(), key);
+            if crate::credentials::last_chance_fallback(provider, &target) {
+                return ensure_provider_fresh(provider, key);
+            }
+            Err(e)
+        }
+        other => other,
+    }
+}
+
+/// Whether `e` is the provider rejecting the grant (re-login needed).
+pub(crate) fn is_auth_error(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<providers::ProviderError>(),
+        Some(providers::ProviderError::Auth)
+    ) || format!("{e}").starts_with("renew login for ")
+}
+
+/// Fill in identity metadata an account was captured without (one network
+/// request), when the provider needs it to write the account into its active
+/// slot. Errors when it still can't be resolved, so a switch never
+/// half-applies a login.
+pub(crate) fn backfill_identity(provider: &dyn Provider, key: &str) -> Result<()> {
+    let Some(refresh) = provider.identity_refresh() else {
+        return Ok(());
+    };
+    let slug = provider.provider_id();
+    let acct = State::load()?
+        .find_provider_account(slug, key)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no {slug} account matches '{key}'"))?;
+    if !refresh.needs_backfill(&acct) {
+        return Ok(());
+    }
+    let update = refresh
+        .fetch_identity(&acct.access_token, &acct)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "could not resolve this account's identity (offline?) — \
+             run `usagio capture {slug}` for it while logged in"
+            )
+        })?;
+    with_state_lock(|_| {
+        let mut state = State::load()?;
+        if let Some(a) = state.find_provider_account_mut(slug, key) {
+            a.apply_identity_update(&update);
+            state.save()?;
+        }
+        Ok(())
+    })
 }
 
 fn prepare_provider_refresh(
@@ -297,121 +361,88 @@ pub(crate) fn matching_active_blob(
     Ok(blob)
 }
 
-/// Outcome of one `active_refresh_adopt` pass.
-#[derive(Debug)]
-pub(crate) enum ActiveRefreshOutcome {
-    /// Read the slot Claude Code owns and synced our in-memory `acct` to
-    /// whatever it currently holds (whether it had drifted or was already in
-    /// sync). No token was minted.
-    Adopted,
-    /// The slot was unreadable/unparseable, empty, or held a different login;
-    /// `acct` is left untouched and the caller keeps the existing cache for
-    /// this cycle.
-    RefreshFailed,
-}
-
-/// Adopt only the matching vendor-owned login, under the state lock.
-/// Never POST a refresh grant for a credential owned by the vendor client.
-pub(crate) fn active_refresh_cas(
-    _lock: &StateGuard,
+/// Adopt the matching credential the vendor CLI holds into `slug`'s ACTIVE
+/// account (the vendor rotates it; we never POST a refresh for it). Saves when
+/// anything changed. A renewal whose live write failed left
+/// `live_write_pending`; while that marker still names the stored refresh
+/// token, the stored login is written back to the slot instead.
+/// Refresh the ACTIVE account's expired login ourselves, for a provider whose
+/// refresh tokens survive being spent (`TokenLifecycle::refresh_token_reusable`):
+/// the vendor CLI isn't running to do it, and its copy stays valid. The new
+/// credential goes to state and, if the vendor slot still holds this login,
+/// back into the slot so the vendor CLI starts from it.
+pub(crate) fn refresh_active_if_reusable(
     provider: &dyn Provider,
-    acct: &mut Account,
-) -> ActiveRefreshOutcome {
-    let email = acct.email.clone().unwrap_or_default();
-
-    let expected = providers::IdentitySnapshot {
-        email: acct.email.clone(),
-        uuid: acct.identity_uuid(),
-        display_name: None,
-        native_blob: serde_json::Value::Null,
-    };
-    let before = match matching_active_blob(provider, &expected) {
-        Ok(Some(b)) => b,
-        Ok(None) => {
-            logging::log(&format!(
-                "event=active_refresh_adopt_failed account={email} reason=no_matching_active_login (slot empty or identity mismatch)"
-            ));
-            return ActiveRefreshOutcome::RefreshFailed;
-        }
-        Err(e) => {
-            logging::log(&format!(
-                "event=active_refresh_adopt_failed account={email} reason=read:{e:#}"
-            ));
-            return ActiveRefreshOutcome::RefreshFailed;
-        }
-    };
-    let cc_acct = match Account::from_keychain_blob(&before) {
-        Ok(a) => a,
-        Err(e) => {
-            logging::log(&format!(
-                "event=active_refresh_adopt_failed account={email} reason=parse:{e:#}"
-            ));
-            return ActiveRefreshOutcome::RefreshFailed;
-        }
-    };
-
-    // A renewal whose live write failed (`persist_claude_login`) left a marker
-    // naming the refresh token it could not publish. Only while that marker
-    // matches the stored token do we rewrite the slot; otherwise the slot is
-    // the truth and is adopted below (expiry is never compared: clocks and
-    // server-chosen lifetimes are not provenance).
-    if acct.live_write_pending.as_deref()
-        == Some(logging::token_fingerprint(&acct.refresh_token).as_str())
-        && acct.refresh_token != cc_acct.refresh_token
+    key: &str,
+) -> Result<ProviderAccount> {
+    let slug = provider.provider_id();
+    let _ownership = refresh_lock()?;
+    let acct = State::load()?
+        .find_provider_account(slug, key)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no {slug} account matches '{key}'"))?;
+    if acct.refresh_token.is_empty()
+        || !needs_refresh(
+            acct.expires_at.saturating_mul(1000),
+            Utc::now().timestamp_millis(),
+            crate::credentials::REFRESH_SKEW_SECS,
+        )
     {
-        let identity = providers::IdentitySnapshot {
-            email: acct.email.clone(),
-            uuid: acct.identity_uuid(),
-            display_name: None,
-            native_blob: serde_json::json!({
-                "oauthAccount": acct.oauth_account.clone().unwrap_or(serde_json::Value::Null),
-                "userID": acct.user_id,
-            }),
-        };
-        let written = require(provider.active_slot())
-            .and_then(|slot| slot.write_active_account(&acct.keychain_blob, &identity));
-        return match written {
-            Ok(()) => {
-                acct.live_write_pending = None;
-                logging::log(&format!(
-                    "event=active_refresh_rewrote_slot account={email} reason=pending_live_write"
-                ));
-                ActiveRefreshOutcome::Adopted
-            }
-            Err(e) => {
-                logging::log(&format!(
-                    "event=active_refresh_adopt_failed account={email} reason=slot_rewrite:{e}"
-                ));
-                ActiveRefreshOutcome::RefreshFailed
-            }
-        };
+        return Ok(acct);
     }
-    acct.live_write_pending = None;
-    let drifted = cc_acct.access_token != acct.access_token;
-    let cc_prefix = logging::token_fingerprint(&cc_acct.access_token);
-    acct.set_tokens(
-        cc_acct.access_token,
-        cc_acct.refresh_token,
-        cc_acct.expires_at,
-    );
-    acct.keychain_blob = before;
-    // The active slot is, by definition, what Claude Code is actively using —
-    // adopting it means we now hold a valid grant, so clear any stale flag.
-    acct.needs_relogin = false;
-    if drifted {
+    let (grant, blob) = require(provider.token_lifecycle())?
+        .refresh_credential(&acct.secret_blob, &acct.refresh_token)?;
+    with_state_lock(|_| {
+        let mut state = State::load()?;
+        let Some(a) = state.find_provider_account_mut(slug, key) else {
+            return Ok(acct.clone());
+        };
+        // A capture or adoption installed a newer credential meanwhile.
+        if a.secret_blob != acct.secret_blob {
+            return Ok(a.clone());
+        }
+        a.secret_blob = blob;
+        a.access_token = grant.access.clone();
+        if let Some(r) = grant.refresh.clone() {
+            a.refresh_token = r;
+        }
+        a.expires_at = Utc::now().timestamp().saturating_add(grant.expires_in_secs);
+        a.needs_relogin = false;
+        let updated = a.clone();
+        state.save()?;
+        if matches!(
+            matching_active_blob(provider, &updated.identity_snapshot()),
+            Ok(Some(_))
+        ) {
+            if let Err(e) =
+                write_active_slot(provider, &updated.secret_blob, &updated.identity_snapshot())
+            {
+                logging::log(&format!(
+                    "event=active_refresh_slot_write_failed provider={slug} account={key}: {e}"
+                ));
+            }
+        }
         logging::log(&format!(
-            "event=active_refresh_adopted account={email} adopted_at_prefix={cc_prefix}.. \
-             note=cc_rotated_since_last_cycle"
+            "event=active_refreshed provider={slug} account={key}"
         ));
-    } else {
-        logging::log(&format!(
-            "event=active_refresh_in_sync account={email} at_prefix={cc_prefix}.."
-        ));
-    }
-    ActiveRefreshOutcome::Adopted
+        Ok(updated)
+    })
 }
 
-/// Adopt a matching active credential into the provider account store.
+/// Write `blob` into `provider`'s active slot, feeding the watchdog's
+/// secret-write health signal (a run of failures is the fd-exhaustion
+/// fingerprint; see `watchdog`).
+pub(crate) fn write_active_slot(
+    provider: &dyn Provider,
+    blob: &str,
+    identity: &IdentitySnapshot,
+) -> crate::providers::PResult<()> {
+    let result =
+        require(provider.active_slot()).and_then(|slot| slot.write_active_account(blob, identity));
+    crate::watchdog::record_keychain_result(result.is_ok());
+    result
+}
+
 pub(crate) fn refresh_provider_active_account(slug: &str) {
     let Some(provider) = providers::get(slug) else {
         return;
@@ -424,30 +455,44 @@ pub(crate) fn refresh_provider_active_account(slug: &str) {
     }
     let result = with_state_lock(|_| {
         let mut state = State::load()?;
-        let Some(active_key) = state.provider_accounts(slug).and_then(|p| p.active.clone()) else {
+        let Some(active_key) = state.active_key(slug).map(String::from) else {
             return Ok(()); // nothing captured / nothing active for this provider yet
         };
         let Some(acct) = state.find_provider_account(slug, &active_key).cloned() else {
             return Ok(()); // active key points at an account that's since been removed
         };
-        let outcome = provider_active_refresh(slug, &acct);
-        match outcome {
-            ProviderRefreshOutcome::Nothing => return Ok(()),
+        let outcome = provider_active_refresh(provider, &acct);
+        let Some(a) = state.find_provider_account_mut(slug, &active_key) else {
+            return Ok(());
+        };
+        let changed = match outcome {
+            ProviderRefreshOutcome::InSync => a.live_write_pending.take().is_some(),
             ProviderRefreshOutcome::Refreshed(new_blob, grant) => {
-                if let Some(a) = state.find_provider_account_mut(slug, &active_key) {
-                    a.secret_blob = new_blob;
-                    a.access_token = grant.access.clone();
-                    if let Some(r) = grant.refresh.clone() {
-                        a.refresh_token = r;
-                    }
-                    a.expires_at = Utc::now().timestamp().saturating_add(grant.expires_in_secs);
-                    a.needs_relogin = false;
+                a.secret_blob = new_blob;
+                a.access_token = grant.access.clone();
+                if let Some(r) = grant.refresh.clone() {
+                    a.refresh_token = r;
                 }
-                state.save()?;
+                a.expires_at = Utc::now().timestamp().saturating_add(grant.expires_in_secs);
+                a.needs_relogin = false;
+                a.live_write_pending = None;
+                logging::log(&format!(
+                    "event=active_refresh_adopted provider={slug} account={active_key}"
+                ));
+                true
             }
-            ProviderRefreshOutcome::Failed => {
-                // Already logged; leave state untouched, retry next cycle.
+            ProviderRefreshOutcome::SlotRewritten => {
+                a.live_write_pending = None;
+                logging::log(&format!(
+                    "event=active_refresh_rewrote_slot provider={slug} account={active_key} \
+                     reason=pending_live_write"
+                ));
+                true
             }
+            ProviderRefreshOutcome::Failed => false,
+        };
+        if changed {
+            state.save()?;
         }
         Ok(())
     });
@@ -458,38 +503,62 @@ pub(crate) fn refresh_provider_active_account(slug: &str) {
     }
 }
 
-/// Outcome of a provider-specific active-account refresh cycle, so the caller
-/// can distinguish "vendor rejected the grant → flip needs_relogin" from
-/// "network hiccup → retry next cycle" from "nothing to do".
+/// Outcome of one active-account adoption pass.
 enum ProviderRefreshOutcome {
-    /// Fresh enough already, or CAS lost / drift adopted (state was already
-    /// updated in-place by the CAS primitive); caller does nothing.
-    Nothing,
+    /// The slot already holds the stored credential (or another login).
+    InSync,
     /// New blob + token grant to persist against the active account.
     Refreshed(String, TokenGrant),
-    /// Anything else (network transient, 5xx, parse error, etc.) — already
-    /// logged. Leave state alone, retry next cycle.
+    /// The stored login was written back to the slot (pending live write).
+    SlotRewritten,
+    /// Anything else (unreadable slot, parse error, …) — already logged.
+    /// Leave state alone, retry next cycle.
     Failed,
 }
 
 /// Read and decode the matching vendor credential; all adoption policy is shared.
-fn provider_active_refresh(slug: &str, acct: &ProviderAccount) -> ProviderRefreshOutcome {
-    let Some(provider) = providers::get(slug) else {
-        return ProviderRefreshOutcome::Nothing;
+fn provider_active_refresh(
+    provider: &dyn Provider,
+    acct: &ProviderAccount,
+) -> ProviderRefreshOutcome {
+    let slug = provider.provider_id();
+    let lifecycle = match require(provider.token_lifecycle()) {
+        Ok(t) => t,
+        Err(_) => return ProviderRefreshOutcome::InSync,
     };
     match matching_active_blob(provider, &acct.identity_snapshot()) {
         Ok(Some(blob)) if blob != acct.secret_blob || acct.needs_relogin => {
-            match require(provider.token_lifecycle()).and_then(|t| t.parse_stored_blob(&blob)) {
-                Ok(grant) => ProviderRefreshOutcome::Refreshed(blob, grant),
+            let grant = match lifecycle.parse_stored_blob(&blob) {
+                Ok(g) => g,
                 Err(e) => {
                     logging::log(&format!(
                         "event=active_adopt_failed provider={slug} reason=parse:{e:#}"
                     ));
-                    ProviderRefreshOutcome::Failed
+                    return ProviderRefreshOutcome::Failed;
                 }
+            };
+            // Expiry is never compared: clocks and server-chosen lifetimes are
+            // not provenance. Only the marker decides who is newer.
+            let pending = acct.live_write_pending.as_deref()
+                == Some(logging::token_fingerprint(&acct.refresh_token).as_str());
+            if pending && grant.refresh.as_deref() != Some(acct.refresh_token.as_str()) {
+                return match write_active_slot(
+                    provider,
+                    &acct.secret_blob,
+                    &acct.identity_snapshot(),
+                ) {
+                    Ok(()) => ProviderRefreshOutcome::SlotRewritten,
+                    Err(e) => {
+                        logging::log(&format!(
+                            "event=active_adopt_failed provider={slug} reason=slot_rewrite:{e}"
+                        ));
+                        ProviderRefreshOutcome::Failed
+                    }
+                };
             }
+            ProviderRefreshOutcome::Refreshed(blob, grant)
         }
-        Ok(_) => ProviderRefreshOutcome::Nothing,
+        Ok(_) => ProviderRefreshOutcome::InSync,
         Err(e) => {
             logging::log(&format!(
                 "event=active_adopt_failed provider={slug} reason={e:#}"
@@ -497,105 +566,6 @@ fn provider_active_refresh(slug: &str, acct: &ProviderAccount) -> ProviderRefres
             ProviderRefreshOutcome::Failed
         }
     }
-}
-
-/// Legacy Claude storage adapter. Refresh ordering and ownership policy use
-/// the same transaction as provider accounts; only the state representation
-/// (including millisecond expiry) differs.
-pub(crate) fn ensure_claude_fresh(
-    acct: &mut Account,
-    skew_secs: i64,
-) -> std::result::Result<bool, providers::claude::oauth::RefreshError> {
-    use providers::claude::oauth::{self, RefreshError};
-    if !needs_refresh(acct.expires_at, Utc::now().timestamp_millis(), skew_secs) {
-        return Ok(false);
-    }
-    let initial = acct.clone();
-    // The account whose grant was actually POSTed: `prepare` may have adopted
-    // a newer saved rotation, so on failure the caller's copy is stale.
-    let sent = std::cell::RefCell::new(None::<Account>);
-    let refreshed = refresh_transaction::<_, RefreshError>(
-        skew_secs,
-        || {
-            let mut current = initial.clone();
-            let (_, active) = adopt_saved_rotation(&mut current)
-                .map_err(|e| RefreshError::Transient(format!("reading saved state: {e:#}")))?;
-            Ok(PreparedRefresh {
-                expires_at_ms: current.expires_at,
-                owned: active,
-                value: current,
-            })
-        },
-        |snapshot| {
-            let mut candidate = snapshot.clone();
-            oauth::refresh(&mut candidate)?;
-            Ok(candidate)
-        },
-        |snapshot, response| {
-            let candidate = response.inspect_err(|_| {
-                *sent.borrow_mut() = Some(snapshot.clone());
-            })?;
-            save_rotation(&candidate, &snapshot.refresh_token).map_err(|error| {
-                RefreshError::Transient(format!(
-                    "refreshed, but saving the new token failed: {error:#}"
-                ))
-            })?;
-            Ok(candidate)
-        },
-    );
-    let refreshed = match refreshed {
-        Ok(r) => r,
-        Err(e) => {
-            // Hand back the grant that was rejected, so a re-login flag CAS
-            // (`flag_needs_relogin_if_unchanged`, the poll merge) compares
-            // against the token actually sent rather than the caller's copy.
-            if let Some(sent) = sent.into_inner() {
-                *acct = sent;
-            }
-            return Err(e);
-        }
-    };
-    let changed = refreshed.keychain_blob != initial.keychain_blob;
-    *acct = refreshed;
-    Ok(changed)
-}
-
-/// Adopt the saved tokens if another refresher already rotated this grant.
-/// Returns (adopted, account is now the active one).
-/// A state load failure is an error (fail closed): we cannot tell whether the
-/// account is the vendor-owned active one.
-fn adopt_saved_rotation(acct: &mut Account) -> Result<(bool, bool)> {
-    let st = crate::store::State::load()?;
-    let active = crate::credentials::is_active_key(acct.key(), st.active.as_deref());
-    let adopted = match st.find(acct.key()) {
-        Some(saved) if saved.refresh_token != acct.refresh_token => {
-            acct.adopt_tokens_if_newer(saved)
-        }
-        _ => false,
-    };
-    Ok((adopted, active))
-}
-
-/// Save a rotation of the grant `sent`. Skipped (not an error) when the slot
-/// moved on meanwhile: the account went active (its tokens now come only from
-/// the vendor's slot), or a newer login replaced `sent` ("Renew login…").
-fn save_rotation(acct: &Account, sent: &str) -> anyhow::Result<()> {
-    crate::credentials::with_state_lock(|_| {
-        let mut st = crate::store::State::load()?;
-        if crate::credentials::is_active_key(acct.key(), st.active.as_deref()) {
-            return Ok(());
-        }
-        if let Some(a) = st.find_mut(acct.key()) {
-            if a.refresh_token != sent {
-                crate::logging::log(&format!("event=rotation_superseded account={}", acct.key()));
-                return Ok(());
-            }
-            if a.adopt_tokens_if_newer(acct) {
-                st.save()?;
-            }
-        }
-        Ok(())
-    })
 }
 
 /// The running client's status; a stateless client (no handoff capability)

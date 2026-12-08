@@ -61,6 +61,8 @@
 //! no `TokenLifecycle` is exposed, so no active refresh runs.
 //! Revisit this file when v0.6 designs the multi-provider account model.
 
+pub(crate) mod context;
+
 use crate::providers::trait_def::{Capabilities, CaptureMode, Provider, SecretBackend};
 
 pub(crate) fn new() -> Box<dyn Provider> {
@@ -74,6 +76,14 @@ struct OpencodeProvider;
 // `OPENCODE_AUTH_CONTENT` env override) and iterate its providerID
 // keys to produce one CapturedAccount per configured provider.
 impl Provider for OpencodeProvider {
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/opencode.png").as_slice())
+    }
+
+    fn context_source(&self) -> Option<&dyn crate::providers::ContextSource> {
+        Some(self)
+    }
+
     fn provider_id(&self) -> &'static str {
         "opencode"
     }
@@ -115,5 +125,18 @@ mod tests {
     #[test]
     fn capture_returns_none_placeholder() {
         assert!(OpencodeProvider.login_capture().is_none());
+    }
+}
+
+impl crate::providers::ContextSource for OpencodeProvider {
+    fn collect_context(
+        &self,
+        project: Option<&std::path::Path>,
+    ) -> Result<Vec<crate::context_ledger::LedgerItem>, crate::context_ledger::LedgerError> {
+        context::collect(project)
+    }
+
+    fn input_usd_per_million(&self) -> f64 {
+        3.0 // typically Anthropic-backed
     }
 }

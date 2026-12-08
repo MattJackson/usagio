@@ -1,111 +1,29 @@
 use super::*;
-
-fn blob(access: &str, refresh: &str, expires: i64) -> String {
-    serde_json::json!({
-        "claudeAiOauth": {
-            "accessToken": access,
-            "refreshToken": refresh,
-            "expiresAt": expires,
-        }
-    })
-    .to_string()
+use crate::providers::CLAUDE_SLUG as C;
+use crate::test_support::mock_claude_blob;
+/// A Claude account keyed by `email`; its tokens are "acc"/"ref".
+fn acct(email: &str) -> ProviderAccount {
+    ProviderAccount {
+        key: email.to_string(),
+        secret_blob: mock_claude_blob("acc", "ref", 123),
+        access_token: "acc".to_string(),
+        refresh_token: "ref".to_string(),
+        expires_at: 123,
+        identity_email: Some(email.to_string()),
+        ..Default::default()
+    }
 }
 
-/// An account keyed by `email`.
-fn acct(email: &str) -> Account {
-    let mut a = Account::from_keychain_blob(&blob("acc", "ref", 123)).unwrap();
-    a.email = Some(email.to_string());
-    a
+/// `st`'s Claude slot (panics when it has none).
+fn claude(st: &State) -> &ProviderAccounts {
+    st.provider_accounts(C).expect("claude slot")
 }
 
-#[test]
-fn from_keychain_blob_parses_valid() {
-    let a = Account::from_keychain_blob(&blob("tok", "rt", 999)).unwrap();
-    assert_eq!(a.access_token, "tok");
-    assert_eq!(a.refresh_token, "rt");
-    assert_eq!(a.expires_at, 999);
-    assert!(a.email.is_none());
-    assert!(a.oauth_account.is_none());
-    assert!(a.user_id.is_none());
-}
-
-#[test]
-fn set_tokens_if_newer_only_applies_when_at_least_as_new() {
-    let mut a = Account::from_keychain_blob(&blob("old", "oldr", 100)).unwrap();
-    // Older expiry: rejected, tokens unchanged.
-    assert!(!a.set_tokens_if_newer("stale".into(), "staler".into(), 50));
-    assert_eq!(a.access_token, "old");
-    assert_eq!(a.expires_at, 100);
-    // Equal expiry: applied (>=).
-    assert!(a.set_tokens_if_newer("eq".into(), "eqr".into(), 100));
-    assert_eq!(a.access_token, "eq");
-    // Newer expiry: applied, and the blob is kept in sync.
-    assert!(a.set_tokens_if_newer("new".into(), "newr".into(), 200));
-    assert_eq!(a.access_token, "new");
-    assert_eq!(a.refresh_token, "newr");
-    assert_eq!(a.expires_at, 200);
-    assert!(a.keychain_blob.contains("new"));
-}
-
-#[test]
-fn from_keychain_blob_missing_expires_defaults_zero() {
-    let b = serde_json::json!({
-        "claudeAiOauth": { "accessToken": "t", "refreshToken": "r" }
-    })
-    .to_string();
-    let a = Account::from_keychain_blob(&b).unwrap();
-    assert_eq!(a.expires_at, 0);
-}
-
-#[test]
-fn from_keychain_blob_rejects_non_json() {
-    assert!(Account::from_keychain_blob("not json").is_err());
-}
-
-#[test]
-fn from_keychain_blob_rejects_missing_oauth_object() {
-    let b = serde_json::json!({ "somethingElse": {} }).to_string();
-    assert!(Account::from_keychain_blob(&b).is_err());
-}
-
-#[test]
-fn from_keychain_blob_rejects_missing_access_token() {
-    let b = serde_json::json!({ "claudeAiOauth": { "refreshToken": "r" } }).to_string();
-    assert!(Account::from_keychain_blob(&b).is_err());
-}
-
-#[test]
-fn set_tokens_updates_fields_and_patches_blob() {
-    let mut a = Account::from_keychain_blob(&blob("old", "oldr", 1)).unwrap();
-    a.set_tokens("new".to_string(), "newr".to_string(), 42);
-    assert_eq!(a.access_token, "new");
-    assert_eq!(a.refresh_token, "newr");
-    assert_eq!(a.expires_at, 42);
-
-    // The embedded keychain blob must be patched too.
-    let v: serde_json::Value = serde_json::from_str(&a.keychain_blob).unwrap();
-    let o = &v["claudeAiOauth"];
-    assert_eq!(o["accessToken"], "new");
-    assert_eq!(o["refreshToken"], "newr");
-    assert_eq!(o["expiresAt"], 42);
-}
-
-#[test]
-fn set_tokens_clears_needs_relogin_flag() {
-    // A successful refresh must clear the flag automatically — recovery is
-    // silent after the user runs `claude /login` and we adopt the new blob.
-    let mut a = Account::from_keychain_blob(&blob("old", "oldr", 1)).unwrap();
-    a.needs_relogin = true;
-    a.set_tokens("new".to_string(), "newr".to_string(), 42);
-    assert!(!a.needs_relogin);
-}
-
-#[test]
-fn set_tokens_if_newer_clears_needs_relogin_on_successful_update() {
-    let mut a = Account::from_keychain_blob(&blob("old", "oldr", 100)).unwrap();
-    a.needs_relogin = true;
-    assert!(a.set_tokens_if_newer("new".into(), "newr".into(), 200));
-    assert!(!a.needs_relogin);
+/// Keys of `st`'s Claude accounts, in order.
+fn claude_keys(st: &State) -> Vec<String> {
+    st.provider_accounts(C)
+        .map(|pa| pa.accounts.iter().map(|a| a.key.clone()).collect())
+        .unwrap_or_default()
 }
 
 #[test]
@@ -123,33 +41,29 @@ fn needs_relogin_defaults_false_on_load() {
         ]
     });
     let s = State::from_value(&v);
-    assert_eq!(s.accounts.len(), 1);
-    assert!(!s.accounts[0].needs_relogin);
+    assert_eq!(claude(&s).accounts.len(), 1);
+    assert!(!claude(&s).accounts[0].needs_relogin);
 }
 
 #[test]
 fn needs_relogin_round_trips_through_save_load() {
     // Set the flag, serialize with serde_json::to_value, and reload via
-    // from_value — the flag survives the round trip (both #[serde(default)]
-    // on the struct and the explicit key-lookup in from_value).
+    // from_value — the flag survives the round trip.
     let mut a = acct("x@e.com");
     a.needs_relogin = true;
-    let state = State {
-        accounts: vec![a],
-        ..State::default()
-    };
+    let mut state = State::default();
+    state.upsert_provider_account(C, a);
     let v = serde_json::to_value(&state).unwrap();
     let s = State::from_value(&v);
-    assert!(s.accounts[0].needs_relogin);
+    assert!(claude(&s).accounts[0].needs_relogin);
 }
 
 #[test]
 fn manual_hold_round_trips_and_applies_only_while_active() {
-    let mut state = State {
-        accounts: vec![acct("dev@e.com"), acct("dev4@e.com")],
-        active: Some("dev@e.com".to_string()),
-        ..State::default()
-    };
+    let mut state = State::default();
+    state.upsert_provider_account(C, acct("dev@e.com"));
+    state.upsert_provider_account(C, acct("dev4@e.com"));
+    state.provider_accounts_mut(C).active = Some("dev@e.com".to_string());
     state.set_manual_hold("claude", Some("dev@e.com"));
     state.set_manual_pick("claude", Some("dev@e.com"));
     let s = State::from_value(&serde_json::to_value(&state).unwrap());
@@ -161,7 +75,7 @@ fn manual_hold_round_trips_and_applies_only_while_active() {
     );
     assert!(s.manual_pick_at.contains_key("claude"));
     // A switch we didn't record (e.g. `claude /login`) makes the hold stale.
-    state.active = Some("dev4@e.com".to_string());
+    state.provider_accounts_mut(C).active = Some("dev4@e.com".to_string());
     assert_eq!(state.manual_hold("claude"), None);
     assert_eq!(state.manual_pick("claude"), None);
     state.set_manual_hold("claude", None);
@@ -172,79 +86,74 @@ fn manual_hold_round_trips_and_applies_only_while_active() {
 }
 
 #[test]
-fn identity_uuid_reads_oauth_account() {
-    let mut a = acct("x@e.com");
-    assert!(a.identity_uuid().is_none());
-    a.oauth_account = Some(serde_json::json!({ "accountUuid": "u-123" }));
-    assert_eq!(a.identity_uuid().as_deref(), Some("u-123"));
-}
-
-#[test]
 fn find_is_case_insensitive_by_email() {
     let mut s = State::default();
-    s.accounts.push(acct("Person@Example.com"));
-    assert!(s.find("person@example.com").is_some());
-    assert!(s.find("PERSON@EXAMPLE.COM").is_some());
-    assert!(s.find("other@example.com").is_none());
+    s.upsert_provider_account(C, acct("Person@Example.com"));
+    assert!(s.find_provider_account(C, "person@example.com").is_some());
+    assert!(s.find_provider_account(C, "PERSON@EXAMPLE.COM").is_some());
+    assert!(s.find_provider_account(C, "other@example.com").is_none());
 }
 
 #[test]
 fn find_mut_is_case_insensitive_by_email() {
     let mut s = State::default();
-    s.accounts.push(acct("work@e.com"));
-    assert!(s.find_mut("WORK@e.com").is_some());
-    assert!(s.find_mut("nope@e.com").is_none());
+    s.upsert_provider_account(C, acct("work@e.com"));
+    assert!(s.find_provider_account_mut(C, "WORK@e.com").is_some());
+    assert!(s.find_provider_account_mut(C, "nope@e.com").is_none());
 }
 
 #[test]
 fn remove_is_case_insensitive_by_email() {
     let mut s = State::default();
-    s.accounts.push(acct("dev@e.com"));
-    assert!(s.remove("DEV@e.com"));
-    assert!(s.accounts.is_empty());
-    assert!(!s.remove("dev@e.com"));
+    s.upsert_provider_account(C, acct("dev@e.com"));
+    assert!(s.remove_provider_account(C, "DEV@e.com"));
+    assert!(claude(&s).accounts.is_empty());
+    assert!(!s.remove_provider_account(C, "dev@e.com"));
 }
 
 #[test]
 fn upsert_replaces_existing_by_email() {
     let mut s = State::default();
-    s.accounts.push(acct("me@e.com"));
+    s.upsert_provider_account(C, acct("me@e.com"));
     let mut replacement = acct("ME@e.com");
     replacement.access_token = "rotated".to_string();
-    s.upsert(replacement);
-    assert_eq!(s.accounts.len(), 1);
-    assert_eq!(s.accounts[0].access_token, "rotated");
+    s.upsert_provider_account(C, replacement);
+    assert_eq!(claude(&s).accounts.len(), 1);
+    assert_eq!(claude(&s).accounts[0].access_token, "rotated");
 }
 
 #[test]
 fn upsert_appends_new_account() {
     let mut s = State::default();
-    s.accounts.push(acct("a@e.com"));
-    s.upsert(acct("b@e.com"));
-    assert_eq!(s.accounts.len(), 2);
-    assert!(s.find("b@e.com").is_some());
+    s.upsert_provider_account(C, acct("a@e.com"));
+    s.upsert_provider_account(C, acct("b@e.com"));
+    assert_eq!(claude(&s).accounts.len(), 2);
+    assert!(s.find_provider_account(C, "b@e.com").is_some());
 }
 
 #[test]
 fn resolve_exact_and_unique_prefix() {
     let mut s = State::default();
-    s.accounts.push(acct("dev@example.com"));
-    s.accounts.push(acct("personal@example.org"));
+    s.upsert_provider_account(C, acct("dev@example.com"));
+    s.upsert_provider_account(C, acct("personal@example.org"));
     // Exact (case-insensitive).
-    assert_eq!(s.resolve("DEV@example.com").unwrap(), "dev@example.com");
+    assert_eq!(
+        s.resolve_in(C, "DEV@example.com").unwrap(),
+        "dev@example.com"
+    );
     // Unique prefix.
-    assert_eq!(s.resolve("dev").unwrap(), "dev@example.com");
-    assert_eq!(s.resolve("pers").unwrap(), "personal@example.org");
+    assert_eq!(s.resolve_in(C, "dev").unwrap(), "dev@example.com");
+    assert_eq!(s.resolve_in(C, "pers").unwrap(), "personal@example.org");
 }
 
 #[test]
 fn resolve_ambiguous_and_missing_error() {
     let mut s = State::default();
-    s.accounts.push(acct("dev1@e.com"));
-    s.accounts.push(acct("dev2@e.com"));
-    assert!(s.resolve("dev").is_err()); // ambiguous
-    assert!(s.resolve("nobody").is_err()); // no match
-    assert!(s.resolve("").is_err()); // empty
+    s.upsert_provider_account(C, acct("dev1@e.com"));
+    s.upsert_provider_account(C, acct("dev2@e.com"));
+    assert!(s.resolve_in(C, "dev").is_err()); // ambiguous
+    assert!(s.resolve_in(C, "nobody").is_err()); // no match
+    assert!(s.resolve_in(C, "").is_err()); // empty
 }
 
 // ---------------------------------------------------------------------------
@@ -259,7 +168,7 @@ fn resolve_ambiguous_and_missing_error() {
 fn make_state_with(emails: &[&str]) -> State {
     let mut st = State::default();
     for e in emails {
-        st.accounts.push(acct(e));
+        st.upsert_provider_account(C, acct(e));
     }
     st
 }
@@ -273,7 +182,7 @@ fn save_state_safe_refuses_dropping_account_without_remove() {
     // Build a NEW state that only has one — WITHOUT calling remove(). This
     // simulates a stale/blank load about to wipe the config.
     let mut bad = State::default();
-    bad.accounts.push(acct("a@e.com"));
+    bad.upsert_provider_account(C, acct("a@e.com"));
     // pending_removals stays empty — save must refuse.
     let err = bad.save().expect_err("save must refuse silent drop");
     let msg = format!("{err:#}");
@@ -285,11 +194,7 @@ fn save_state_safe_refuses_dropping_account_without_remove() {
 
     // On-disk state.json is UNCHANGED (still has both accounts).
     let on_disk = State::load().unwrap();
-    let keys: Vec<String> = on_disk
-        .accounts
-        .iter()
-        .map(|a| a.key().to_string())
-        .collect();
+    let keys = claude_keys(&on_disk);
     assert!(keys.contains(&"a@e.com".to_string()));
     assert!(keys.contains(&"b@e.com".to_string()));
 }
@@ -303,7 +208,7 @@ fn save_state_safe_dumps_rejected_state_redacted_into_backups() {
     let _g = ScopedConfigDir::new();
     make_state_with(&["a@e.com", "b@e.com"]).save().unwrap();
     let mut bad = State::default();
-    bad.accounts.push(acct("a@e.com"));
+    bad.upsert_provider_account(C, acct("a@e.com"));
     let _ = bad.save().unwrap_err();
 
     let backups_dir = config_dir().unwrap().join("backups");
@@ -351,15 +256,14 @@ fn save_state_safe_allows_explicit_remove_via_remove_method() {
     make_state_with(&["a@e.com", "b@e.com"]).save().unwrap();
 
     let mut st = State::load().unwrap();
-    assert!(st.remove("b@e.com"), "remove reports success");
+    assert!(
+        st.remove_provider_account(C, "b@e.com"),
+        "remove reports success"
+    );
     st.save().expect("explicit remove is authorised");
 
     let on_disk = State::load().unwrap();
-    let keys: Vec<String> = on_disk
-        .accounts
-        .iter()
-        .map(|a| a.key().to_string())
-        .collect();
+    let keys = claude_keys(&on_disk);
     assert_eq!(keys, vec!["a@e.com".to_string()]);
 }
 
@@ -523,12 +427,17 @@ fn migrates_old_name_keyed_state() {
         "active": "Personal"
     });
     let s = State::from_value(&old);
-    assert_eq!(s.accounts.len(), 2);
-    assert_eq!(s.find("dev@example.com").unwrap().access_token, "a1");
+    assert_eq!(claude(&s).accounts.len(), 2);
+    assert_eq!(
+        s.find_provider_account(C, "dev@example.com")
+            .unwrap()
+            .access_token,
+        "a1"
+    );
     // email backfilled from oauth_account.emailAddress
-    assert!(s.find("personal@example.org").is_some());
+    assert!(s.find_provider_account(C, "personal@example.org").is_some());
     // active migrated from the legacy name to that account's email
-    assert_eq!(s.active.as_deref(), Some("personal@example.org"));
+    assert_eq!(s.active_key(C), Some("personal@example.org"));
 }
 
 // ---------------------------------------------------------------------------
@@ -556,8 +465,15 @@ fn reconciler_never_persists_silent_account_drop() {
     // `pending_removals` is NOT populated. This is exactly the shape the
     // v0.3.x code took before the shrink triggered a keychain purge.
     let mut buggy = State::load().unwrap();
-    buggy.accounts.retain(|a| a.key() != "b@e.com");
-    assert_eq!(buggy.accounts.len(), 2, "reconciler shrunk in-memory state");
+    buggy
+        .provider_accounts_mut(C)
+        .accounts
+        .retain(|a| a.key != "b@e.com");
+    assert_eq!(
+        claude(&buggy).accounts.len(),
+        2,
+        "reconciler shrunk in-memory state"
+    );
 
     // save_state_safe MUST refuse the write.
     let err = buggy
@@ -574,11 +490,7 @@ fn reconciler_never_persists_silent_account_drop() {
     // index would resolve is still present, so no downstream reconciler
     // could compute an "orphan" set and start purging.
     let on_disk = State::load().unwrap();
-    let keys: Vec<String> = on_disk
-        .accounts
-        .iter()
-        .map(|a| a.key().to_string())
-        .collect();
+    let keys = claude_keys(&on_disk);
     assert_eq!(keys.len(), 3, "all three accounts still on disk");
     for want in ["a@e.com", "b@e.com", "c@e.com"] {
         assert!(
@@ -605,7 +517,7 @@ fn accounts_dropped_by_reports_specific_emails_not_just_a_count() {
 
     let restore_target = make_state_with(&["dev@example.com"]);
     let dropped = accounts_dropped_by(&restore_target).unwrap();
-    assert_eq!(dropped, vec!["personal@example.org".to_string()]);
+    assert_eq!(dropped, vec!["claude:personal@example.org".to_string()]);
 }
 
 #[test]
@@ -645,11 +557,7 @@ fn save_state_restore_succeeds_when_only_adding_accounts() {
         .expect("restore that only adds accounts must succeed");
 
     let on_disk = State::load().unwrap();
-    let keys: Vec<String> = on_disk
-        .accounts
-        .iter()
-        .map(|a| a.key().to_string())
-        .collect();
+    let keys = claude_keys(&on_disk);
     assert_eq!(keys.len(), 2);
     assert!(keys.contains(&"a@e.com".to_string()));
     assert!(keys.contains(&"b@e.com".to_string()));
@@ -669,11 +577,7 @@ fn save_state_restore_authorizes_drops_that_a_plain_save_would_refuse() {
         .expect("save_state_restore must authorize the drop");
 
     let on_disk = State::load().unwrap();
-    let keys: Vec<String> = on_disk
-        .accounts
-        .iter()
-        .map(|a| a.key().to_string())
-        .collect();
+    let keys = claude_keys(&on_disk);
     assert_eq!(keys, vec!["a@e.com".to_string()]);
 }
 
@@ -786,19 +690,12 @@ fn provider_account(key: &str) -> ProviderAccount {
         refresh_token: format!("rt-{key}"),
         expires_at: 1_000,
         identity_email: Some(key.to_string()),
-        identity_uuid: None,
-        identity_display_name: None,
-        identity_native_blob: serde_json::Value::Null,
-        cached_usage: None,
-        notif_state: Default::default(),
-        needs_relogin: false,
-        no_subscription: false,
-        plan: None,
+        ..Default::default()
     }
 }
 
 #[test]
-fn v1_state_json_loads_and_upgrades_to_v2() {
+fn v1_state_json_loads_and_upgrades_to_v3() {
     // A real (well, hand-built but shape-accurate) v1 state.json: flat
     // `accounts` list, no `schema_version`, no `providers` map at all. This
     // is the exact fixture `STATE_SCHEMA_VERSION`'s doc comment promises
@@ -823,19 +720,75 @@ fn v1_state_json_loads_and_upgrades_to_v2() {
     });
     let s = State::from_value(&v1);
 
-    // Nothing lost: the Claude account, its tokens, its cached usage, and
-    // the policy bits all survive untouched.
+    // Nothing lost: the Claude account (adopted into `providers.claude`), its
+    // tokens, its cached usage, and the policy bits all survive untouched.
     assert_eq!(s.schema_version, STATE_SCHEMA_VERSION);
-    assert_eq!(s.accounts.len(), 1);
-    let acct = s.find("dev@example.com").unwrap();
+    assert_eq!(claude(&s).accounts.len(), 1);
+    let acct = s.find_provider_account(C, "dev@example.com").unwrap();
     assert_eq!(acct.access_token, "a1");
+    // Legacy millis expiry becomes seconds.
+    assert_eq!(acct.expires_at, 1_700_000_000);
     assert_eq!(acct.cached_usage.as_ref().unwrap().session_pct, Some(42.0));
-    assert_eq!(s.active.as_deref(), Some("dev@example.com"));
+    assert_eq!(s.active_key(C), Some("dev@example.com"));
     assert!(s.autoswap_disabled);
     assert_eq!(s.trigger_pct, Some(90.0));
-    // The new v2 bucket is simply empty — no non-Claude accounts existed to
-    // migrate.
-    assert!(s.providers.is_empty());
+    // Only the Claude slot exists — no other provider's accounts existed.
+    assert_eq!(s.providers.len(), 1);
+}
+
+#[test]
+fn v2_state_json_on_disk_is_rewritten_as_v3_by_the_next_save() {
+    // v2: Claude at the top level, every other provider under `providers`.
+    let _g = ScopedConfigDir::new();
+    let v2 = serde_json::json!({
+        "schema_version": 2,
+        "accounts": [{
+            "email": "dev@example.com",
+            "access_token": "a1",
+            "refresh_token": "r1",
+            "expires_at": 1_700_000_000_000i64,
+            "keychain_blob": "{}"
+        }],
+        "active": "dev@example.com",
+        "providers": { "codex": {
+            "active": "x@example.com",
+            "accounts": [ serde_json::to_value(provider_account("x@example.com")).unwrap() ]
+        }}
+    });
+    let path = config_dir().unwrap().join("state.json");
+    std::fs::write(&path, serde_json::to_vec(&v2).unwrap()).unwrap();
+
+    let st = State::load().unwrap();
+    assert_eq!(st.active_key(C), Some("dev@example.com"));
+    assert_eq!(st.active_key("codex"), Some("x@example.com"));
+    // The save guard counts the adopted legacy accounts as present, so an
+    // unchanged load-save goes through (and is not skipped as a no-op).
+    st.save().expect("migrating save is not refused");
+
+    let on_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(on_disk["schema_version"], STATE_SCHEMA_VERSION);
+    assert!(on_disk.get("accounts").is_none(), "{on_disk}");
+    assert!(on_disk.get("active").is_none(), "{on_disk}");
+    assert_eq!(
+        on_disk["providers"]["claude"]["accounts"][0]["key"],
+        "dev@example.com"
+    );
+    assert_eq!(on_disk["providers"]["claude"]["active"], "dev@example.com");
+    assert_eq!(
+        on_disk["providers"]["codex"]["accounts"][0]["key"],
+        "x@example.com"
+    );
+    // The pre-migration file is kept as a rolling backup.
+    let backups = config_dir().unwrap().join("backups");
+    assert_eq!(std::fs::read_dir(backups).unwrap().count(), 1);
+
+    // Reloading the v3 file gives the same accounts.
+    let reloaded = State::load().unwrap();
+    assert_eq!(claude_keys(&reloaded), vec!["dev@example.com".to_string()]);
+    assert!(reloaded
+        .find_provider_account("codex", "x@example.com")
+        .is_some());
 }
 
 #[test]
@@ -906,8 +859,9 @@ fn save_state_safe_refuses_dropping_provider_account_without_remove() {
         .unwrap()
         .accounts
         .clear();
-    let err = reloaded.save().unwrap_err();
-    assert!(format!("{err}").contains("provider account"));
+    let err = format!("{:#}", reloaded.save().unwrap_err());
+    assert!(err.contains("REFUSED save_state"), "{err}");
+    assert!(err.contains("codex:a@example.com"), "{err}");
 
     // On-disk state is unchanged.
     let still_there = State::load().unwrap();
@@ -958,11 +912,11 @@ fn from_value_dedups_duplicate_emails_keeping_the_newer_grant() {
     });
     let s = State::from_value(&v);
     assert_eq!(
-        s.accounts.len(),
+        claude(&s).accounts.len(),
         1,
         "the duplicate must be dropped, not kept"
     );
-    let acct = s.find("dup@example.com").unwrap();
+    let acct = s.find_provider_account(C, "dup@example.com").unwrap();
     assert_eq!(acct.access_token, "new-at");
     assert_eq!(acct.expires_at, 2_000);
 }
@@ -990,8 +944,8 @@ fn from_value_dedup_is_case_insensitive_and_order_independent() {
         ],
     });
     let s = State::from_value(&v);
-    assert_eq!(s.accounts.len(), 1);
-    let acct = s.find("dup@example.com").unwrap();
+    assert_eq!(claude(&s).accounts.len(), 1);
+    let acct = s.find_provider_account(C, "dup@example.com").unwrap();
     assert_eq!(acct.access_token, "new-at");
 }
 
@@ -1017,9 +971,9 @@ fn from_value_keeps_distinct_accounts_untouched() {
         ],
     });
     let s = State::from_value(&v);
-    assert_eq!(s.accounts.len(), 2);
-    assert!(s.find("a@example.com").is_some());
-    assert!(s.find("b@example.com").is_some());
+    assert_eq!(claude(&s).accounts.len(), 2);
+    assert!(s.find_provider_account(C, "a@example.com").is_some());
+    assert!(s.find_provider_account(C, "b@example.com").is_some());
 }
 
 // --- mutation-gap tests: load/from_value edges, dump/stash uniquifying, ----
@@ -1089,8 +1043,16 @@ fn from_value_treats_null_oauth_account_as_absent_and_keeps_object() {
         ],
     });
     let s = State::from_value(&v);
-    assert!(s.find("n@e.com").unwrap().oauth_account.is_none());
-    assert!(s.find("o@e.com").unwrap().oauth_account.is_some());
+    assert!(s
+        .find_provider_account(C, "n@e.com")
+        .unwrap()
+        .identity_native_blob["oauthAccount"]
+        .is_null());
+    assert!(s
+        .find_provider_account(C, "o@e.com")
+        .unwrap()
+        .identity_native_blob["oauthAccount"]
+        .is_object());
 }
 
 #[test]
@@ -1103,9 +1065,12 @@ fn from_value_dedup_on_equal_expiry_keeps_the_first_entry() {
         ],
     });
     let s = State::from_value(&v);
-    assert_eq!(s.accounts.len(), 1);
+    assert_eq!(claude(&s).accounts.len(), 1);
     // A tie is not "newer": the entry already kept stays.
-    assert_eq!(s.find("d@e.com").unwrap().access_token, "first");
+    assert_eq!(
+        s.find_provider_account(C, "d@e.com").unwrap().access_token,
+        "first"
+    );
 }
 
 /// Names of files in `dir`, sorted.
@@ -1134,7 +1099,7 @@ fn rejected_dumps_in_the_same_second_get_unique_names_and_never_overwrite() {
     let before = file_names(&backups);
 
     let mut bad = State::default();
-    bad.accounts.push(acct("a@e.com"));
+    bad.upsert_provider_account(C, acct("a@e.com"));
     bad.save().unwrap_err();
 
     let after = file_names(&backups);
@@ -1328,7 +1293,7 @@ fn claude_cached_usage_without_reported_field_still_loads() {
     });
     let s = State::from_value(&old);
     let cu = s
-        .find("dev@example.com")
+        .find_provider_account(C, "dev@example.com")
         .unwrap()
         .cached_usage
         .clone()
@@ -1390,66 +1355,16 @@ fn reported_usage_round_trips_through_state() {
         ..Default::default()
     });
     let mut s = State::default();
-    s.upsert(a);
+    s.upsert_provider_account(C, a);
     let v = serde_json::to_value(&s).unwrap();
     let reloaded = State::from_value(&v);
     let cu = reloaded
-        .find("dev@example.com")
+        .find_provider_account(C, "dev@example.com")
         .unwrap()
         .cached_usage
         .clone()
         .unwrap();
     assert_eq!(cu.reported, reported);
-}
-
-#[test]
-fn adopt_login_takes_the_new_credential_and_keeps_the_rest() {
-    let mut a = acct("dev@example.com");
-    a.needs_relogin = true;
-    let mut v: serde_json::Value = serde_json::from_str(&a.keychain_blob).unwrap();
-    v["claudeAiOauth"]["clientId"] = "kept".into();
-    v["claudeAiOauth"]["subscriptionType"] = "max".into();
-    a.keychain_blob = v.to_string();
-
-    let fresh = Account::from_keychain_blob(
-        &serde_json::json!({ "claudeAiOauth": {
-            "accessToken": "new-at", "refreshToken": "new-rt", "expiresAt": 5,
-            "refreshTokenExpiresAt": 99, "subscriptionType": null,
-        }})
-        .to_string(),
-    )
-    .unwrap();
-    a.adopt_login(&fresh);
-
-    assert_eq!(
-        (a.access_token.as_str(), a.refresh_token.as_str()),
-        ("new-at", "new-rt")
-    );
-    assert_eq!(a.expires_at, 5, "a new login wins even if older-dated");
-    assert!(!a.needs_relogin);
-    assert_eq!(a.refresh_token_expires_at(), Some(99));
-    let o: serde_json::Value = serde_json::from_str(&a.keychain_blob).unwrap();
-    assert_eq!(o["claudeAiOauth"]["clientId"], "kept");
-    assert_eq!(
-        o["claudeAiOauth"]["subscriptionType"], "max",
-        "null never erases"
-    );
-    assert_eq!(o["claudeAiOauth"]["accessToken"], "new-at");
-}
-
-#[test]
-fn adopt_login_drops_an_expiry_the_new_login_does_not_state() {
-    let mut a = acct("dev@example.com");
-    a.set_refresh_token_expires_at(42);
-    let fresh = Account::from_keychain_blob(
-        &serde_json::json!({ "claudeAiOauth": {
-            "accessToken": "n", "refreshToken": "r", "expiresAt": 5,
-        }})
-        .to_string(),
-    )
-    .unwrap();
-    a.adopt_login(&fresh);
-    assert_eq!(a.refresh_token_expires_at(), None);
 }
 
 // ---------------------------------------------------------------------------
@@ -1571,9 +1486,11 @@ fn redact_state_for_dump_leaks_no_token_material_for_claude_or_providers() {
     // the dump, so check for raw distinctive substrings (and the key names
     // that would only appear if a blob were dumped verbatim).
     let mut st = State::default();
-    let mut a = Account::from_keychain_blob(&blob("LEAKACC-claude", "LEAKREF-claude", 1)).unwrap();
-    a.email = Some("c@e.com".into());
-    st.accounts.push(a);
+    let mut a = acct("c@e.com");
+    a.secret_blob = mock_claude_blob("LEAKACC-claude", "LEAKREF-claude", 1);
+    a.access_token = "LEAKACC-claude".into();
+    a.refresh_token = "LEAKREF-claude".into();
+    st.upsert_provider_account(C, a);
     let mut pa = provider_account("p@e.com");
     pa.access_token = "LEAKACC-prov".into();
     pa.refresh_token = "LEAKREF-prov".into();
@@ -1596,23 +1513,6 @@ fn redact_state_for_dump_leaks_no_token_material_for_claude_or_providers() {
         "access_token\\\"",
     ] {
         assert!(!dump.contains(needle), "{needle} leaked in dump: {dump}");
-    }
-}
-
-#[test]
-fn adopt_login_on_non_object_blob_does_not_panic() {
-    for blob in ["[]", "\"x\"", "7", "true"] {
-        let mut a = acct("dev@example.com");
-        a.keychain_blob = blob.to_string();
-        let fresh = Account::from_keychain_blob(
-            &serde_json::json!({ "claudeAiOauth": {
-                "accessToken": "new-at", "refreshToken": "new-rt", "expiresAt": 5 }})
-            .to_string(),
-        )
-        .unwrap();
-        a.adopt_login(&fresh);
-        let o: serde_json::Value = serde_json::from_str(&a.keychain_blob).unwrap();
-        assert_eq!(o["claudeAiOauth"]["accessToken"], "new-at", "blob {blob}");
     }
 }
 
@@ -1704,26 +1604,29 @@ fn tokenless_claude_entry_survives_saves_and_is_guarded() {
     // Loading keeps the tokenless entry raw; an ordinary save neither drops
     // it nor is refused.
     let mut st = State::load().unwrap();
-    assert_eq!(st.accounts.len(), 1);
-    assert_eq!(st.unparsed_accounts.len(), 1);
+    assert_eq!(claude(&st).accounts.len(), 1);
+    assert_eq!(claude(&st).unparsed_accounts.len(), 1);
     st.trigger_pct = Some(90.0);
     st.save()
         .expect("save with a preserved tokenless entry succeeds");
     let on_disk: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(on_disk["unparsed_accounts"][0]["email"], "half@e.com");
+    assert_eq!(
+        on_disk["providers"]["claude"]["unparsed_accounts"][0]["email"],
+        "half@e.com"
+    );
 
     // A blank in-memory state that would erase it is refused.
     let mut bad = State::default();
-    bad.accounts.push(acct("a@e.com"));
+    bad.upsert_provider_account(C, acct("a@e.com"));
     let msg = format!("{:#}", bad.save().unwrap_err());
     assert!(msg.contains("half@e.com"), "{msg}");
 
     // An explicit remove() authorises dropping it.
     let mut st = State::load().unwrap();
-    assert!(st.remove("half@e.com"));
+    assert!(st.remove_provider_account(C, "half@e.com"));
     st.save().unwrap();
-    assert!(State::load().unwrap().unparsed_accounts.is_empty());
+    assert!(claude(&State::load().unwrap()).unparsed_accounts.is_empty());
 }
 
 #[test]
@@ -1731,16 +1634,16 @@ fn tokenless_claude_entry_is_superseded_by_a_capture() {
     let _g = ScopedConfigDir::new();
     let raw = serde_json::json!({ "accounts": [ { "email": "half@e.com" } ] });
     let st = State::from_value(&raw);
-    assert_eq!(st.unparsed_accounts.len(), 1);
+    assert_eq!(claude(&st).unparsed_accounts.len(), 1);
     let mut st = st;
-    st.upsert(acct("half@e.com"));
-    assert!(st.unparsed_accounts.is_empty());
+    st.upsert_provider_account(C, acct("half@e.com"));
+    assert!(claude(&st).unparsed_accounts.is_empty());
     // A repaired raw entry loads as a real account.
     let repaired = serde_json::json!({ "unparsed_accounts": [
         { "email": "r@e.com", "access_token": "x", "refresh_token": "y" } ] });
     let st = State::from_value(&repaired);
-    assert_eq!(st.accounts.len(), 1);
-    assert!(st.unparsed_accounts.is_empty());
+    assert_eq!(claude(&st).accounts.len(), 1);
+    assert!(claude(&st).unparsed_accounts.is_empty());
 }
 
 #[test]
@@ -1755,7 +1658,7 @@ fn routine_saves_do_not_rotate_the_backup_history() {
     let mut st = make_state_with(&["a@e.com"]);
     st.save().unwrap();
     // A membership change is always backed up.
-    st.accounts.push(acct("b@e.com"));
+    st.upsert_provider_account(C, acct("b@e.com"));
     st.save().unwrap();
     assert_eq!(count(), 1);
     // An identical save is a no-op: no rewrite, no backup.
@@ -1782,8 +1685,6 @@ fn routine_saves_do_not_rotate_the_backup_history() {
     st.save().unwrap();
     assert_eq!(count(), 2);
 }
-
-use crate::test_support::mock_claude_blob;
 
 #[test]
 fn manual_holds_migrate_to_the_v2_pick_tier() {
@@ -1822,15 +1723,4 @@ fn legacy_classic_setting_is_ignored_on_load() {
         .unwrap()
         .get("autoswap_engine")
         .is_none());
-}
-
-#[test]
-fn failed_live_write_leaves_a_marker_and_the_poll_republishes_it() {
-    let _cfg = crate::store::ScopedConfigDir::new();
-    // Marker bookkeeping on the account itself; the write path is covered by
-    // the CAS test above.
-    let mut a = Account::from_keychain_blob(&mock_claude_blob("n-at", "n-rt", 5)).unwrap();
-    a.live_write_pending = Some("x".into());
-    a.adopt_login(&Account::from_keychain_blob(&mock_claude_blob("m-at", "m-rt", 6)).unwrap());
-    assert_eq!(a.live_write_pending, None);
 }
