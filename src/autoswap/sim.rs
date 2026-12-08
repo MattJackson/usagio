@@ -263,13 +263,15 @@ impl World {
             }
         }
         // Blocked time: the active account truly blocked while another has room.
+        // Room is what the policy counts as room: below `BLOCKED_PCT` (a true
+        // 99.x reads 99, which is used up and never a target).
         let act = &self.accts[self.idx(&self.active)];
         let act_blocked =
             (act.w >= 100.0 || (act.has_session && act.s >= 100.0)) && act.credits.is_none();
         let other_room = self.accts.iter().any(|a| {
             !a.key.eq_ignore_ascii_case(&self.active)
-                && a.w < 100.0
-                && !(a.has_session && a.s >= 100.0)
+                && a.w < policy::BLOCKED_PCT
+                && !(a.has_session && a.s >= policy::BLOCKED_PCT)
         });
         if act_blocked && other_room && !self.asleep(t) {
             self.trace.blocked_secs += STEP_S;
@@ -369,8 +371,7 @@ impl World {
                     true
                 } else {
                     let max = c.s.unwrap_or(0.0).max(c.w);
-                    let floor =
-                        crate::poll::claude::v2_active_floor_secs(Some(max), trigger, 180) as i64;
+                    let floor = crate::poll::v2_active_floor_secs(Some(max), trigger, 180) as i64;
                     let backoff = self
                         .last_active_attempt
                         .is_some_and(|(t, failed)| failed && now_ts - t < self.cur as i64);
@@ -508,7 +509,7 @@ impl World {
         let mask = &self.sc.mask_429;
         let active_key = self.active.clone();
         let mut fetch_log = Vec::new();
-        let (d, _log) = {
+        let (d, log) = {
             let mut read = |key: &str, is_active: bool| -> ReadResult {
                 let i = accts
                     .iter()
@@ -549,7 +550,16 @@ impl World {
             };
             decide_with_reads(&mut snap, &mut self.budget, &mut read)
         };
-        for f in fetch_log {
+        // Tag the verification reads the budget let past the per-minute cap
+        // (the log lists every read made, in order, plus the deferred ones).
+        let mut urgent = log
+            .iter()
+            .filter(|r| !r.outcome.starts_with("defer:"))
+            .map(|r| r.urgent);
+        for mut f in fetch_log {
+            if urgent.next() == Some(true) {
+                f.3 = "urgent_verify";
+            }
             if f.2 == "429" {
                 self.budget.note_429(now_ts);
             }
@@ -616,21 +626,34 @@ impl World {
     }
 
     fn check_budget(&mut self, now: DateTime<Utc>) {
-        let counted: Vec<&(DateTime<Utc>, String, String, &str)> = self
-            .trace
-            .fetches
-            .iter()
-            .filter(|f| f.3 != "poll" && (now - f.0).num_seconds() < 60)
-            .collect();
-        if counted.len() > policy::PROVIDER_REQ_PER_MIN && self.trace.budget_overrun.is_none() {
-            self.trace.budget_overrun =
-                Some(format!("{} requests in 60 s at {now}", counted.len()));
+        // Per minute: every request this cycle that the cap applies to (all
+        // but urgent verification reads, §5.7) found fewer than the cap of
+        // usage requests in the 60 s before it.
+        let fetches = &self.trace.fetches;
+        let mut overrun = None;
+        for (j, f) in fetches.iter().enumerate() {
+            if f.0 != now || !matches!(f.3, "active" | "verify") {
+                continue;
+            }
+            let before = fetches[..j]
+                .iter()
+                .filter(|p| p.3 != "poll" && (now - p.0).num_seconds() < 60)
+                .count();
+            if before >= policy::PROVIDER_REQ_PER_MIN {
+                overrun = Some(format!("{} requests in 60 s at {now}", before + 1));
+                break;
+            }
+        }
+        if overrun.is_some() && self.trace.budget_overrun.is_none() {
+            self.trace.budget_overrun = overrun;
         }
         let hour = self
             .trace
             .fetches
             .iter()
-            .filter(|f| f.3 == "verify" && (now - f.0).num_seconds() < 3600)
+            .filter(|f| {
+                matches!(f.3, "verify" | "urgent_verify") && (now - f.0).num_seconds() < 3600
+            })
             .count();
         if hour > policy::VERIFY_PER_HOUR && self.trace.budget_overrun.is_none() {
             self.trace.budget_overrun =
@@ -1333,7 +1356,7 @@ fn s10_manual_picks_at_79_96_100() {
         .unwrap()
         .1;
     assert!(out.t >= real95);
-    // 96: holds to a Real 99.5.
+    // 96: holds to a Real 99.
     let tr = manual_pick_at(96.0);
     let out = tr
         .switches
@@ -1441,7 +1464,7 @@ fn s13_skipped_integer_values_98_to_100() {
             tr.blocked_minutes()
         );
         for s in tr.switches.iter().filter(|s| s.kind == Kind::Serve) {
-            assert!(s.source.blocked, "no Serve before lb ≥ 99.5");
+            assert!(s.source.blocked, "no Serve before lb ≥ 99");
         }
     }
 }

@@ -1,6 +1,8 @@
 use super::*;
 use crate::menubar::poller::{shared_swap_guard, ENGINE_DISPLAY_ONLY};
-use crate::menubar::test_support::{codex_state_acct, restore_test_acct, POLL_LOCK, REFRESH_LOCK};
+use crate::menubar::test_support::{
+    codex_state_acct, push_claude, restore_test_acct, POLL_LOCK, REFRESH_LOCK,
+};
 use crate::providers::CLAUDE_SLUG;
 use crate::state_ops::with_state_lock;
 use crate::store::State;
@@ -174,7 +176,8 @@ fn reset_claim_requires_confirmation_and_never_claims_codex() {
                     on_yes();
                 }
             },
-            move |key, grant| {
+            move |slug, key, grant| {
+                assert_eq!(slug, provider);
                 assert_eq!(key, "gift@example.com");
                 assert_eq!(grant.as_deref(), Some("g1"));
                 c.store(true, Ordering::SeqCst);
@@ -269,7 +272,7 @@ fn claim_spends_the_grant_that_was_clicked_not_the_first_ready_one() {
         &grants,
         Some("launch-2610-fable"),
         |_, on_yes| on_yes(),
-        move |_, grant| *c.lock().unwrap() = grant,
+        move |_, _, grant| *c.lock().unwrap() = grant,
     );
     assert_eq!(
         claimed.lock().unwrap().as_deref(),
@@ -384,8 +387,8 @@ fn accounts_needing_relogin_lists_claude_and_provider_accounts_sorted() {
     let mut st = State::default();
     let mut z = restore_test_acct("z@x.com");
     z.needs_relogin = true;
-    st.accounts.push(z);
-    st.accounts.push(restore_test_acct("fine@x.com"));
+    push_claude(&mut st, z);
+    push_claude(&mut st, restore_test_acct("fine@x.com"));
     let mut c = codex_state_acct("c@x.com");
     c.needs_relogin = true;
     st.upsert_provider_account("codex", c);
@@ -553,6 +556,10 @@ fn switch_gen(slug: &str) -> u64 {
 fn optimize_now_click_runs_on_a_worker_and_bumps_the_switch_generation() {
     let _l = POLL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = crate::store::ScopedConfigDir::new();
+    // Optimize runs per switchable provider that has accounts.
+    let mut st = State::default();
+    push_claude(&mut st, restore_test_acct("a@x.com"));
+    st.save().unwrap();
     let before = switch_gen(CLAUDE_SLUG);
     handle_click("autoswap:now");
     assert_eq!(

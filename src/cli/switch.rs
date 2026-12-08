@@ -2,21 +2,15 @@
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::picking::auto_pick_for;
+use crate::providers;
 use crate::providers::require;
-use crate::providers::{Provider, CLAUDE_SLUG};
-use crate::rows::provider_rows;
-use crate::selectors::{
-    ambiguous_provider_selector, provider_selector_matches, resolve_provider_selector, select_email,
-};
+use crate::providers::Provider;
+use crate::selectors::{ambiguous_provider_selector, provider_selector_matches, select_account};
 use crate::store::State;
-use crate::switching::claude::switch_to;
 use crate::switching::provider::{
     provider_by_slug, provider_supports_swap, queued_provider_switch, switch_provider_expecting,
     switch_to_provider_account, try_provider_switch_pending,
 };
-use crate::watch::cadence::TRIGGER_PCT;
-use crate::{providers, store};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Launch {
@@ -30,16 +24,9 @@ pub(crate) enum Launch {
 
 pub(crate) fn cmd_switch(selector: Option<&str>, launch: Option<Launch>) -> Result<()> {
     let state = State::load()?;
-    if state.accounts.is_empty() && state.providers.values().all(|p| p.accounts.is_empty()) {
+    if state.providers.values().all(|p| p.accounts.is_empty()) {
         bail!("no accounts yet; capture one with: usagio capture");
     }
-
-    // Explicit selector: try Claude's accounts first (unchanged v1 behavior,
-    // including `start`/`continue` launching `claude` afterward). If it
-    // doesn't resolve there, fall back to a provider-owned account slot
-    // (state v2's `State::providers`) — this is the CLI half of routing a
-    // switch by provider slug instead of assuming Claude, matching
-    // `menubar.rs::handle_switch`.
     // An explicit pick under the trigger stays until the trigger (no
     // proactive flip-back), then auto-swaps as usual. A pick already at/over
     // the trigger holds until it's exhausted (see `State::manual_holds`).
@@ -47,63 +34,33 @@ pub(crate) fn cmd_switch(selector: Option<&str>, launch: Option<Launch>) -> Resu
         if let Some((slug, account)) = sel.split_once(':') {
             let slug = slug.to_ascii_lowercase();
             provider_by_slug(&slug)?;
-            if slug == CLAUDE_SLUG {
-                let email = select_email(&state, (!account.is_empty()).then_some(account))?;
-                return finish_claude_switch(&email, launch, !account.is_empty());
-            }
-            let key = if account.is_empty() {
-                let trigger = state.trigger_pct.unwrap_or(TRIGGER_PCT);
-                auto_pick_for(&state, &provider_rows(&state, &slug), trigger, trigger)?
-            } else {
-                resolve_provider_selector(&state, sel)
-                    .map(|(_, key)| key)
-                    .ok_or_else(|| anyhow!("no unique {slug} account matches '{account}'"))?
-            };
+            let key = select_account(&state, &slug, (!account.is_empty()).then_some(account))?;
             return finish_provider_switch(&slug, &key, launch, !account.is_empty());
         }
-        let claude = (!state.accounts.is_empty()).then(|| state.resolve(sel));
-        if let Some(Ok(email)) = &claude {
-            return finish_claude_switch(email, launch, true);
-        }
-        // An ambiguous Claude prefix is an error, never a reason to switch a
-        // different provider's account (same rule as `rm`).
-        if let Some(Err(e)) = &claude {
-            if store::is_ambiguous_selector(e) {
-                return claude.unwrap().map(|_| ());
+        let mut matches = provider_selector_matches(&state, sel);
+        return match matches.len() {
+            0 => bail!("no account matches '{sel}'"),
+            1 => {
+                let (slug, key) = matches.remove(0);
+                finish_provider_switch(&slug, &key, launch, true)
             }
-        }
-        if let Some((slug, key)) = resolve_provider_selector(&state, sel) {
-            return finish_provider_switch(&slug, &key, launch, true);
-        }
-        let other = provider_selector_matches(&state, sel);
-        if other.len() > 1 {
-            bail!(ambiguous_provider_selector(sel, &other));
-        }
-        // Surface Claude's own error rather than a bare miss.
-        if let Some(Err(e)) = claude {
-            return Err(e);
-        }
-        bail!("no account matches '{sel}'");
+            _ => bail!(ambiguous_provider_selector(sel, &matches)),
+        };
     }
-
-    // No selector: unchanged v1 auto-pick behavior, Claude-only.
-    if state.accounts.is_empty() {
-        let available: Vec<_> = state
-            .providers
-            .iter()
-            .filter(|(slug, accounts)| {
-                !accounts.accounts.is_empty() && provider_supports_swap(slug)
-            })
-            .collect();
-        if let [(slug, _)] = available.as_slice() {
-            let trigger = state.trigger_pct.unwrap_or(TRIGGER_PCT);
-            let key = auto_pick_for(&state, &provider_rows(&state, slug), trigger, trigger)?;
-            return finish_provider_switch(slug, &key, launch, false);
-        }
-        bail!("choose a provider account, for example codex:email@example.com");
-    }
-    let email = select_email(&state, None)?;
-    finish_claude_switch(&email, launch, false)
+    // No selector: auto-pick within the first registered switchable provider
+    // that has captured accounts (`provider:` picks another).
+    let slug = providers::all()
+        .iter()
+        .map(|p| p.provider_id())
+        .find(|slug| {
+            provider_supports_swap(slug)
+                && state
+                    .provider_accounts(slug)
+                    .is_some_and(|pa| !pa.accounts.is_empty())
+        })
+        .ok_or_else(|| anyhow!("no switchable accounts; capture one with: usagio capture"))?;
+    let key = select_account(&state, slug, None)?;
+    finish_provider_switch(slug, &key, launch, false)
 }
 
 fn finish_provider_switch(slug: &str, key: &str, launch: Option<Launch>, hold: bool) -> Result<()> {
@@ -123,6 +80,11 @@ fn finish_provider_switch(slug: &str, key: &str, launch: Option<Launch>, hold: b
         ensure_switch_landed(slug, key, &label)?;
     }
     println!("Active login is now {label} ({slug}).");
+    println!(
+        "New {} sessions will use it. Already-running sessions keep their current \
+         account until they're restarted.",
+        provider.display_name()
+    );
     launch_selected_client(provider, launch)
 }
 
@@ -172,18 +134,6 @@ fn launch_selected_client(provider: &dyn Provider, launch: Option<Launch>) -> Re
         std::process::exit(status.code().unwrap_or(1));
     }
     Ok(())
-}
-
-/// Shared tail of `cmd_switch` for a resolved Claude email: perform the
-/// switch, print the confirmation, and optionally launch `claude`.
-fn finish_claude_switch(email: &str, launch: Option<Launch>, hold: bool) -> Result<()> {
-    let label = switch_to(email, hold)?;
-
-    println!("Active login is now {label}.");
-    println!("New `claude` sessions will use it. Already-running sessions keep their");
-    println!("current account until they're restarted.");
-
-    launch_selected_client(provider_by_slug(CLAUDE_SLUG)?, launch)
 }
 
 #[cfg(test)]

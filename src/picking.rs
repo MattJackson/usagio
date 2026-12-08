@@ -5,9 +5,9 @@ use chrono::{DateTime, Utc};
 
 use crate::autoswap;
 use crate::display::humanize_until;
-use crate::rows::{row_from_account, row_to_account_usage, Row};
+use crate::rows::{provider_rows, row_to_account_usage, Row};
 use crate::store::State;
-use crate::switching::claude::switch_to;
+use crate::switching::provider::switch_to_provider_account;
 use crate::watch::cadence::TRIGGER_PCT;
 
 /// Use the shared display priority; active status never changes account order.
@@ -32,19 +32,19 @@ pub(crate) fn menu_order(
 
 /// Switch to the account auto-pick considers best right now (the one with room
 /// whose weekly window resets soonest, so its quota is used before it resets).
-/// Uses cached usage only — no network. Returns `Some(email)` if it switched,
+/// Uses cached usage only — no network. Returns `Some(key)` if it switched `slug`,
 /// or `None` if the active account is already the best choice. Used by the
 /// menu bar's "Now" item.
-pub(crate) fn optimize_now() -> Result<Option<String>> {
+pub(crate) fn optimize_now(slug: &str) -> Result<Option<String>> {
     let state = State::load()?;
-    let active = state.active.clone();
-    let rows: Vec<Row> = state.accounts.iter().map(row_from_account).collect();
+    let active = state.active_key(slug).map(String::from);
+    let rows: Vec<Row> = provider_rows(&state, slug);
     let trigger = state.trigger_pct.unwrap_or(TRIGGER_PCT);
     let best = auto_pick_for(&state, &rows, trigger, trigger)?;
     if active.as_deref() == Some(best.as_str()) {
         return Ok(None);
     }
-    switch_to(&best, false)?;
+    switch_to_provider_account(slug, &best, false)?;
     Ok(Some(best))
 }
 

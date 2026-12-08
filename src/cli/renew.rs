@@ -3,7 +3,6 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::DateTime;
 
-use crate::providers::CLAUDE_SLUG;
 use crate::selectors::resolve_provider_selector;
 use crate::store::State;
 use crate::switching::provider::provider_by_slug;
@@ -22,7 +21,7 @@ fn strip_renew_qualifier(slug: &mut String, selector: Option<String>) -> Option<
     }
 }
 
-/// Resolve a non-Claude renew selector (full key or unique prefix) up front, so
+/// Resolve a renew selector (full key or unique prefix) up front, so
 /// a prefix is never passed through as the expected account.
 fn resolve_provider_renew_key(state: &State, slug: &str, sel: &str) -> Result<String> {
     resolve_provider_selector(state, &format!("{slug}:{sel}"))
@@ -36,7 +35,12 @@ fn resolve_provider_renew_key(state: &State, slug: &str, sel: &str) -> Result<St
 /// login…" / "Sign in to a new account…"; see `crate::login`).
 pub(crate) fn cmd_renew(args: &[String]) -> Result<()> {
     const USAGE: &str = "usage: usagio login|renew [<email>] [--provider <slug>]";
-    let mut slug = CLAUDE_SLUG.to_string();
+    // Default: the first registered provider with a browser sign-in.
+    let mut slug = crate::providers::all()
+        .iter()
+        .find(|p| p.login_flow().is_some())
+        .map(|p| p.provider_id().to_string())
+        .context("no provider in this build supports browser sign-in")?;
     let mut selector: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -49,7 +53,6 @@ pub(crate) fn cmd_renew(args: &[String]) -> Result<()> {
     let provider = provider_by_slug(&slug)?;
     let state = State::load()?;
     let target = match selector {
-        Some(sel) if slug == CLAUDE_SLUG => login::Target::Renew(state.resolve(&sel)?),
         Some(sel) => login::Target::Renew(resolve_provider_renew_key(&state, &slug, &sel)?),
         // The browser keeps its own session; this store key is never shown
         // in a window, it just marks the account as browser-added.

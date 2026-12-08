@@ -1,11 +1,11 @@
 //! Persistent, owner-only token store for all captured accounts.
 //!
-//! Accounts are keyed by their Claude account **email** — the stable identity
-//! Claude Code itself uses. Each account keeps the *exact* keychain blob
-//! captured from a real `claude` login (`{"claudeAiOauth":{...}}`), so writing
-//! it back on a switch always produces a login Claude Code accepts. The
-//! access/refresh tokens are also mirrored as plain fields for API calls, and
-//! patched back into the blob whenever we refresh.
+//! Every provider's accounts live in `State::providers[slug]`, keyed by the
+//! provider's own account identifier. Each account keeps the *exact*
+//! credential blob captured from the vendor CLI's login, so writing it back on
+//! a switch always produces a login the vendor CLI accepts. The access/refresh
+//! tokens are also mirrored as plain fields for API calls, and patched back
+//! into the blob (by the provider's `TokenLifecycle`) whenever we refresh.
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -76,10 +76,6 @@ pub(crate) struct CachedUsage {
     pub(crate) session_reset: Option<String>,
     #[serde(default)]
     pub(crate) weekly_reset: Option<String>,
-    #[serde(default)]
-    pub(crate) opus_pct: Option<f64>,
-    #[serde(default)]
-    pub(crate) opus_reset: Option<String>,
     /// Unix epoch seconds when this snapshot was fetched.
     pub(crate) fetched_at: i64,
     /// Credits / breakdown / scoped limits the provider reported with this
@@ -92,265 +88,24 @@ pub(crate) struct CachedUsage {
     pub(crate) reported: crate::providers::trait_def::ReportedUsage,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Account {
-    /// The account's email — the identity key. Always set for a captured
-    /// account; `None` only transiently while building one from a keychain blob
-    /// before its email is resolved.
-    #[serde(default)]
-    pub(crate) email: Option<String>,
-    pub(crate) access_token: String,
-    pub(crate) refresh_token: String,
-    /// Unix epoch millis when the access token expires.
-    pub(crate) expires_at: i64,
-    /// The verbatim keychain value: `{"claudeAiOauth":{...}}`.
-    pub(crate) keychain_blob: String,
-    /// The `oauthAccount` object from `~/.claude.json` at capture time. This is
-    /// the identity Claude Code actually uses for the active account, so a switch
-    /// must restore it alongside the keychain token.
-    #[serde(default)]
-    pub(crate) oauth_account: Option<serde_json::Value>,
-    /// The `userID` from `~/.claude.json` at capture time.
-    #[serde(default)]
-    pub(crate) user_id: Option<String>,
-    /// Last usage snapshot; populated only by the scheduler poll.
-    #[serde(default)]
-    pub(crate) cached_usage: Option<CachedUsage>,
-    /// Per-account notification bookkeeping (crossings we've already fired,
-    /// pace-fired-this-window bit). Persisted alongside the account so a
-    /// menu-bar restart doesn't re-fire the same "70% crossed" notification.
-    #[serde(default)]
-    pub(crate) notif_state: crate::notifications::NotifState,
-    /// True after the OAuth token endpoint has rejected this account's
-    /// refresh token as invalid_grant. Anthropic single-uses refresh tokens
-    /// and rotates on every refresh, so any stale grant (most commonly one
-    /// the real `claude` CLI rotated behind our back while we weren't
-    /// running) is permanently dead for its family — no retry recovers it.
-    /// When set: menu shows a re-login row, auto-swap skips the account,
-    /// switching to it launches `claude /login` instead of failing silently.
-    /// Cleared on any successful refresh or fresh capture.
-    #[serde(default)]
-    pub(crate) needs_relogin: bool,
-    /// Fingerprint of the refresh token whose renewal could not be written to
-    /// the live slot (`persist_claude_login`). While it matches the stored
-    /// refresh token the active-account CAS rewrites the slot instead of
-    /// adopting it; anything else is adopted as before.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) live_write_pending: Option<String>,
-    /// True while the account's Claude subscription has lapsed (the usage
-    /// endpoint answers 403/429 and the profile shows a free/canceled org).
-    /// When set: the poller stops calling the usage endpoint for it (those
-    /// calls only burn the request budget and come back 429) and instead
-    /// re-checks the profile on a slow cadence, clearing the flag the moment
-    /// a plan is back; the menu and `usagio list` show "no subscription";
-    /// auto-swap skips it.
-    #[serde(default)]
-    pub(crate) no_subscription: bool,
-    /// Last plan label the provider reported ("Max 20x", "Pro", …); falls
-    /// back to the captured `oauth_account` when never checked.
-    #[serde(default)]
-    pub(crate) plan: Option<String>,
-    /// Earliest unix second for the next background Claude profile request.
-    /// Persisted so restart loops and concurrent pollers respect its throttle.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) profile_refresh_after: Option<i64>,
-    /// Which of usagio's sign-in window cookie stores holds this account's
-    /// vendor session (`crate::login::store_id`); `None` = the one keyed by
-    /// its own email. Set when the account was added via "Sign in to a new
-    /// account…", whose store existed before the email was known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) login_store: Option<String>,
-}
-
-impl Account {
-    /// Build an Account from a raw keychain blob string. The email is resolved
-    /// separately by the caller (it is not present in the keychain blob).
-    pub(crate) fn from_keychain_blob(blob: &str) -> Result<Account> {
-        let v: serde_json::Value =
-            serde_json::from_str(blob).context("keychain value is not valid JSON")?;
-        let o = v.get("claudeAiOauth").ok_or_else(|| {
-            anyhow!("keychain value has no claudeAiOauth object (not a claude.ai login)")
-        })?;
-        let access_token = o
-            .get("accessToken")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| anyhow!("no accessToken in keychain value"))?
-            .to_string();
-        let refresh_token = o
-            .get("refreshToken")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| anyhow!("no refreshToken in keychain value"))?
-            .to_string();
-        let expires_at = o.get("expiresAt").and_then(|x| x.as_i64()).unwrap_or(0);
-        Ok(Account {
-            email: None,
-            access_token,
-            refresh_token,
-            expires_at,
-            keychain_blob: blob.trim().to_string(),
-            oauth_account: None,
-            user_id: None,
-            cached_usage: None,
-            notif_state: crate::notifications::NotifState::default(),
-            needs_relogin: false,
-            live_write_pending: None,
-            no_subscription: false,
-            plan: None,
-            profile_refresh_after: None,
-            login_store: None,
-        })
-    }
-
-    /// The identity key for this account (its email, or "" if unresolved).
-    pub(crate) fn key(&self) -> &str {
-        self.email.as_deref().unwrap_or("")
-    }
-
-    /// The account's stable identity from its captured `oauthAccount`: the
-    /// accountUuid, or `None` if it has not been captured.
-    pub(crate) fn identity_uuid(&self) -> Option<String> {
-        self.oauth_account
-            .as_ref()
-            .and_then(|o| o.get("accountUuid"))
-            .and_then(|x| x.as_str())
-            .map(String::from)
-    }
-
-    /// When the refresh token itself dies (unix millis), as recorded in the
-    /// blob's `refreshTokenExpiresAt`. Claude Code warns "Your login expires in
-    /// N days" off this field, so it must track every rotation we make.
-    pub(crate) fn refresh_token_expires_at(&self) -> Option<i64> {
-        blob_refresh_token_expires_at(&self.keychain_blob)
-    }
-
-    /// Record a new refresh-token expiry in the blob (what the keychain gets).
-    pub(crate) fn set_refresh_token_expires_at(&mut self, at: i64) {
-        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&self.keychain_blob) {
-            if let Some(o) = v.get_mut("claudeAiOauth").and_then(|x| x.as_object_mut()) {
-                o.insert("refreshTokenExpiresAt".into(), serde_json::Value::from(at));
-                self.keychain_blob = v.to_string();
-            }
-        }
-    }
-
-    /// Take a brand-new login for this account (usagio's "Renew login…"):
-    /// its tokens unconditionally, plus whatever the new credential says about
-    /// the login (expiry, scopes, plan) — keeping every other field Claude
-    /// Code put in the blob.
-    pub(crate) fn adopt_login(&mut self, fresh: &Account) {
-        self.profile_refresh_after = None;
-        self.live_write_pending = None;
-        self.set_tokens(
-            fresh.access_token.clone(),
-            fresh.refresh_token.clone(),
-            fresh.expires_at,
-        );
-        let Ok(new) = serde_json::from_str::<serde_json::Value>(&fresh.keychain_blob) else {
-            return;
-        };
-        let Some(new) = new.get("claudeAiOauth").and_then(|x| x.as_object()) else {
-            return;
-        };
-        let mut blob = serde_json::from_str::<serde_json::Value>(&self.keychain_blob)
-            .unwrap_or_else(|_| serde_json::json!({}));
-        if !blob.is_object() {
-            // IndexMut panics on arrays/strings/numbers.
-            blob = serde_json::json!({});
-        }
-        if !blob.get("claudeAiOauth").is_some_and(|x| x.is_object()) {
-            blob["claudeAiOauth"] = serde_json::json!({});
-        }
-        let Some(old) = blob["claudeAiOauth"].as_object_mut() else {
-            return;
-        };
-        for (k, v) in new {
-            if !v.is_null() {
-                old.insert(k.clone(), v.clone());
-            }
-        }
-        // The old login's expiry must not outlive it: a new login that
-        // doesn't state one has an unknown expiry, not the old date.
-        if !new.contains_key("refreshTokenExpiresAt") {
-            old.remove("refreshTokenExpiresAt");
-        }
-        self.keychain_blob = blob.to_string();
-    }
-
-    /// [`Self::set_tokens_if_newer`] from another copy of this account,
-    /// carrying its refresh-token expiry along with the tokens.
-    pub(crate) fn adopt_tokens_if_newer(&mut self, src: &Account) -> bool {
-        let applied = self.set_tokens_if_newer(
-            src.access_token.clone(),
-            src.refresh_token.clone(),
-            src.expires_at,
-        );
-        if applied {
-            if let Some(at) = src.refresh_token_expires_at() {
-                self.set_refresh_token_expires_at(at);
-            }
-        }
-        applied
-    }
-
-    /// Update tokens only if `expires_at` is at least as new as what we already
-    /// hold. Prevents a stale phase-1 snapshot (captured before a lock) from
-    /// clobbering a fresher token a concurrent refresh rotated in the meantime —
-    /// a single-use refresh token, once superseded, would otherwise be lost.
-    /// Returns whether the update was applied.
-    fn set_tokens_if_newer(&mut self, access: String, refresh: String, expires_at: i64) -> bool {
-        if expires_at >= self.expires_at {
-            self.set_tokens(access, refresh, expires_at);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Update the tokens after a refresh, keeping the blob in sync.
-    pub(crate) fn set_tokens(&mut self, access: String, refresh: String, expires_at: i64) {
-        self.access_token = access.clone();
-        self.refresh_token = refresh.clone();
-        self.expires_at = expires_at;
-        // Any successful token write means we do have a working grant again,
-        // so clear the re-login flag. Recovers automatically after a manual
-        // `claude /login` (the next capture / sync overwrites the tokens).
-        self.needs_relogin = false;
-        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&self.keychain_blob) {
-            if let Some(o) = v.get_mut("claudeAiOauth").and_then(|x| x.as_object_mut()) {
-                o.insert("accessToken".into(), serde_json::Value::String(access));
-                o.insert("refreshToken".into(), serde_json::Value::String(refresh));
-                o.insert("expiresAt".into(), serde_json::Value::from(expires_at));
-                self.keychain_blob = v.to_string();
-            }
-        }
-    }
-}
-
-/// One captured account for a non-Claude provider (currently just Codex).
-/// Unlike [`Account`] (Claude's keychain-shaped record with its dedicated
-/// `~/.claude.json` identity fields), this is the generic shape every future
-/// `CredsOnDisk` provider can reuse without a parallel struct: `secret_blob`
-/// is the provider's *entire* on-disk credential blob verbatim (Codex's full
-/// `auth.json` contents), so writing it back via
-/// `ActiveSlot::write_active_account` always reproduces exactly what a real
-/// login would have produced. `access_token`/`refresh_token`/`expires_at`
-/// mirror the blob's tokens for refresh math, exactly like `Account` does for
-/// Claude.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One captured account, for any provider (`State::providers[slug]`).
+/// `secret_blob` is the provider's *entire* credential blob verbatim (Claude's
+/// keychain JSON, Codex's `auth.json`, …), so writing it back via
+/// `ActiveSlot::write_active_account` reproduces exactly what a real login
+/// would have produced. `access_token`/`refresh_token`/`expires_at` mirror the
+/// blob's tokens for refresh math.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ProviderAccount {
     /// The provider's own identifier for this account (email, or a UUID/hash
     /// fallback — see `Provider::account_identifier`). Codex qualifies the
     /// email with the ChatGPT workspace: `email#account_id`.
     pub(crate) key: String,
-    /// Verbatim provider credential blob (e.g. Codex's `auth.json` bytes).
+    /// Verbatim provider credential blob.
     pub(crate) secret_blob: String,
     pub(crate) access_token: String,
     #[serde(default)]
     pub(crate) refresh_token: String,
-    /// Unix epoch SECONDS when the access token expires. (Note: `Account`
-    /// above uses epoch MILLIS for Claude's keychain shape — this field uses
-    /// SECONDS, matching `TokenGrant::expires_in_secs` math used to compute
-    /// it. Callers must not mix the two units across account types.)
+    /// Unix epoch SECONDS when the access token expires.
     #[serde(default)]
     pub(crate) expires_at: i64,
     #[serde(default)]
@@ -359,23 +114,67 @@ pub(crate) struct ProviderAccount {
     pub(crate) identity_uuid: Option<String>,
     #[serde(default)]
     pub(crate) identity_display_name: Option<String>,
+    /// Provider-specific identity the vendor CLI keeps beside the credential
+    /// (Claude: `{"oauthAccount", "userID"}` from `~/.claude.json`).
     #[serde(default)]
     pub(crate) identity_native_blob: serde_json::Value,
     #[serde(default)]
     pub(crate) cached_usage: Option<CachedUsage>,
     #[serde(default)]
     pub(crate) notif_state: crate::notifications::NotifState,
+    /// The provider permanently rejected the refresh grant (invalid_grant):
+    /// the menu shows a re-login row, auto-swap skips the account, and the
+    /// poller stops refreshing it. Cleared by any successful token write.
     #[serde(default)]
     pub(crate) needs_relogin: bool,
-    /// Same meaning as [`Account::no_subscription`], for any provider.
+    /// The subscription has lapsed (usage answers 403/429 and the plan check
+    /// shows no paid plan): no usage requests, a slow plan re-check instead,
+    /// "no subscription" in the menu, never an auto-swap target.
     #[serde(default)]
     pub(crate) no_subscription: bool,
-    /// Last plan label the provider reported ("Plus", "Pro", …).
+    /// Last plan label the provider reported ("Max 20x", "Plus", …).
     #[serde(default)]
     pub(crate) plan: Option<String>,
+    /// Fingerprint of the refresh token whose renewal could not be written to
+    /// the vendor's live slot. While it matches the stored refresh token the
+    /// active-account adoption rewrites the slot instead of adopting it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) live_write_pending: Option<String>,
+    /// Earliest unix second for the next background identity/plan refresh
+    /// (`IdentityRefresh::fetch_identity`); persisted so restarts and
+    /// concurrent pollers respect the throttle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) identity_refresh_after: Option<i64>,
 }
 
 impl ProviderAccount {
+    /// A fresh account from a capture or login.
+    pub(crate) fn from_captured(
+        key: String,
+        captured: crate::providers::trait_def::CapturedAccount,
+    ) -> ProviderAccount {
+        ProviderAccount {
+            key,
+            secret_blob: captured.secret_blob,
+            access_token: captured.tokens.access,
+            refresh_token: captured.tokens.refresh.unwrap_or_default(),
+            expires_at: chrono::Utc::now()
+                .timestamp()
+                .saturating_add(captured.tokens.expires_in_secs),
+            identity_email: captured.identity.email,
+            identity_uuid: captured.identity.uuid,
+            identity_display_name: captured.identity.display_name,
+            identity_native_blob: captured.identity.native_blob,
+            cached_usage: None,
+            notif_state: Default::default(),
+            needs_relogin: false,
+            no_subscription: false,
+            plan: None,
+            live_write_pending: None,
+            identity_refresh_after: None,
+        }
+    }
+
     /// Rebuild the `IdentitySnapshot` this account was captured with, for
     /// callers that need to hand it back to `ActiveSlot::write_active_account`.
     pub(crate) fn identity_snapshot(&self) -> crate::providers::trait_def::IdentitySnapshot {
@@ -386,8 +185,36 @@ impl ProviderAccount {
             native_blob: self.identity_native_blob.clone(),
         }
     }
-}
 
+    /// Apply an identity refresh: the new identity, plus the plan and
+    /// subscription state when the provider reported them. Returns whether
+    /// the subscription state flipped.
+    pub(crate) fn apply_identity_update(
+        &mut self,
+        update: &crate::providers::trait_def::IdentityUpdate,
+    ) -> bool {
+        self.identity_email = update.identity.email.clone().or(self.identity_email.take());
+        self.identity_uuid = update.identity.uuid.clone().or(self.identity_uuid.take());
+        self.identity_display_name = update
+            .identity
+            .display_name
+            .clone()
+            .or(self.identity_display_name.take());
+        if !update.identity.native_blob.is_null() {
+            self.identity_native_blob = update.identity.native_blob.clone();
+        }
+        let flipped = update
+            .subscription_active
+            .is_some_and(|active| self.no_subscription == active);
+        if let Some(active) = update.subscription_active {
+            self.no_subscription = !active;
+        }
+        if update.plan.is_some() {
+            self.plan = update.plan.clone();
+        }
+        flipped
+    }
+}
 /// `State::resolve` found several accounts for a prefix (typed, so callers
 /// never match on message text).
 #[derive(Debug)]
@@ -400,11 +227,6 @@ impl std::fmt::Display for AmbiguousSelector {
 }
 
 impl std::error::Error for AmbiguousSelector {}
-
-/// Whether `e` is an [`AmbiguousSelector`] error.
-pub(crate) fn is_ambiguous_selector(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<AmbiguousSelector>().is_some()
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PendingSwitch {
@@ -431,11 +253,8 @@ pub(crate) struct PendingSwitch {
     )>,
 }
 
-/// One non-Claude provider's multi-account slot: every captured account plus
-/// which one is currently written to the provider's on-disk credential file.
-/// This is state v2's answer to the gap documented in `providers::codex::mod`'s
-/// module doc (H3, v0.5.0 codeaudit) — before this, v1 `State` had nowhere to
-/// persist a *second* Codex account to switch to.
+/// One provider's multi-account slot: every captured account plus which one
+/// is currently written to the vendor CLI's active credential slot.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(crate) struct ProviderAccounts {
     /// Explicit selection waiting for a safe client handoff.
@@ -454,8 +273,7 @@ pub(crate) struct ProviderAccounts {
     pub(crate) unparsed_accounts: Vec<serde_json::Value>,
     /// Sign-in window store an account was added with ("Sign in to a new
     /// account…"), keyed by lowercased account key, so its renewals reopen
-    /// that session (see `login::new_store_key`). Claude keeps this on
-    /// `Account::login_store` instead.
+    /// that session (see `login::new_store_key`).
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub(crate) login_stores: std::collections::HashMap<String, String>,
 }
@@ -531,21 +349,6 @@ fn parse_provider_accounts_raw(slug: &str, val: &serde_json::Value) -> Option<Pr
         }
     }
     Some(pa)
-}
-
-/// The key a raw Claude `accounts[]` entry would load under: its `email`,
-/// else `oauth_account.emailAddress`, else the legacy `name`.
-fn raw_account_key(e: &serde_json::Value) -> Option<String> {
-    e.get("email")
-        .and_then(|x| x.as_str())
-        .or_else(|| {
-            e.get("oauth_account")
-                .and_then(|o| o.get("emailAddress"))
-                .and_then(|x| x.as_str())
-        })
-        .or_else(|| e.get("name").and_then(|x| x.as_str()))
-        .filter(|k| !k.is_empty())
-        .map(String::from)
 }
 
 /// Lowercased `(slug, key)` of every provider account held in memory,
@@ -646,46 +449,23 @@ impl ProviderAccounts {
     }
 }
 
-/// Current on-disk `state.json` schema version. Bumped to 2 for the
-/// per-provider multi-account slot (`State::providers`) added alongside
-/// Codex switching. `State::from_value` accepts any version at or below this
-/// (an absent/older `schema_version` is v1 — the flat Claude-only shape) and
-/// always upgrades the in-memory result to this version. No on-disk migration
-/// step is required beyond that: every v2 field is `#[serde(default)]` and
-/// purely additive, so a v1 file loads as-is with an empty `providers` map,
-/// and the next `save()` simply starts writing `schema_version: 2` and (once
-/// populated) `providers`, alongside the unchanged `accounts`/`active`
-/// fields. Existing v1 `state.json` files therefore continue to load with
-/// nothing lost — see `store_tests::v1_state_json_loads_and_upgrades_to_v2`
-/// for the fixture that pins this contract.
-const STATE_SCHEMA_VERSION: u32 = 2;
+/// Current on-disk `state.json` schema version.
+///
+/// - v1: one provider's accounts in top-level `accounts`/`active`.
+/// - v2: added `providers.<slug>` for every other provider.
+/// - v3: every provider lives in `providers.<slug>`; nothing else holds
+///   accounts. `State::from_value` adopts a v1/v2 file's top-level accounts
+///   through `Provider::adopt_legacy_state` (one-way: the next save writes v3
+///   only; rolling backups keep the old file).
+const STATE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(crate) struct State {
     /// Schema version this in-memory `State` represents. Always
-    /// [`STATE_SCHEMA_VERSION`] once loaded via `State::load`/`from_value` —
-    /// see that constant's doc for the v1→v2 migration story.
+    /// [`STATE_SCHEMA_VERSION`] once loaded via `State::load`/`from_value`.
     #[serde(default)]
     pub(crate) schema_version: u32,
-    #[serde(default)]
-    pub(crate) accounts: Vec<Account>,
-    /// Raw Claude `accounts[]` entries that are not usable accounts (no
-    /// `access_token`/`refresh_token`, e.g. a half-written or hand-edited
-    /// entry). Kept verbatim and written back so a save never silently erases
-    /// them, and so the overwrite guard can count them without refusing every
-    /// save while one exists. Re-tried on each load: an entry that gains its
-    /// tokens is restored as a real account.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) unparsed_accounts: Vec<serde_json::Value>,
-    /// Email of the account currently written to the keychain, if known.
-    #[serde(default)]
-    pub(crate) active: Option<String>,
-    /// Per-provider multi-account slots for every non-Claude provider that
-    /// supports switching (currently just `codex`), keyed by
-    /// `Provider::provider_id`. Claude keeps its dedicated `accounts`/`active`
-    /// fields above (unchanged) rather than moving into this map, so a v1
-    /// `state.json` needs no data migration at all — this map is simply empty
-    /// until a non-Claude account is captured.
+    /// Every provider's multi-account slot, keyed by `Provider::provider_id`.
     #[serde(default)]
     pub(crate) providers: std::collections::HashMap<String, ProviderAccounts>,
     /// Menu-bar: auto-swap is on unless this is set (defaults to enabled).
@@ -752,21 +532,57 @@ pub(crate) struct State {
     /// and drops it, so a renewal shows at once even on a locked account.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) renewed_logins: std::collections::BTreeSet<String>,
-    /// Emails this in-memory state has explicitly requested be dropped via
-    /// `remove()`. NOT serialized — transient authorization consumed by
-    /// `save_state_safe`, so `save()` can distinguish "the caller meant to
-    /// drop this account" from "a stale/blank load is about to wipe the
-    /// entire config". Any other diff between old-on-disk and new-in-memory
-    /// accounts (i.e. an account on disk but missing from `accounts` without
-    /// being in this set) causes the save to be refused.
-    #[serde(skip)]
-    pub(crate) pending_removals: HashSet<String>,
-    /// Like `pending_removals`, but for provider-account keys: `(provider
-    /// slug lowercased, account key lowercased)`. Authorises
-    /// `remove_provider_account`'s drops the same way `pending_removals`
-    /// authorises `remove`'s.
+    /// `(provider slug, account key)` pairs (lowercased) this in-memory state
+    /// has explicitly dropped via `remove_provider_account`. NOT serialized —
+    /// transient authorization consumed by `save_state_safe`, so `save()` can
+    /// distinguish "the caller meant to drop this account" from "a stale/blank
+    /// load is about to wipe the entire config". Any other account on disk but
+    /// missing in memory causes the save to be refused.
     #[serde(skip)]
     pub(crate) pending_provider_removals: HashSet<(String, String)>,
+}
+
+/// Hand a pre-v3 file's top-level accounts to whichever registered provider
+/// recognises them (`Provider::adopt_legacy_state`). A provider whose
+/// `providers.<slug>` slot already holds accounts keeps them; legacy entries
+/// with keys it lacks are added, so nothing on disk is lost either way.
+fn adopt_legacy_accounts(
+    v: &serde_json::Value,
+    providers: &mut std::collections::HashMap<String, ProviderAccounts>,
+) {
+    let legacy_present = ["accounts", "unparsed_accounts", "active"]
+        .iter()
+        .any(|k| v.get(*k).is_some_and(|x| !x.is_null()));
+    if !legacy_present {
+        return;
+    }
+    for provider in crate::providers::all() {
+        let Some(legacy) = provider.adopt_legacy_state(v) else {
+            continue;
+        };
+        let slug = provider.provider_id();
+        let pa = providers.entry(slug.to_string()).or_default();
+        let had_accounts = !pa.accounts.is_empty();
+        for acct in legacy.accounts {
+            if pa.find(&acct.key).is_none() {
+                pa.accounts.push(acct);
+            }
+        }
+        for raw in legacy.unparsed {
+            let key = raw.get("key").and_then(|k| k.as_str()).unwrap_or("");
+            if pa.find(key).is_none() {
+                pa.unparsed_accounts.push(raw);
+            }
+        }
+        if pa.active.is_none() || !had_accounts {
+            if let Some(active) = legacy.active {
+                pa.active = Some(active);
+            }
+        }
+        for (k, store) in legacy.login_stores {
+            pa.login_stores.entry(k).or_insert(store);
+        }
+    }
 }
 
 /// `manual_pick_tier` from state.json, migrating 0.12.1's `manual_holds`: a
@@ -867,15 +683,6 @@ pub(crate) fn config_dir() -> Result<PathBuf> {
     Ok(p)
 }
 
-/// `claudeAiOauth.refreshTokenExpiresAt` from a Claude keychain blob.
-pub(crate) fn blob_refresh_token_expires_at(blob: &str) -> Option<i64> {
-    serde_json::from_str::<serde_json::Value>(blob)
-        .ok()?
-        .get("claudeAiOauth")?
-        .get("refreshTokenExpiresAt")?
-        .as_i64()
-}
-
 fn state_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("state.json"))
 }
@@ -893,166 +700,14 @@ impl State {
         Ok(State::from_value(&v))
     }
 
-    /// Build a State from parsed JSON, migrating the old name-keyed shape
-    /// (`Account.name`, `active` = a name) to the email-keyed shape.
+    /// Build a State from parsed JSON. A pre-v3 file's top-level accounts are
+    /// adopted into `providers.<slug>` by the provider that owns them
+    /// (`Provider::adopt_legacy_state`).
     pub(crate) fn from_value(v: &serde_json::Value) -> State {
-        let mut accounts = Vec::new();
-        // Map an old `name` -> resolved email so a legacy `active` (a name) can be
-        // migrated to the new email key.
-        let mut name_to_email: Vec<(String, String)> = Vec::new();
-        let mut unparsed_accounts: Vec<serde_json::Value> = Vec::new();
-
-        // Real entries first, then preserved raw ones (which may have been
-        // repaired since); a raw entry whose key a real one already holds is
-        // dropped by the dedup below in favour of the usable copy.
-        let entries = ["accounts", "unparsed_accounts"]
-            .into_iter()
-            .filter_map(|f| v.get(f).and_then(|a| a.as_array()))
-            .flatten();
-        for obj in entries {
-            {
-                let access_token = obj.get("access_token").and_then(|x| x.as_str());
-                let refresh_token = obj.get("refresh_token").and_then(|x| x.as_str());
-                let (Some(access_token), Some(refresh_token)) = (access_token, refresh_token)
-                else {
-                    crate::logging::log(&format!(
-                        "warn: state.json accounts[] entry without access_token/\
-                         refresh_token (email={:?}); keeping it untouched, the account is \
-                         unusable until it is re-captured",
-                        obj.get("email").and_then(|x| x.as_str())
-                    ));
-                    unparsed_accounts.push(obj.clone());
-                    continue; // not a usable account entry
-                };
-                let legacy_name = obj.get("name").and_then(|x| x.as_str());
-                let email = obj
-                    .get("email")
-                    .and_then(|x| x.as_str())
-                    .map(String::from)
-                    .or_else(|| {
-                        obj.get("oauth_account")
-                            .and_then(|o| o.get("emailAddress"))
-                            .and_then(|x| x.as_str())
-                            .map(String::from)
-                    })
-                    // Last resort so nothing is lost: fall back to the old name.
-                    .or_else(|| legacy_name.map(String::from));
-                if let (Some(name), Some(em)) = (legacy_name, email.as_deref()) {
-                    name_to_email.push((name.to_string(), em.to_string()));
-                }
-                let candidate = Account {
-                    email,
-                    access_token: access_token.to_string(),
-                    refresh_token: refresh_token.to_string(),
-                    expires_at: obj.get("expires_at").and_then(|x| x.as_i64()).unwrap_or(0),
-                    keychain_blob: obj
-                        .get("keychain_blob")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    oauth_account: obj.get("oauth_account").cloned().filter(|x| !x.is_null()),
-                    user_id: obj
-                        .get("user_id")
-                        .and_then(|x| x.as_str())
-                        .map(String::from),
-                    cached_usage: obj
-                        .get("cached_usage")
-                        .and_then(|x| serde_json::from_value(x.clone()).ok()),
-                    notif_state: obj
-                        .get("notif_state")
-                        .and_then(|x| serde_json::from_value(x.clone()).ok())
-                        .unwrap_or_default(),
-                    needs_relogin: obj
-                        .get("needs_relogin")
-                        .and_then(|x| x.as_bool())
-                        .unwrap_or(false),
-                    live_write_pending: obj
-                        .get("live_write_pending")
-                        .and_then(|x| x.as_str())
-                        .map(String::from),
-                    no_subscription: obj
-                        .get("no_subscription")
-                        .and_then(|x| x.as_bool())
-                        .unwrap_or(false),
-                    plan: obj.get("plan").and_then(|x| x.as_str()).map(String::from),
-                    profile_refresh_after: obj
-                        .get("profile_refresh_after")
-                        .and_then(|x| x.as_i64()),
-                    login_store: obj
-                        .get("login_store")
-                        .and_then(|x| x.as_str())
-                        .map(String::from),
-                };
-                // robustness-05 (v0.5.1 audit): dedup by lowercased email as we
-                // build the list. Every account-keyed lookup elsewhere in
-                // this type (`find`/`find_mut`/`upsert`) resolves to only
-                // the FIRST matching entry, so a second entry sharing an
-                // email (a hand-edited or merged-backup state.json) would
-                // otherwise load silently, double-count in every
-                // enumeration, and have its tokens rot forever since nothing
-                // could ever target it again. Only dedup when the email
-                // actually resolved — merging on the empty-string key would
-                // wrongly collapse multiple genuinely-unresolved accounts
-                // into one.
-                let existing_idx = if candidate.email.is_some() {
-                    accounts
-                        .iter()
-                        .position(|a: &Account| a.key().eq_ignore_ascii_case(candidate.key()))
-                } else {
-                    None
-                };
-                if let Some(existing_idx) = existing_idx {
-                    let existing = &accounts[existing_idx];
-                    if candidate.expires_at > existing.expires_at {
-                        crate::logging::log(&format!(
-                            "warn: state.json had duplicate account entries for {}; \
-                             keeping the newer grant (expires_at={}), dropping the \
-                             older (expires_at={})",
-                            candidate.key(),
-                            candidate.expires_at,
-                            existing.expires_at
-                        ));
-                        accounts[existing_idx] = candidate;
-                    } else {
-                        crate::logging::log(&format!(
-                            "warn: state.json had duplicate account entries for {}; \
-                             keeping the newer grant (expires_at={}), dropping the \
-                             older (expires_at={})",
-                            existing.key(),
-                            existing.expires_at,
-                            candidate.expires_at
-                        ));
-                    }
-                } else {
-                    accounts.push(candidate);
-                }
-            }
-        }
-
-        let active = v.get("active").and_then(|x| x.as_str()).map(|a| {
-            // If it already matches an account email, keep it; else migrate a
-            // legacy active-name to that account's email.
-            if accounts.iter().any(|acc| acc.key().eq_ignore_ascii_case(a)) {
-                a.to_string()
-            } else if let Some((_, em)) = name_to_email
-                .iter()
-                .find(|(n, _)| n.eq_ignore_ascii_case(a))
-            {
-                em.clone()
-            } else {
-                a.to_string()
-            }
-        });
-
-        // v1→v2 migration: a missing/absent `schema_version` means this file
-        // predates `State::providers` entirely. Nothing to move — Claude
-        // accounts already live in `accounts` above, unchanged — so the
-        // "migration" is simply defaulting `providers` to empty and always
-        // reporting the in-memory result as the current schema version (see
-        // `STATE_SCHEMA_VERSION`'s doc). Parse problems below are logged via
-        // `logging::log`, which resolves `config_dir()` — under `cfg(test)`
-        // that panics without a `HOME_OVERRIDE`, so tests that feed
-        // malformed input here must hold a `ScopedConfigDir`.
+        // Parse problems below are logged via `logging::log`, which resolves
+        // `config_dir()` — under `cfg(test)` that panics without a
+        // `HOME_OVERRIDE`, so tests that feed malformed input here must hold a
+        // `ScopedConfigDir`.
         if let Some(sv) = v.get("schema_version").and_then(|x| x.as_u64()) {
             if sv > u64::from(STATE_SCHEMA_VERSION) {
                 crate::logging::log(&format!(
@@ -1062,7 +717,7 @@ impl State {
                 ));
             }
         }
-        let providers: std::collections::HashMap<String, ProviderAccounts> = v
+        let mut providers: std::collections::HashMap<String, ProviderAccounts> = v
             .get("providers")
             .and_then(|p| p.as_object())
             .map(|obj| {
@@ -1073,18 +728,10 @@ impl State {
                     .collect()
             })
             .unwrap_or_default();
-
-        // A raw entry superseded by a usable account of the same key is stale.
-        unparsed_accounts.retain(|e| {
-            raw_account_key(e)
-                .is_none_or(|k| !accounts.iter().any(|a| a.key().eq_ignore_ascii_case(&k)))
-        });
+        adopt_legacy_accounts(v, &mut providers);
 
         let mut state = State {
             schema_version: STATE_SCHEMA_VERSION,
-            accounts,
-            unparsed_accounts,
-            active,
             providers,
             autoswap_disabled: v
                 .get("autoswap_disabled")
@@ -1135,7 +782,6 @@ impl State {
                 .unwrap_or_default(),
             history_aliases: parse_field_or_warn(v, "history_aliases"),
             renewed_logins: parse_field_or_warn(v, "renewed_logins"),
-            pending_removals: HashSet::new(),
             pending_provider_removals: HashSet::new(),
         };
         state.upgrade_provider_keys();
@@ -1262,7 +908,7 @@ impl State {
 
     /// The account `slug` is held on, if the hold still applies: the user's
     /// manual choice is still that provider's active account. A hold left
-    /// behind by a later `claude /login` (or any other switch we didn't
+    /// behind by a later vendor-CLI login (or any other switch we didn't
     /// record) is ignored.
     pub(crate) fn manual_hold(&self, slug: &str) -> Option<&str> {
         self.still_active(slug, self.manual_holds.get(slug)?)
@@ -1275,12 +921,7 @@ impl State {
     }
 
     fn still_active<'a>(&self, slug: &str, key: &'a str) -> Option<&'a str> {
-        let active = if slug == crate::providers::CLAUDE_SLUG {
-            self.active.as_deref()
-        } else {
-            self.provider_accounts(slug)?.active.as_deref()
-        };
-        active
+        self.active_key(slug)
             .is_some_and(|a| a.eq_ignore_ascii_case(key))
             .then_some(key)
     }
@@ -1340,7 +981,7 @@ impl State {
     ///
     /// Delegates to [`save_state_safe`], which:
     /// * refuses to write if the new state DROPS any account not marked in
-    ///   `pending_removals` (guards against a stale/blank load wiping the
+    ///   `pending_provider_removals` (guards against a stale/blank load wiping the
     ///   config), and
     /// * writes a rolling backup of the previous `state.json` under
     ///   `backups/state-YYYYMMDD-HHMMSS.json` (keeping the last 20) before
@@ -1351,39 +992,33 @@ impl State {
         save_state_safe(self)
     }
 
-    /// Look up an account by exact email (case-insensitive).
-    pub(crate) fn find(&self, email: &str) -> Option<&Account> {
-        self.accounts
-            .iter()
-            .find(|a| a.key().eq_ignore_ascii_case(email))
+    /// Key of `slug`'s active account (the one in the vendor CLI's slot).
+    pub(crate) fn active_key(&self, slug: &str) -> Option<&str> {
+        self.provider_accounts(slug)?.active.as_deref()
     }
 
-    pub(crate) fn find_mut(&mut self, email: &str) -> Option<&mut Account> {
-        self.accounts
-            .iter_mut()
-            .find(|a| a.key().eq_ignore_ascii_case(email))
-    }
-
-    /// Resolve a user-supplied selector (a full email or a unique prefix) to an
-    /// account's email key. Ambiguous prefixes and misses are errors.
-    pub(crate) fn resolve(&self, selector: &str) -> Result<String> {
+    /// Resolve a user-supplied selector (a full key or a unique prefix) to one
+    /// of `slug`'s account keys. Ambiguous prefixes and misses are errors.
+    pub(crate) fn resolve_in(&self, slug: &str, selector: &str) -> Result<String> {
         let sel = selector.trim();
         if sel.is_empty() {
             return Err(anyhow!("no account specified"));
         }
-        // Exact (case-insensitive) email match wins outright.
-        if let Some(a) = self.find(sel) {
-            return Ok(a.key().to_string());
+        let keys: Vec<&str> = self
+            .provider_accounts(slug)
+            .map(|pa| pa.accounts.iter().map(|a| a.key.as_str()).collect())
+            .unwrap_or_default();
+        if let Some(k) = keys.iter().find(|k| k.eq_ignore_ascii_case(sel)) {
+            return Ok((*k).to_string());
         }
-        let matches: Vec<&str> = self
-            .accounts
-            .iter()
-            .map(|a| a.key())
-            .filter(|k| k.to_lowercase().starts_with(&sel.to_lowercase()))
+        let sel_lc = sel.to_lowercase();
+        let matches: Vec<&str> = keys
+            .into_iter()
+            .filter(|k| k.to_lowercase().starts_with(&sel_lc))
             .collect();
         match matches.as_slice() {
             [one] => Ok((*one).to_string()),
-            [] => Err(anyhow!("no account matches '{sel}'")),
+            [] => Err(anyhow!("no {slug} account matches '{sel}'")),
             many => Err(anyhow::Error::new(AmbiguousSelector(format!(
                 "'{sel}' is ambiguous — matches: {}",
                 many.join(", ")
@@ -1391,53 +1026,8 @@ impl State {
         }
     }
 
-    pub(crate) fn upsert(&mut self, acct: Account) {
-        let key = acct.key().to_string();
-        // A fresh capture supersedes a stale unusable copy of the same key.
-        self.unparsed_accounts
-            .retain(|e| raw_account_key(e).is_none_or(|k| !k.eq_ignore_ascii_case(&key)));
-        if let Some(existing) = self.find_mut(&key) {
-            *existing = acct;
-        } else {
-            self.accounts.push(acct);
-        }
-    }
-
-    /// Drop the account matching `email` (case-insensitive) AND authorise the
-    /// drop for the next `save()` by recording its key in `pending_removals`.
-    /// The authorization is what lets `save_state_safe` distinguish this
-    /// intentional removal from an accidental account-list wipe.
-    pub(crate) fn remove(&mut self, email: &str) -> bool {
-        let before = self.accounts.len();
-        // Snapshot the keys we're about to drop so pending_removals can carry
-        // their canonical lowercase form (matches the diff below in
-        // `save_state_safe`).
-        let removed_keys: Vec<String> = self
-            .accounts
-            .iter()
-            .filter(|a| a.key().eq_ignore_ascii_case(email))
-            .map(|a| a.key().to_lowercase())
-            .collect();
-        self.accounts
-            .retain(|a| !a.key().eq_ignore_ascii_case(email));
-        let raw_before = self.unparsed_accounts.len();
-        self.unparsed_accounts
-            .retain(|e| raw_account_key(e).is_none_or(|k| !k.eq_ignore_ascii_case(email)));
-        let raw_dropped = self.unparsed_accounts.len() != raw_before;
-        let changed = self.accounts.len() != before || raw_dropped;
-        if changed {
-            for k in removed_keys {
-                self.pending_removals.insert(k);
-            }
-            if raw_dropped {
-                self.pending_removals.insert(email.to_lowercase());
-            }
-        }
-        changed
-    }
-
     // -----------------------------------------------------------------
-    // Per-provider (non-Claude) account slots — state v2.
+    // Per-provider account slots.
     // -----------------------------------------------------------------
 
     /// Read-only view of `slug`'s multi-account slot, or `None` if nothing has
@@ -1472,8 +1062,7 @@ impl State {
     }
 
     /// Drop `key` from `slug`'s slot AND authorise the drop for the next
-    /// `save()` (mirrors `remove()`'s `pending_removals` contract, scoped to
-    /// provider accounts).
+    /// `save()` (see `pending_provider_removals`).
     pub(crate) fn remove_provider_account(&mut self, slug: &str, key: &str) -> bool {
         let Some(pa) = self.providers.get_mut(slug) else {
             return false;
@@ -1560,9 +1149,9 @@ fn backup_due(backups_dir: &Path, now: std::time::SystemTime) -> bool {
 /// tmp+rename write path:
 ///
 /// 1. **Overwrite protection.** Reads the existing `state.json` from disk,
-///    diffs its account emails against `state.accounts`, and REFUSES the
-///    write if any old email is missing without being marked in
-///    `state.pending_removals`. On refusal, dumps the rejected in-memory
+///    diffs its `(provider, account)` keys against `state.providers`, and REFUSES the
+///    write if any old account is missing without being marked in
+///    `state.pending_provider_removals`. On refusal, dumps the rejected in-memory
 ///    state to `backups/state-rejected-<unix_ts>.json` (owner-only; account
 ///    keys only, tokens redacted) so the user has both the "before" (on
 ///    disk) and a token-free picture of the rejected in-memory state.
@@ -1583,7 +1172,10 @@ fn save_state_safe(state: &State) -> Result<()> {
     // so the situation is diagnosable (the rolling backup still preserves the old
     // bytes in the parse-fail case, so the accounts are recoverable from
     // backups/, but the operator needs to know the safety net was bypassed).
-    let json = serde_json::to_vec_pretty(state)?;
+    // Always written as the current schema: a `State::default()` holds 0.
+    let mut value = serde_json::to_value(state)?;
+    value["schema_version"] = STATE_SCHEMA_VERSION.into();
+    let json = serde_json::to_vec_pretty(&value)?;
     let existing = std::fs::read(&path);
     // Nothing to do when the file already holds this state: no rewrite, and
     // no rolling backup that would push real history out. "This state" means
@@ -1592,11 +1184,18 @@ fn save_state_safe(state: &State) -> Result<()> {
     // values, not bytes, because the map fields serialize in per-process hash
     // order. This is the one place every save passes through, so no caller
     // has to remember to skip an unchanged save itself.
+    // A file of an older schema is always rewritten: it may still hold
+    // accounts in a pre-v3 shape that only the in-memory adoption moved.
     if existing.as_deref().is_ok_and(|old| {
         old == json.as_slice()
             || serde_json::from_slice::<serde_json::Value>(old).is_ok_and(|on_disk| {
-                serde_json::to_value(State::from_value(&on_disk)).ok()
-                    == serde_json::to_value(state).ok()
+                on_disk.get("schema_version").and_then(|x| x.as_u64())
+                    == Some(u64::from(STATE_SCHEMA_VERSION))
+                    && serde_json::to_value(State::from_value(&on_disk)).ok()
+                        == serde_json::to_value(state).ok().map(|mut v| {
+                            v["schema_version"] = STATE_SCHEMA_VERSION.into();
+                            v
+                        })
             })
     }) {
         return Ok(());
@@ -1622,57 +1221,32 @@ fn save_state_safe(state: &State) -> Result<()> {
             ));
         }
         if let Ok(v) = parsed {
-            let old = State::from_value(&v);
-            // Usable accounts and preserved raw (tokenless) entries both
-            // count, on each side: an entry kept raw in memory is not a drop.
-            let new_keys: HashSet<String> = state
-                .accounts
-                .iter()
-                .map(|a| a.key().to_lowercase())
-                .chain(state.unparsed_accounts.iter().filter_map(raw_account_key))
-                .map(|k| k.to_lowercase())
-                .collect();
-            let mut unauthorized: Vec<String> = old
-                .accounts
-                .iter()
-                .map(|a| a.key().to_lowercase())
-                .chain(old.unparsed_accounts.iter().filter_map(raw_account_key))
-                .map(|k| k.to_lowercase())
-                .filter(|k| !new_keys.contains(k) && !state.pending_removals.contains(k))
-                .collect();
-            unauthorized.dedup();
-            // Same guard, scoped to each non-Claude provider's slot: a
-            // provider-account key present on disk but missing from the
+            // A provider-account key present on disk but missing from the
             // in-memory state (without an explicit `remove_provider_account`
-            // authorization) is refused for the same reason a Claude account
-            // drop is — a stale/blank load must never silently wipe a
-            // captured account.
+            // authorization) is refused: a stale/blank load must never
+            // silently wipe a captured account.
             //
-            // The on-disk side is read from the RAW json (not the lossy
-            // `from_value` parse) so an entry that failed to deserialize is
-            // still protected; it survives in memory as `unparsed_accounts`.
-            let mut unauthorized_provider: Vec<String> = Vec::new();
-            let new_provider_keys = provider_keys_in_state(state);
-            for (slug_lc, k) in raw_provider_account_keys(&v) {
-                if !new_provider_keys.contains(&(slug_lc.clone(), k.clone()))
-                    && !state
-                        .pending_provider_removals
-                        .contains(&(slug_lc.clone(), k.clone()))
-                {
-                    unauthorized_provider.push(format!("{slug_lc}:{k}"));
-                }
-            }
-            let old_keys: HashSet<String> = old
-                .accounts
-                .iter()
-                .map(|a| a.key().to_string())
-                .chain(old.unparsed_accounts.iter().filter_map(raw_account_key))
-                .map(|k| k.to_lowercase())
+            // The on-disk side is read both from the RAW json (so an entry
+            // that failed to deserialize is still protected; it survives in
+            // memory as `unparsed_accounts`) and from the adopted load (so a
+            // pre-v3 file's top-level accounts are protected under the
+            // provider that owns them).
+            let old = State::from_value(&v);
+            let old_provider_keys: HashSet<(String, String)> = raw_provider_account_keys(&v)
+                .into_iter()
+                .chain(provider_keys_in_state(&old))
                 .collect();
-            let old_provider_keys: HashSet<(String, String)> =
-                raw_provider_account_keys(&v).into_iter().collect();
-            membership_changed = old_keys != new_keys || old_provider_keys != new_provider_keys;
-            if !unauthorized.is_empty() || !unauthorized_provider.is_empty() {
+            let new_provider_keys = provider_keys_in_state(state);
+            let mut unauthorized_provider: Vec<String> = old_provider_keys
+                .iter()
+                .filter(|k| {
+                    !new_provider_keys.contains(*k) && !state.pending_provider_removals.contains(*k)
+                })
+                .map(|(slug, k)| format!("{slug}:{k}"))
+                .collect();
+            unauthorized_provider.sort();
+            membership_changed = old_provider_keys != new_provider_keys;
+            if !unauthorized_provider.is_empty() {
                 // Dump a REDACTED diagnostic (account keys/emails only, no
                 // tokens) into config_dir/backups/ with owner-only permissions.
                 // The old path wrote plaintext OAuth tokens to /tmp (shared,
@@ -1708,11 +1282,8 @@ fn save_state_safe(state: &State) -> Result<()> {
                 // (prune_backups matches both `state-*` prefixes).
                 let _ = prune_rejected_dumps(&backups_dir, BACKUP_KEEP_COUNT, Some(&dump_path));
                 let msg = format!(
-                    "REFUSED save_state: would drop {} claude account(s) without an explicit \
-                     remove(): {:?}, and {} provider account(s) without an explicit \
+                    "REFUSED save_state: would drop {} account(s) without an explicit \
                      remove_provider_account(): {:?}. {}. On-disk state.json is UNCHANGED.",
-                    unauthorized.len(),
-                    unauthorized,
                     unauthorized_provider.len(),
                     unauthorized_provider,
                     dump_note,
@@ -1769,7 +1340,7 @@ fn fsync_dir(_dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Compute the account emails present in the on-disk `state.json` but absent
+/// Compute the accounts (`slug:key`) present in the on-disk `state.json` but absent
 /// from `new_state` — i.e. exactly what a restore to `new_state` would drop.
 /// Used by the Restore… dialog (`menubar::backup::handle_backup_restore_dialog`) to
 /// build a confirmation that names the accounts, rather than just a bare
@@ -1785,25 +1356,17 @@ pub(crate) fn accounts_dropped_by(new_state: &State) -> Result<Vec<String>> {
     let v: serde_json::Value =
         serde_json::from_slice(&old_bytes).context("state.json is corrupt")?;
     let old = State::from_value(&v);
-    let new_keys: HashSet<String> = new_state
-        .accounts
-        .iter()
-        .map(|a| a.key().to_lowercase())
-        .collect();
-    let mut dropped: Vec<String> = old
-        .accounts
-        .iter()
-        .filter(|a| !new_keys.contains(&a.key().to_lowercase()))
-        .map(|a| a.key().to_string())
-        .collect();
-    // Provider-account drops are reported as "<slug>:<key>" so the caller can
-    // distinguish them from Claude emails in the confirmation dialog.
     let new_provider_keys = provider_keys_in_state(new_state);
-    for (slug, k) in raw_provider_account_keys(&v) {
-        if !new_provider_keys.contains(&(slug.clone(), k.clone())) {
-            dropped.push(format!("{slug}:{k}"));
-        }
-    }
+    let old_keys: HashSet<(String, String)> = raw_provider_account_keys(&v)
+        .into_iter()
+        .chain(provider_keys_in_state(&old))
+        .collect();
+    // Reported as "<slug>:<key>".
+    let mut dropped: Vec<String> = old_keys
+        .into_iter()
+        .filter(|k| !new_provider_keys.contains(k))
+        .map(|(slug, k)| format!("{slug}:{k}"))
+        .collect();
     // `old.providers` is a HashMap: sort so repeated calls (and the Restore
     // re-check under the lock) compare equal when nothing changed.
     dropped.sort();
@@ -1825,28 +1388,11 @@ pub(crate) fn save_state_restore(
 ) -> Result<()> {
     let dropped = accounts_dropped_by(&new_state).unwrap_or_default();
     for entry in dropped {
-        // `accounts_dropped_by` reports provider-account drops as
-        // "<slug>:<key>" (see its doc) — route those into
-        // `pending_provider_removals` instead of `pending_removals` so both
-        // guards in `save_state_safe` see their matching authorization.
-        // Route "<slug>:<key>" entries to `pending_provider_removals` even
-        // when the whole `providers[slug]` bucket has been dropped by the
-        // restore. The prior guard (`new_state.providers.contains_key(slug)`)
-        // meant a restore that dropped an entire provider silently fell
-        // through to the Claude-only `pending_removals` set, which
-        // `save_state_safe`'s guard then refused — surfacing as "restore
-        // failed to preserve auth" even though the drop was authorized.
-        // `accounts_dropped_by`'s "slug:" prefix is the authoritative source
-        // of truth here; if it says provider, we trust it.
-        match entry.split_once(':') {
-            Some((slug, key)) => {
-                new_state
-                    .pending_provider_removals
-                    .insert((slug.to_lowercase(), key.to_lowercase()));
-            }
-            None => {
-                new_state.pending_removals.insert(entry.to_lowercase());
-            }
+        // `accounts_dropped_by` reports every drop as "<slug>:<key>".
+        if let Some((slug, key)) = entry.split_once(':') {
+            new_state
+                .pending_provider_removals
+                .insert((slug.to_lowercase(), key.to_lowercase()));
         }
     }
     save_state_safe(&new_state)
@@ -1924,26 +1470,9 @@ fn prune_pre_restore_stashes(dir: &Path, keep: usize, just_written: &Path) -> Re
 
 /// Build a token-free serialisation of `state` suitable for a diagnostic
 /// dump when `save_state_safe` refuses a write. Preserves account keys,
-/// emails, `active`, and `pending_removals` so the developer can reason
+/// emails, `active`, and `pending_provider_removals` so the developer can reason
 /// about what was rejected — replaces every secret string with "<redacted>".
 pub(crate) fn redact_state_for_dump(state: &State) -> serde_json::Value {
-    let accounts: Vec<serde_json::Value> = state
-        .accounts
-        .iter()
-        .map(|a| {
-            serde_json::json!({
-                "email": a.email,
-                "expires_at": a.expires_at,
-                "access_token": "<redacted>",
-                "refresh_token": "<redacted>",
-                "keychain_blob": "<redacted>",
-                "user_id": a.user_id,
-                "oauth_account": a.oauth_account,
-                "needs_relogin": a.needs_relogin,
-                "no_subscription": a.no_subscription,
-            })
-        })
-        .collect();
     let providers: serde_json::Value = state
         .providers
         .iter()
@@ -1971,15 +1500,13 @@ pub(crate) fn redact_state_for_dump(state: &State) -> serde_json::Value {
         })
         .collect();
     serde_json::json!({
-        "schema_version": state.schema_version,
-        "accounts": accounts,
-        "active": state.active,
+        // Always the current schema: a `State::default()` holds 0.
+        "schema_version": STATE_SCHEMA_VERSION,
         "providers": providers,
         "autoswap_disabled": state.autoswap_disabled,
         "trigger_pct": state.trigger_pct,
         "use_credits_when_exhausted": state.use_credits_when_exhausted,
         "tray_icon_mode": state.tray_icon_mode,
-        "pending_removals": state.pending_removals.iter().collect::<Vec<_>>(),
         "pending_provider_removals": state
             .pending_provider_removals
             .iter()

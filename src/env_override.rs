@@ -1,19 +1,11 @@
 //! Detecting a provider token supplied through the environment (which pins the client to it).
 
-use crate::providers::CLAUDE_SLUG;
-
-/// Env var whose presence forces the Claude CLI to use a specific OAuth token,
-/// bypassing the keychain login. When set, any swap we perform is silently
-/// ignored by `claude`, so we skip Claude from auto-swap candidacy AND surface
-/// a disabled "env override active — swap disabled" row in the menu section.
-const CLAUDE_ENV_OVERRIDE_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN";
-
-/// The env var (if any) whose presence overrides `slug`'s stored login.
+/// The env var (if any) whose presence overrides `slug`'s stored login (see
+/// `Provider::env_override_var`). When set, any swap we perform is silently
+/// ignored by the vendor CLI, so the provider is skipped from auto-swap and the
+/// menu shows a disabled "env override active — swap disabled" row.
 fn env_override_var_for(slug: &str) -> Option<&'static str> {
-    match slug {
-        CLAUDE_SLUG => Some(CLAUDE_ENV_OVERRIDE_VAR),
-        _ => None,
-    }
+    crate::providers::get(slug)?.env_override_var()
 }
 
 /// Whether the given provider currently has its env-override active in this

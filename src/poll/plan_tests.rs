@@ -101,7 +101,11 @@ fn persist_plan_records_lapse_and_renewal_for_claude() {
     let _g = crate::store::ScopedConfigDir::new();
     seed_claude_state(vec![claude_account("p@e.com", 3_600_000)], None);
     persist_plan(CLAUDE_SLUG, "p@e.com", &plan("Free", false), None);
-    let a = State::load().unwrap().find("p@e.com").cloned().unwrap();
+    let a = State::load()
+        .unwrap()
+        .find_provider_account(CLAUDE_SLUG, "p@e.com")
+        .cloned()
+        .unwrap();
     assert!(a.no_subscription);
     assert_eq!(a.plan.as_deref(), Some("Free"));
     assert!(read_log().contains("event=subscription_lapsed provider=claude account=p@e.com"));
@@ -113,7 +117,11 @@ fn persist_plan_records_lapse_and_renewal_for_claude() {
         lapsed_events
     );
     persist_plan(CLAUDE_SLUG, "p@e.com", &plan("Pro", true), None);
-    let a = State::load().unwrap().find("p@e.com").cloned().unwrap();
+    let a = State::load()
+        .unwrap()
+        .find_provider_account(CLAUDE_SLUG, "p@e.com")
+        .cloned()
+        .unwrap();
     assert!(!a.no_subscription);
     assert_eq!(a.plan.as_deref(), Some("Pro"));
     assert!(read_log().contains("event=subscription_restored provider=claude account=p@e.com"));
@@ -141,6 +149,7 @@ fn persist_plan_for_other_providers_also_keeps_rotated_tokens() {
             needs_relogin: false,
             no_subscription: false,
             plan: None,
+            ..Default::default()
         },
     );
     st.save().unwrap();

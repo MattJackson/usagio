@@ -4,7 +4,6 @@ use chrono::Utc;
 
 use crate::autoswap;
 use crate::poll::plan::SUBSCRIPTION_RECHECK_SECS;
-use crate::providers::CLAUDE_SLUG;
 
 /// Flat minimum interval between usage fetches for an INACTIVE account. Only
 /// the active account burns usage, so an inactive reading only moves at its
@@ -16,15 +15,10 @@ pub(crate) const INACTIVE_FETCH_FLOOR_SECS: u64 = 600;
 const INACTIVE_FETCH_MAX_BACKOFF_SECS: u64 = 3600;
 
 /// Key into the in-memory usage-fetch trackers (429 escalation, inactive
-/// backoff, subscription re-checks). Claude keeps the bare email; other
-/// providers are namespaced so the same address on two providers can't share
-/// a tracker.
+/// backoff, subscription re-checks), namespaced by provider so the same
+/// address on two providers can't share a tracker.
 pub(crate) fn fetch_tracker_key(slug: &str, key: &str) -> String {
-    if slug == CLAUDE_SLUG {
-        key.to_string()
-    } else {
-        format!("{slug}/{key}")
-    }
+    format!("{slug}/{key}")
 }
 
 // ---------------------------------------------------------------------------
@@ -56,21 +50,6 @@ pub(crate) struct UsageFetchTracker {
 static USAGE_FETCH_TRACKERS: std::sync::Mutex<
     Option<std::collections::HashMap<String, UsageFetchTracker>>,
 > = std::sync::Mutex::new(None);
-
-/// Set by `poll_loop` (and the menubar poller) at the top of each cycle so
-/// `per_account_fetch_floor_secs_with_projection` can compute the correct
-/// projection horizon `dt = max(tier_floor, current_loop_interval)`. Under
-/// a 429 backoff `next_interval` can push the loop cadence to 1200s while
-/// tier_floor is only 30–180s — projecting on the wrong horizon
-/// under-predicts by up to 40× and the smart-cadence feature never trips
-/// (Opus adversarial review BLOCKER 1). Zero means "not yet set" and
-/// callers fall back to using the tier floor alone.
-static CURRENT_LOOP_INTERVAL_SECS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-pub(crate) fn set_current_loop_interval_secs(secs: u64) {
-    CURRENT_LOOP_INTERVAL_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
-}
 
 fn with_fetch_trackers<T>(
     f: impl FnOnce(&mut std::collections::HashMap<String, UsageFetchTracker>) -> T,
@@ -206,21 +185,9 @@ pub(crate) fn clear_inactive_fetch_backoff(email: &str) {
     });
 }
 
-/// The active account as of the last `refresh_usage_cache`. Lets the poller
-/// notice a switch (manual, auto-swap, or an external `claude /login`) and
-/// refresh the new active account right away at base cadence.
-static LAST_POLLED_ACTIVE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-/// Record `active` as polled; returns true if it differs from the last one.
-pub(crate) fn note_polled_active(active: Option<&str>) -> bool {
-    let mut last = LAST_POLLED_ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let changed = last.as_deref() != active;
-    *last = active.map(str::to_string);
-    changed
-}
-
-/// Per-provider twin of `note_polled_active`: the active key each non-Claude
-/// provider had at its last poll. Returns true when it changed (or is new).
+/// The active key each provider had at its last poll, so the poller notices a
+/// switch (manual, auto-swap, or an external vendor-CLI login) and refreshes
+/// the new active account right away. Returns true when it changed (or is new).
 pub(crate) fn note_polled_provider_active(slug: &str, active: Option<&str>) -> bool {
     static LAST: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
         std::sync::Mutex::new(None);

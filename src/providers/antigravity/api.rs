@@ -1,0 +1,697 @@
+//! Google Code Assist ("cloudcode-pa") calls `agy` itself makes, and the pure
+//! parsers that turn their JSON into usagio's usage shapes.
+//!
+//! Request shapes, verified 2026-12-08 against agy 1.5.26 (its own
+//! `agy -p /usage --output-format json` is the oracle the parse matches):
+//!
+//! - Every call is `POST https://daily-cloudcode-pa.googleapis.com/v1internal:<rpc>`
+//!   with `Authorization: Bearer <access_token>`, `Content-Type:
+//!   application/json` and a `User-Agent` that starts `antigravity/<version>`.
+//!   The User-Agent is what the backend keys the client on: any other UA gets
+//!   `loadCodeAssist` answering `UNSUPPORTED_CLIENT` (no tier, no project) and
+//!   every quota RPC answering 403.
+//! - `loadCodeAssist` body: `{"metadata":{"ideType":"ANTIGRAVITY","platform":
+//!   "<PLATFORM>","pluginType":"GEMINI"}}`. Returns `currentTier`, `paidTier`
+//!   (`id` "free-tier" on the free plan) and `cloudaicompanionProject`, the
+//!   project every quota RPC needs.
+//! - `retrieveUserQuotaSummary` body: `{"project":"<cloudaicompanionProject>"}`
+//!   (without `project` it is 403 SUBSCRIPTION_REQUIRED). Response
+//!   (`google.internal.cloud.code.v1internal.RetrieveUserQuotaSummaryResponse`):
+//!   `groups[{displayName, description, buckets[{bucketId, displayName,
+//!   window ("weekly" | "5h"), remainingFraction | remainingAmount, disabled,
+//!   resetTime}]}]`, `description`, `modelAvailabilities`, `bankedResets
+//!   [{resetId, displayLabel, expireTime, claimable, ineligibleReason,
+//!   remainingCount, bucketIds}]`. A bucket nobody has touched yet has no
+//!   `resetTime`.
+//!
+//! `claimBankedQuotaReset` (and every other mutating RPC) is never called.
+
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+
+use crate::providers::trait_def::{
+    ClearedLimit, PResult, PlanStatus, ProviderError, ReportedUsage, ResetGrant, UsageSnapshot,
+    UsageWindow, SESSION_LIMIT_KEY, WEEKLY_LIMIT_KEY,
+};
+
+/// The Code Assist host agy talks to (its logs show every call going here).
+const API_BASE: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
+
+/// agy version we present as. The backend only checks the `antigravity/`
+/// product token today; keep the version a real agy release.
+const AGY_VERSION: &str = "1.5.26";
+
+/// Google's token endpoint, used for refresh grants.
+pub(super) const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
+/// agy's consumer-login OAuth client. It is the only one of agy's three
+/// embedded clients that accepts agy's refresh tokens.
+///
+/// Its client secret (an installed-app secret, not confidential by design —
+/// RFC 8252 §8.5) is deliberately NOT a constant here: it is read at runtime
+/// from the installed `agy` binary (see `client_secret_candidates`), so the
+/// source carries no secret and a future agy that rotates it keeps working.
+pub(super) const CLIENT_ID: &str =
+    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+
+/// Google's OpenID userinfo endpoint (email fallback when a blob lacks
+/// `id_token_email`).
+const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
+
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_read(HTTP_TIMEOUT)
+            .timeout_write(HTTP_TIMEOUT)
+            .build()
+    })
+}
+
+/// `<os>/<arch>` in Go's spelling, as agy reports itself.
+fn go_os_arch() -> (&'static str, &'static str) {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        other => other,
+    };
+    (os, arch)
+}
+
+pub(super) fn user_agent() -> String {
+    let (os, arch) = go_os_arch();
+    format!("antigravity/{AGY_VERSION} {os}/{arch}")
+}
+
+/// `ClientMetadata.Platform` enum value for this host.
+fn platform_enum() -> &'static str {
+    match go_os_arch() {
+        ("darwin", "arm64") => "DARWIN_ARM64",
+        ("darwin", "amd64") => "DARWIN_AMD64",
+        ("linux", "arm64") => "LINUX_ARM64",
+        ("linux", "amd64") => "LINUX_AMD64",
+        ("windows", "amd64") => "WINDOWS_AMD64",
+        _ => "PLATFORM_UNSPECIFIED",
+    }
+}
+
+pub(super) fn load_code_assist_body() -> Value {
+    json!({
+        "metadata": {
+            "ideType": "ANTIGRAVITY",
+            "platform": platform_enum(),
+            "pluginType": "GEMINI",
+        }
+    })
+}
+
+fn status_error(rpc: &str, code: u16, resp: ureq::Response) -> ProviderError {
+    let body = resp.into_string().unwrap_or_default();
+    match code {
+        401 => ProviderError::Auth,
+        429 => ProviderError::RateLimited {
+            retry_after_secs: None,
+        },
+        500..=599 => ProviderError::Transient(format!("antigravity {rpc} returned HTTP {code}")),
+        _ => {
+            // Google's error envelope: {"error":{"status":"PERMISSION_DENIED",
+            // "details":[{"reason":"SUBSCRIPTION_REQUIRED"}]}}. Keep the
+            // reason codes only; the message can echo account details.
+            let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let status = v["error"]["status"].as_str().unwrap_or("");
+            let reasons: Vec<&str> = v["error"]["details"]
+                .as_array()
+                .map(|d| d.iter().filter_map(|x| x["reason"].as_str()).collect())
+                .unwrap_or_default();
+            ProviderError::Other(format!(
+                "antigravity {rpc} returned HTTP {code} {status} {}",
+                reasons.join(",")
+            ))
+        }
+    }
+}
+
+fn post_rpc(rpc: &str, access_token: &str, body: &Value) -> PResult<Value> {
+    let url = format!("{API_BASE}:{rpc}");
+    match http_agent()
+        .post(&url)
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .set("Content-Type", "application/json")
+        .set("User-Agent", &user_agent())
+        .send_json(body.clone())
+    {
+        Ok(r) => r
+            .into_json()
+            .map_err(|e| ProviderError::Other(format!("parsing antigravity {rpc}: {e}"))),
+        Err(ureq::Error::Status(code, resp)) => Err(status_error(rpc, code, resp)),
+        Err(e) => Err(ProviderError::Transient(e.to_string())),
+    }
+}
+
+pub(super) fn load_code_assist(access_token: &str) -> PResult<Value> {
+    post_rpc("loadCodeAssist", access_token, &load_code_assist_body())
+}
+
+pub(super) fn retrieve_quota_summary(access_token: &str, project: &str) -> PResult<Value> {
+    post_rpc(
+        "retrieveUserQuotaSummary",
+        access_token,
+        &json!({ "project": project }),
+    )
+}
+
+/// The account's email from Google's userinfo endpoint.
+pub(super) fn fetch_email(access_token: &str) -> PResult<Option<String>> {
+    match http_agent()
+        .get(USERINFO_URL)
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .call()
+    {
+        Ok(r) => {
+            let v: Value = r
+                .into_json()
+                .map_err(|e| ProviderError::Other(format!("parsing userinfo: {e}")))?;
+            Ok(v["email"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from))
+        }
+        Err(ureq::Error::Status(401, _)) => Err(ProviderError::Auth),
+        Err(ureq::Error::Status(code, _)) => Err(ProviderError::Other(format!(
+            "userinfo returned HTTP {code}"
+        ))),
+        Err(e) => Err(ProviderError::Transient(e.to_string())),
+    }
+}
+
+/// A Google refresh-token grant's response, reduced to what the blob stores.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Refreshed {
+    pub(super) access_token: String,
+    /// Google normally keeps the refresh token; present only if it rotated.
+    pub(super) refresh_token: Option<String>,
+    pub(super) expires_in: i64,
+}
+
+pub(super) fn parse_refresh_response(v: &Value) -> PResult<Refreshed> {
+    let access_token = v["access_token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ProviderError::Other("token response has no access_token".into()))?
+        .to_string();
+    Ok(Refreshed {
+        access_token,
+        refresh_token: v["refresh_token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        expires_in: v["expires_in"].as_i64().unwrap_or(3599),
+    })
+}
+
+// --- Client secret, read from the installed agy ------------------------------
+
+/// Google installed-app client secrets: this prefix plus 28 URL-safe chars.
+const SECRET_PREFIX: &[u8] = b"GOCSPX-";
+const SECRET_BODY_LEN: usize = 28;
+
+fn is_secret_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// Every distinct client-secret-shaped string in `bytes`, in order.
+pub(super) fn scan_client_secrets(bytes: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while let Some(pos) = bytes[i..]
+        .windows(SECRET_PREFIX.len())
+        .position(|w| w == SECRET_PREFIX)
+    {
+        let start = i + pos;
+        let body_start = start + SECRET_PREFIX.len();
+        let body_len = bytes[body_start..]
+            .iter()
+            .take_while(|b| is_secret_char(**b))
+            .count();
+        // Go packs string literals back to back, so the secret is usually
+        // followed by more identifier-like bytes: take the first 28. A wrong
+        // guess is harmless (the token endpoint answers invalid_client).
+        if body_len >= SECRET_BODY_LEN {
+            let s =
+                String::from_utf8_lossy(&bytes[start..body_start + SECRET_BODY_LEN]).into_owned();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        i = body_start;
+    }
+    out
+}
+
+/// Where the `agy` binary may be: every `$PATH` entry, then `~/.local/bin`
+/// (agy's installer default).
+fn agy_binary_paths() -> Vec<std::path::PathBuf> {
+    let name = format!("agy{}", std::env::consts::EXE_SUFFIX);
+    let mut paths: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).map(|d| d.join(&name)).collect())
+        .unwrap_or_default();
+    for home in ["HOME", "USERPROFILE"] {
+        if let Some(h) = std::env::var_os(home) {
+            paths.push(std::path::Path::new(&h).join(".local/bin").join(&name));
+        }
+    }
+    paths
+}
+
+/// Scan a file for client secrets without loading it whole (agy is ~250MB).
+fn scan_file(path: &std::path::Path) -> std::io::Result<Vec<String>> {
+    use std::io::Read;
+    const CHUNK: usize = 8 << 20;
+    const OVERLAP: usize = 64;
+    let mut f = std::fs::File::open(path)?;
+    let mut out: Vec<String> = Vec::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(CHUNK + OVERLAP);
+    let mut chunk = vec![0u8; CHUNK];
+    loop {
+        let n = f.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        for s in scan_client_secrets(&buf) {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        // Keep a tail so a secret straddling two chunks is still seen whole.
+        let keep = buf.len().min(OVERLAP);
+        buf.drain(..buf.len() - keep);
+    }
+    Ok(out)
+}
+
+/// The secret that last worked, and the candidates read from agy (scanned
+/// once per process; agy updates are picked up on the next launch).
+static WORKING_SECRET: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn client_secret_candidates() -> &'static [String] {
+    static CANDIDATES: OnceLock<Vec<String>> = OnceLock::new();
+    CANDIDATES.get_or_init(|| {
+        agy_binary_paths()
+            .iter()
+            .filter(|p| p.is_file())
+            .find_map(|p| scan_file(p).ok().filter(|v| !v.is_empty()))
+            .unwrap_or_default()
+    })
+}
+
+enum Attempt {
+    Done(PResult<Refreshed>),
+    /// `invalid_client`: this secret isn't the client's; try the next one.
+    WrongSecret,
+}
+
+fn refresh_with(refresh_token: &str, secret: &str) -> Attempt {
+    let resp = http_agent().post(TOKEN_URL).send_form(&[
+        ("client_id", CLIENT_ID),
+        ("client_secret", secret),
+        ("refresh_token", refresh_token),
+        ("grant_type", "refresh_token"),
+    ]);
+    Attempt::Done(match resp {
+        Ok(r) => r
+            .into_json::<Value>()
+            .map_err(|e| ProviderError::Transient(format!("parsing token response: {e}")))
+            .and_then(|v| parse_refresh_response(&v)),
+        // RFC 6749 §5.2: invalid_grant (revoked / expired refresh token) is
+        // terminal; Google answers it with 400. A wrong secret is 401
+        // invalid_client.
+        Err(ureq::Error::Status(400 | 401, r)) => {
+            let body = r.into_string().unwrap_or_default();
+            if body.contains("invalid_client") {
+                return Attempt::WrongSecret;
+            }
+            if body.contains("invalid_grant") || body.contains("unauthorized_client") {
+                Err(ProviderError::Auth)
+            } else {
+                Err(ProviderError::Other(
+                    "Google token endpoint rejected the refresh".into(),
+                ))
+            }
+        }
+        Err(ureq::Error::Status(429, _)) => Err(ProviderError::RateLimited {
+            retry_after_secs: None,
+        }),
+        Err(ureq::Error::Status(code, _)) => Err(ProviderError::Transient(format!(
+            "Google token endpoint returned HTTP {code}"
+        ))),
+        Err(e) => Err(ProviderError::Transient(e.to_string())),
+    })
+}
+
+/// POST a refresh-token grant to Google's token endpoint with agy's client,
+/// using the client secret read from the installed agy.
+pub(super) fn refresh(refresh_token: &str) -> PResult<Refreshed> {
+    if refresh_token.trim().is_empty() {
+        return Err(ProviderError::Auth);
+    }
+    // The secret that worked last time first, then the rest from agy.
+    let mut candidates: Vec<String> = WORKING_SECRET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .into_iter()
+        .collect();
+    for c in client_secret_candidates() {
+        if !candidates.contains(c) {
+            candidates.push(c.clone());
+        }
+    }
+    for secret in &candidates {
+        match refresh_with(refresh_token, secret) {
+            Attempt::WrongSecret => continue,
+            Attempt::Done(result) => {
+                if result.is_ok() {
+                    *WORKING_SECRET.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(secret.clone());
+                }
+                return result;
+            }
+        }
+    }
+    Err(ProviderError::Other(if candidates.is_empty() {
+        "cannot refresh Antigravity login: agy is not installed (its OAuth client secret is read from the agy binary)".into()
+    } else {
+        "cannot refresh Antigravity login: no client secret in the installed agy matched".into()
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Pure parsers
+// ---------------------------------------------------------------------------
+
+/// The quota project `loadCodeAssist` assigned this account.
+pub(super) fn project_of(load: &Value) -> Option<String> {
+    load["cloudaicompanionProject"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        // Older shapes nest it as a `Project` message.
+        .or_else(|| {
+            load["cloudaicompanionProject"]["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+}
+
+/// The tier id that decides the account's quota (`paidTier`, which is what
+/// agy's usage screen reflects, else `currentTier`).
+pub(super) fn tier_id(load: &Value) -> Option<&str> {
+    load["paidTier"]["id"]
+        .as_str()
+        .or_else(|| load["currentTier"]["id"].as_str())
+        .filter(|s| !s.is_empty())
+}
+
+pub(super) fn is_free_tier(load: &Value) -> bool {
+    tier_id(load) == Some("free-tier")
+}
+
+/// The plan from `loadCodeAssist`. Free accounts still get a weekly Gemini
+/// allowance, so every tier is `active`; only an account `loadCodeAssist`
+/// reports no tier for at all (ineligible) is not.
+pub(super) fn parse_plan(load: &Value) -> Option<PlanStatus> {
+    let Some(id) = tier_id(load) else {
+        // An ineligible account: no tier, a reason code instead.
+        return load["ineligibleTiers"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .map(|_| PlanStatus {
+                label: None,
+                active: false,
+            });
+    };
+    let lower = id.to_ascii_lowercase();
+    let label = if lower == "free-tier" {
+        "Free".to_string()
+    } else if lower.contains("ultra") {
+        "Ultra".to_string()
+    } else if lower.contains("pro") {
+        "Pro".to_string()
+    } else if lower.contains("plus") {
+        "Plus".to_string()
+    } else {
+        load["paidTier"]["name"]
+            .as_str()
+            .or_else(|| load["currentTier"]["name"].as_str())
+            .unwrap_or(id)
+            .to_string()
+    };
+    Some(PlanStatus {
+        label: Some(label),
+        active: true,
+    })
+}
+
+/// Which of usagio's fixed windows a bucket's `window` value is.
+fn window_kind(window: &str) -> Option<&'static str> {
+    match window.to_ascii_lowercase().as_str() {
+        "5h" | "five_hour" | "five-hour" | "5_hour" | "session" => Some("session"),
+        "weekly" | "week" | "7d" | "seven_day" => Some("weekly"),
+        _ => None,
+    }
+}
+
+fn short_window_label(window: &str) -> String {
+    match window_kind(window) {
+        Some("session") => "5h".to_string(),
+        Some("weekly") => "7d".to_string(),
+        _ => window.to_string(),
+    }
+}
+
+/// One parsed bucket, before it is placed as a fixed window or a scoped one.
+#[derive(Debug, Clone, PartialEq)]
+struct Bucket {
+    id: String,
+    window: String,
+    utilization: Option<f64>,
+    resets_at: Option<DateTime<Utc>>,
+}
+
+fn parse_bucket(b: &Value) -> Option<Bucket> {
+    if b["disabled"].as_bool() == Some(true) {
+        return None;
+    }
+    let window = b["window"].as_str().unwrap_or("").to_string();
+    let id = b["bucketId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("bucket-{window}"));
+    // Utilization is what's used: (1 - remaining) * 100. `remainingAmount`
+    // alone has no denominator, so it yields no percentage.
+    let utilization = b["remainingFraction"]
+        .as_f64()
+        .map(|r| ((1.0 - r.clamp(0.0, 1.0)) * 100.0).clamp(0.0, 100.0));
+    let resets_at = b["resetTime"]
+        .as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc));
+    Some(Bucket {
+        id,
+        window,
+        utilization,
+        resets_at,
+    })
+}
+
+/// The index of the group that drives the fixed session/weekly windows: the
+/// Gemini group (agy's default models), else the first group.
+fn primary_group(groups: &[Value]) -> Option<usize> {
+    if groups.is_empty() {
+        return None;
+    }
+    let is_gemini = |g: &Value| {
+        g["displayName"]
+            .as_str()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("gemini"))
+            || g["buckets"].as_array().is_some_and(|bs| {
+                bs.iter().any(|b| {
+                    b["bucketId"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("gemini"))
+                })
+            })
+    };
+    Some(groups.iter().position(is_gemini).unwrap_or(0))
+}
+
+/// The quota summary as usagio windows.
+///
+/// The primary (Gemini) group's `5h` bucket becomes the `session` window and
+/// its `weekly` bucket the `weekly` window — the pair the core's lock and
+/// auto-switch logic reads. Every other group's buckets (e.g. "Claude and
+/// GPT models" on paid plans) become `scoped_limits`, labelled with the group.
+///
+/// `free_tier`: free accounts are sent groups their plan can't use (the
+/// third-party model group comes back full, with its models disabled); agy's
+/// own usage screen hides them, so only the primary group is kept.
+pub(super) fn parse_quota_summary(
+    body: &Value,
+    free_tier: bool,
+) -> (Vec<UsageWindow>, ReportedUsage) {
+    let groups: Vec<Value> = body["groups"].as_array().cloned().unwrap_or_default();
+    let primary = primary_group(&groups);
+    let mut windows: Vec<UsageWindow> = Vec::new();
+    let mut scoped: Vec<UsageWindow> = Vec::new();
+    // bucketId -> the key a reset grant reports it as clearing, plus its pct.
+    let mut clear_keys: Vec<(String, String, Option<f64>)> = Vec::new();
+
+    for (gi, g) in groups.iter().enumerate() {
+        let is_primary = Some(gi) == primary;
+        if free_tier && !is_primary {
+            continue;
+        }
+        let group_name = g["displayName"].as_str().unwrap_or("Models");
+        for b in g["buckets"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let Some(bucket) = parse_bucket(b) else {
+                continue;
+            };
+            let kind = window_kind(&bucket.window);
+            match (is_primary, kind) {
+                (true, Some(id)) if !windows.iter().any(|w| w.id == id) => {
+                    windows.push(UsageWindow {
+                        id: id.to_string(),
+                        label: short_window_label(&bucket.window),
+                        utilization: bucket.utilization,
+                        resets_at: bucket.resets_at,
+                    });
+                    let key = if id == "session" {
+                        SESSION_LIMIT_KEY
+                    } else {
+                        WEEKLY_LIMIT_KEY
+                    };
+                    clear_keys.push((bucket.id.clone(), key.to_string(), bucket.utilization));
+                }
+                _ => {
+                    scoped.push(UsageWindow {
+                        id: bucket.id.clone(),
+                        label: format!("{group_name} {}", short_window_label(&bucket.window)),
+                        utilization: bucket.utilization,
+                        resets_at: bucket.resets_at,
+                    });
+                    clear_keys.push((bucket.id.clone(), bucket.id.clone(), bucket.utilization));
+                }
+            }
+        }
+    }
+    // Fixed windows in session, weekly order.
+    windows.sort_by_key(|w| w.id != "session");
+
+    let reset_grants = parse_banked_resets(body, &clear_keys);
+    (
+        windows,
+        ReportedUsage {
+            scoped_limits: scoped,
+            reset_grants,
+            ..ReportedUsage::default()
+        },
+    )
+}
+
+/// `bankedResets` as reset grants (read-only: usagio never claims them).
+fn parse_banked_resets(
+    body: &Value,
+    clear_keys: &[(String, String, Option<f64>)],
+) -> Vec<ResetGrant> {
+    let Some(resets) = body["bankedResets"].as_array() else {
+        return Vec::new();
+    };
+    resets
+        .iter()
+        .filter_map(|r| {
+            let id = r["resetId"].as_str().filter(|s| !s.is_empty())?;
+            // proto3 JSON drops a zero count, but a listed reset with no count
+            // is still one reset; an explicit 0 is spent.
+            let resets_left = match &r["remainingCount"] {
+                Value::Null => 1,
+                v => v
+                    .as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(0),
+            };
+            let clears = r["bucketIds"]
+                .as_array()
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(Value::as_str)
+                        .map(|bid| match clear_keys.iter().find(|(b, _, _)| b == bid) {
+                            Some((_, key, pct)) => ClearedLimit {
+                                key: key.clone(),
+                                pct: *pct,
+                            },
+                            None => ClearedLimit {
+                                key: bid.to_string(),
+                                pct: None,
+                            },
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ResetGrant {
+                id: format!("antigravity-{id}-{resets_left}"),
+                label: r["displayLabel"]
+                    .as_str()
+                    .unwrap_or("Antigravity quota reset")
+                    .to_string(),
+                resets_left,
+                usable_now: r["claimable"].as_bool().unwrap_or(false),
+                expires_at: r["expireTime"]
+                    .as_str()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&Utc)),
+                clears,
+            })
+        })
+        .collect()
+}
+
+/// Quota-summary fields usagio doesn't read yet, logged when they carry data.
+pub(super) const WATCHED_FIELDS: &[&str] = &["buckets", "modelAvailabilities", "bankedResets"];
+
+/// Fetch the account's usage: `loadCodeAssist` (plan + project), then
+/// `retrieveUserQuotaSummary`.
+pub(super) fn fetch_usage(access_token: &str) -> PResult<UsageSnapshot> {
+    let load = load_code_assist(access_token)?;
+    let plan = parse_plan(&load);
+    let project = project_of(&load).ok_or_else(|| {
+        ProviderError::Other(
+            "Antigravity has no Code Assist project for this account; run `agy` once".into(),
+        )
+    })?;
+    let body = retrieve_quota_summary(access_token, &project)?;
+    crate::providers::log_watched_fields("antigravity", &body, WATCHED_FIELDS);
+    let (windows, reported) = parse_quota_summary(&body, is_free_tier(&load));
+    Ok(UsageSnapshot {
+        windows,
+        fetched_at: Utc::now(),
+        plan,
+        reported,
+    })
+}

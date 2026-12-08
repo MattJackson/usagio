@@ -1,0 +1,453 @@
+//! Antigravity (Google's `agy` CLI — Gemini models on Google AI plans).
+//!
+//! ## Where agy keeps its login
+//!
+//! One OS keychain item, written by go-keyring: service `gemini`, account
+//! `antigravity`. On macOS go-keyring stores `go-keyring-base64:` +
+//! base64(JSON); other backends may store the JSON as-is. The JSON is a Go
+//! `oauth2.Token` plus identity:
+//!
+//! ```json
+//! {"token":{"access_token":"ya29…","token_type":"Bearer","refresh_token":"1//…",
+//!           "expiry":"2026-12-08T11:22:27.791225-08:00","expires_in":3599},
+//!  "auth_method":"consumer","id_token_email":"user@example.com"}
+//! ```
+//!
+//! usagio stores that keychain value verbatim as the account's secret blob
+//! and writes it back verbatim to switch, so agy reads exactly what it wrote.
+//! A running agy notices the item change and reloads its in-memory session
+//! (its log line "Stored token metadata changed externally; updating
+//! in-memory auth session"); a new `agy` simply reads the item at startup.
+//!
+//! Refresh: Google's token endpoint with agy's consumer OAuth client
+//! (`api::CLIENT_ID`). Its installed-app client secret is not in this source:
+//! it is read at runtime from the installed `agy` binary, so refreshing a
+//! stored login needs agy installed. Google refresh tokens are not
+//! single-use, so a usagio refresh never invalidates the copy agy holds.
+//!
+//! Usage: direct RPCs against Google Code Assist with each account's own
+//! token, so inactive accounts are polled too — see `api`.
+
+mod api;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use base64::Engine;
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde_json::Value;
+
+use crate::providers::trait_def::{
+    AccountKey, ActiveSlot, Capabilities, CaptureMode, CapturedAccount, CredentialFreshness,
+    CredentialSync, IdentitySnapshot, LoginCapture, PResult, PlanCheck, PlanStatus, Provider,
+    ProviderError, SecretBackend, TokenGrant, TokenLifecycle, UsageSnapshot, UsageSource,
+};
+
+/// go-keyring's (service, account) for agy's login.
+const KEYRING_SERVICE: &str = "gemini";
+const KEYRING_ACCOUNT: &str = "antigravity";
+
+/// go-keyring's marker for a base64-encoded value (macOS backend).
+const B64_PREFIX: &str = "go-keyring-base64:";
+
+pub(crate) fn new() -> Box<dyn Provider> {
+    Box::new(AntigravityProvider)
+}
+
+pub(crate) struct AntigravityProvider;
+
+// ---------------------------------------------------------------------------
+// Blob codec
+// ---------------------------------------------------------------------------
+
+/// The keychain value decoded: its JSON, and whether it was base64-wrapped
+/// (so a patched blob is written back in the same encoding).
+#[derive(Debug, Clone, PartialEq)]
+struct Decoded {
+    json: Value,
+    wrapped: bool,
+}
+
+fn decode_blob(blob: &str) -> PResult<Decoded> {
+    let blob = blob.trim();
+    let (text, wrapped) = match blob.strip_prefix(B64_PREFIX) {
+        Some(b64) => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|e| ProviderError::Other(format!("agy credential is not base64: {e}")))?;
+            let text = String::from_utf8(bytes)
+                .map_err(|e| ProviderError::Other(format!("agy credential is not UTF-8: {e}")))?;
+            (text, true)
+        }
+        None => (blob.to_string(), false),
+    };
+    let json: Value = serde_json::from_str(&text)
+        .map_err(|e| ProviderError::Other(format!("agy credential is not JSON: {e}")))?;
+    if !json.is_object() {
+        return Err(ProviderError::Other(
+            "agy credential is not a JSON object".into(),
+        ));
+    }
+    Ok(Decoded { json, wrapped })
+}
+
+fn encode_blob(d: &Decoded) -> String {
+    let text = d.json.to_string();
+    if d.wrapped {
+        format!(
+            "{B64_PREFIX}{}",
+            base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
+        )
+    } else {
+        text
+    }
+}
+
+fn token_str<'a>(d: &'a Decoded, field: &str) -> Option<&'a str> {
+    d.json["token"][field].as_str().filter(|s| !s.is_empty())
+}
+
+fn access_token(d: &Decoded) -> PResult<String> {
+    token_str(d, "access_token")
+        .map(String::from)
+        .ok_or_else(|| ProviderError::Other("agy credential has no access_token".into()))
+}
+
+fn email_of(d: &Decoded) -> Option<String> {
+    d.json["id_token_email"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// The access token's absolute expiry (unix seconds) from `token.expiry`.
+fn expires_at(d: &Decoded) -> Option<i64> {
+    d.json["token"]["expiry"]
+        .as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.timestamp())
+}
+
+fn expires_in_secs(d: &Decoded) -> i64 {
+    // Unknown expiry reads as expired so callers refresh eagerly.
+    expires_at(d)
+        .map(|exp| exp.saturating_sub(Utc::now().timestamp()))
+        .unwrap_or(0)
+}
+
+/// Write a fresh grant into the blob, keeping every other field (and the
+/// keychain encoding) as agy wrote it.
+fn patch_blob(blob: &str, grant: &TokenGrant) -> PResult<String> {
+    let mut d = decode_blob(blob)?;
+    let obj = d
+        .json
+        .as_object_mut()
+        .ok_or_else(|| ProviderError::Other("agy credential is not a JSON object".into()))?;
+    let token = obj
+        .entry("token")
+        .or_insert_with(|| Value::Object(Default::default()));
+    let token = token
+        .as_object_mut()
+        .ok_or_else(|| ProviderError::Other("agy credential `token` is not an object".into()))?;
+    token.insert("access_token".into(), Value::String(grant.access.clone()));
+    if let Some(rt) = grant.refresh.as_ref().filter(|r| !r.is_empty()) {
+        token.insert("refresh_token".into(), Value::String(rt.clone()));
+    }
+    token
+        .entry("token_type")
+        .or_insert_with(|| Value::String("Bearer".into()));
+    let expiry = Utc::now() + chrono::Duration::seconds(grant.expires_in_secs.max(0));
+    // Go's time.Time JSON form (RFC 3339 with fractional seconds).
+    token.insert(
+        "expiry".into(),
+        Value::String(expiry.to_rfc3339_opts(SecondsFormat::Micros, true)),
+    );
+    token.insert(
+        "expires_in".into(),
+        Value::from(grant.expires_in_secs.max(0)),
+    );
+    Ok(encode_blob(&d))
+}
+
+fn identity_of(d: &Decoded, email: Option<String>) -> IdentitySnapshot {
+    IdentitySnapshot {
+        email,
+        uuid: None,
+        display_name: None,
+        native_blob: serde_json::json!({
+            "auth_method": d.json["auth_method"],
+        }),
+    }
+}
+
+/// Decode a captured blob into an account. The email comes from the blob's
+/// `id_token_email`, else (one network call) Google's userinfo endpoint.
+fn capture_blob(blob: String) -> PResult<CapturedAccount> {
+    let d = decode_blob(&blob)?;
+    let access = access_token(&d)?;
+    let email = match email_of(&d) {
+        Some(e) => Some(e),
+        None => api::fetch_email(&access).ok().flatten(),
+    };
+    let tokens = TokenGrant {
+        access,
+        refresh: token_str(&d, "refresh_token").map(String::from),
+        expires_in_secs: expires_in_secs(&d),
+    };
+    Ok(CapturedAccount {
+        identity: identity_of(&d, email),
+        secret_blob: blob,
+        tokens,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Keychain slot
+// ---------------------------------------------------------------------------
+
+/// Whether usagio's secret store reaches the item agy uses. macOS (security(1)
+/// generic password) and Linux (Secret Service, attributes service/username)
+/// address it by the same (service, account) pair go-keyring does; Windows'
+/// Credential Manager target names differ (go-keyring: `gemini:antigravity`),
+/// so the slot is not wired there.
+fn slot_supported() -> bool {
+    crate::platform::current().os_display_name() != "Windows"
+}
+
+fn slot_read() -> PResult<Option<String>> {
+    if !slot_supported() {
+        return Ok(None);
+    }
+    crate::platform::current()
+        .secrets()
+        .get(KEYRING_SERVICE, KEYRING_ACCOUNT)
+        .map_err(|e| ProviderError::Other(format!("reading agy keychain item: {e:#}")))
+}
+
+fn slot_write(blob: &str) -> PResult<()> {
+    if !slot_supported() {
+        return Err(ProviderError::Unsupported);
+    }
+    crate::platform::current()
+        .secrets()
+        .set(KEYRING_SERVICE, KEYRING_ACCOUNT, blob.trim())
+        .map_err(|e| ProviderError::Other(format!("writing agy keychain item: {e:#}")))
+}
+
+// ---------------------------------------------------------------------------
+// Provider
+// ---------------------------------------------------------------------------
+
+impl Provider for AntigravityProvider {
+    fn provider_id(&self) -> &'static str {
+        "antigravity"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Antigravity"
+    }
+
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/antigravity.png"))
+    }
+
+    fn cli_login_hint(&self) -> Option<&'static str> {
+        Some("agy")
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            supports_usage: true,
+            supports_switching: true,
+            supports_launch: false,
+            supports_remove: true,
+            supports_email_capture: true,
+            secret_backend: SecretBackend::Keychain,
+            capture_mode: CaptureMode::CredsOnDisk,
+        }
+    }
+
+    fn window_order(&self) -> &'static [&'static str] {
+        &["session", "weekly"]
+    }
+
+    fn login_capture(&self) -> Option<&dyn LoginCapture> {
+        Some(self)
+    }
+
+    fn token_lifecycle(&self) -> Option<&dyn TokenLifecycle> {
+        Some(self)
+    }
+
+    fn usage_source(&self) -> Option<&dyn UsageSource> {
+        Some(self)
+    }
+
+    fn plan_check(&self) -> Option<&dyn PlanCheck> {
+        Some(self)
+    }
+
+    fn active_slot(&self) -> Option<&dyn ActiveSlot> {
+        Some(self)
+    }
+
+    fn credential_sync(&self) -> Option<&dyn CredentialSync> {
+        Some(self)
+    }
+}
+
+impl LoginCapture for AntigravityProvider {
+    fn capture_current_login(&self) -> PResult<Option<CapturedAccount>> {
+        match slot_read()? {
+            Some(blob) => capture_blob(blob).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+impl TokenLifecycle for AntigravityProvider {
+    fn parse_stored_blob(&self, blob: &str) -> PResult<TokenGrant> {
+        let d = decode_blob(blob)?;
+        Ok(TokenGrant {
+            access: access_token(&d)?,
+            refresh: token_str(&d, "refresh_token").map(String::from),
+            expires_in_secs: expires_in_secs(&d),
+        })
+    }
+
+    fn patch_stored_blob(&self, blob: &str, grant: &TokenGrant) -> PResult<String> {
+        patch_blob(blob, grant)
+    }
+
+    fn refresh_token(&self, refresh: &str) -> PResult<TokenGrant> {
+        let r = api::refresh(refresh)?;
+        Ok(TokenGrant {
+            access: r.access_token,
+            // Google keeps the refresh token unless it says otherwise.
+            refresh: Some(r.refresh_token.unwrap_or_else(|| refresh.to_string())),
+            expires_in_secs: r.expires_in,
+        })
+    }
+
+    /// Google refresh tokens are reusable, so refreshing the active login
+    /// while agy holds the same refresh token is safe.
+    fn supports_active_refresh(&self) -> bool {
+        true
+    }
+
+    fn refresh_token_reusable(&self) -> bool {
+        true
+    }
+}
+
+impl UsageSource for AntigravityProvider {
+    fn fetch_usage(&self, access_token: &str) -> PResult<UsageSnapshot> {
+        api::fetch_usage(access_token)
+    }
+}
+
+impl PlanCheck for AntigravityProvider {
+    fn check_plan(&self, access_token: &str) -> Option<PlanStatus> {
+        api::load_code_assist(access_token)
+            .ok()
+            .and_then(|load| api::parse_plan(&load))
+    }
+}
+
+impl ActiveSlot for AntigravityProvider {
+    fn write_active_account(&self, blob: &str, _identity: &IdentitySnapshot) -> PResult<()> {
+        if blob.trim().is_empty() {
+            return Err(ProviderError::NotLoggedIn);
+        }
+        // Refuse anything agy couldn't load rather than break its login.
+        let d = decode_blob(blob)?;
+        access_token(&d)?;
+        slot_write(blob)
+    }
+
+    fn read_active_identity(&self) -> PResult<Option<IdentitySnapshot>> {
+        let Some(blob) = slot_read()? else {
+            return Ok(None);
+        };
+        let d = decode_blob(&blob)?;
+        Ok(Some(identity_of(&d, email_of(&d))))
+    }
+
+    fn read_active_slot(&self) -> PResult<Option<String>> {
+        slot_read()
+    }
+}
+
+impl CredentialSync for AntigravityProvider {
+    /// agy keeps its login in the keychain, not a file: nothing to watch.
+    /// The active login's rotations are adopted through `ActiveSlot` instead.
+    fn credential_paths(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    fn identify_credential(&self, blob: &str) -> Option<AccountKey> {
+        let d = decode_blob(blob).ok()?;
+        let email = email_of(&d)?;
+        Some(AccountKey::new(self.provider_id(), email))
+    }
+
+    fn credential_freshness(&self, blob: &str) -> CredentialFreshness {
+        let Ok(d) = decode_blob(blob) else {
+            return CredentialFreshness::Invalid;
+        };
+        if token_str(&d, "access_token").is_none() || email_of(&d).is_none() {
+            return CredentialFreshness::Invalid;
+        }
+        let Some(exp) = expires_at(&d) else {
+            return CredentialFreshness::Unknown;
+        };
+        let remaining = exp.saturating_sub(Utc::now().timestamp());
+        if remaining <= 0 {
+            CredentialFreshness::Expired
+        } else if remaining < crate::credentials::REFRESH_SKEW_SECS {
+            CredentialFreshness::ExpiresIn(Duration::from_secs(remaining as u64))
+        } else {
+            CredentialFreshness::Fresh
+        }
+    }
+
+    /// Absorb a newer blob for an already-captured account (never creates
+    /// one), and only if its expiry is at least as new as what's stored.
+    fn absorb_credential(&self, account: &AccountKey, blob: &str) -> PResult<()> {
+        if account.provider != self.provider_id() {
+            return Ok(());
+        }
+        if self.identify_credential(blob).as_ref() != Some(account) {
+            return Err(ProviderError::Other(
+                "credential identity does not match the destination account".into(),
+            ));
+        }
+        let Ok(d) = decode_blob(blob) else {
+            return Ok(());
+        };
+        let Ok(access) = access_token(&d) else {
+            return Ok(());
+        };
+        let Some(refresh) = token_str(&d, "refresh_token").map(String::from) else {
+            return Ok(());
+        };
+        let exp = expires_at(&d).unwrap_or(0);
+        let blob_owned = blob.to_string();
+        crate::credentials::with_state_lock_absorb(|st| {
+            if let Some(a) = st.find_provider_account_mut(self.provider_id(), &account.key) {
+                if exp >= a.expires_at {
+                    a.secret_blob = blob_owned;
+                    a.access_token = access;
+                    a.refresh_token = refresh;
+                    a.expires_at = exp;
+                    a.needs_relogin = false;
+                }
+            }
+            Ok(())
+        })
+    }
+}

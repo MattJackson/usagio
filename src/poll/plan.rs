@@ -3,7 +3,7 @@
 use crate::notifications::notify;
 use crate::poll::trackers::{claim_subscription_check, clear_inactive_fetch_backoff};
 use crate::providers::trait_def::PlanStatus;
-use crate::providers::{Provider, CLAUDE_SLUG};
+use crate::providers::Provider;
 use crate::state_ops::with_state_lock;
 use crate::store::State;
 use crate::switching::provider::provider_by_slug;
@@ -78,8 +78,7 @@ pub(crate) fn detect_lapsed_plan(
 
 /// Persist an account's plan (label + lapsed flag) for any provider, and
 /// notify on a lapse/renewal transition. `refreshed` carries tokens rotated
-/// this cycle when the caller is about to skip its own save (non-Claude
-/// accounts only; Claude token writes go through the poll merge).
+/// this cycle when the caller is about to skip its own save.
 pub(crate) fn persist_plan(
     slug: &str,
     key: &str,
@@ -98,11 +97,7 @@ pub(crate) fn persist_plan(
             }
             was != lapsed
         };
-        if slug == CLAUDE_SLUG {
-            if let Some(a) = st.find_mut(key) {
-                changed = apply(&mut a.no_subscription, &mut a.plan);
-            }
-        } else if let Some(a) = st.find_provider_account_mut(slug, key) {
+        if let Some(a) = st.find_provider_account_mut(slug, key) {
             changed = apply(&mut a.no_subscription, &mut a.plan);
             if let Some((at, rt, exp)) = refreshed {
                 let provider = provider_by_slug(slug)?;

@@ -1,8 +1,7 @@
-//! usagio — usage/limits across multiple Claude / Codex accounts (and every
-//! AI-coding CLI we grow support for), keyed by the account email, and
-//! account switching by writing the shared keychain login plus the
-//! `~/.claude.json` identity Claude Code reads. New `claude` sessions use the
-//! switched account; already-running sessions keep theirs until restarted.
+//! usagio — usage/limits across multiple accounts of every AI-coding CLI it has
+//! a provider for (`src/providers/`), keyed by the account email, and account
+//! switching by writing the vendor CLI's own login slot. New CLI sessions use
+//! the switched account; already-running sessions keep theirs until restarted.
 //!
 //! Renamed from `claude-usage` in v0.4.0. Config dir, launchd label, and
 //! Login Items entry migrate transparently on first run; the macOS Keychain
@@ -12,7 +11,6 @@
 mod account_order;
 mod autoswap;
 mod burn_rate;
-mod claude_profiles;
 mod context_ledger;
 mod countdown;
 mod credentials;
@@ -37,7 +35,6 @@ mod ui;
 mod usage_log;
 mod watchdog;
 
-mod claude_local;
 mod cli;
 mod display;
 mod endpoints;
@@ -266,18 +263,30 @@ fn run() -> Result<()> {
 }
 
 fn print_help() {
+    let names: Vec<&str> = providers::all()
+        .iter()
+        .filter(|p| p.capabilities().supports_switching)
+        .map(|p| p.display_name())
+        .collect();
+    let slugs: Vec<&str> = providers::all().iter().map(|p| p.provider_id()).collect();
+    let first = slugs.first().copied().unwrap_or("provider");
+    let first_hint = providers::all()
+        .first()
+        .and_then(|p| p.cli_login_hint())
+        .unwrap_or("its CLI");
     println!(
-        "usagio — usage & automatic account switching for Claude and Codex\n\n\
+        "usagio — usage & automatic account switching for {names}\n\n\
          Accounts are identified by their email; commands accept a full email or a\n\
-         unique prefix (e.g. `dev` for dev@example.com). Use `codex:email` or `claude:email` to select a provider.\n\n\
+         unique prefix (e.g. `dev` for dev@example.com). Use `<provider>:email` (e.g.\n\
+         `{first}:email`) to select a provider. Providers: {slugs}.\n\n\
          USAGE:\n  \
          usagio                   Show cached usage for every account (default)\n  \
          usagio list --refresh    Fetch usage now, then show it\n  \
-         usagio capture [prov]    Save the account you're logged into (default claude; e.g. `capture codex`)\n  \
+         usagio capture [prov]    Save the account you're logged into (default {first})\n  \
          usagio switch [email]    Make <email> the active login (no launch)\n  \
          usagio start [email]     Switch, then launch the selected provider CLI\n  \
          usagio continue [email]  Switch, then resume the selected provider session\n  \
-         usagio token [email]     Print an access token (the active one: the token Claude Code is using)\n  \
+         usagio token [email]     Print an access token (the active one: the token its CLI is using)\n  \
          usagio watch [OPTS]      Auto-swap at your trigger (default 95%), keep working (foreground)\n  \
                                         --trigger <pct>  --ceiling <pct>  --interval <secs>\n  \
          usagio menubar           Run the menu-bar/tray app (usage + auto-swap)\n  \
@@ -287,11 +296,11 @@ fn print_help() {
          usagio report            Usage patterns by weekday / hour / account\n  \
          usagio report --pace     Per-account burn-rate forecast (empty-in ETA)\n  \
          usagio context [OPTS]    Audit CLI auto-injected context (per turn)\n  \
-                                        --provider <slug>  claude|codex|opencode\n  \
+                                        --provider <slug>  {ctx}\n  \
                                         --project  <path>  scope in-tree instructions to this project\n  \
          usagio login             Sign in to a new account in your browser (adds it)\n  \
          usagio renew <email>     Sign that account in again in your browser (fresh login)\n  \
-                                        --provider <slug>  or use `codex:email`\n  \
+                                        --provider <slug>  or use `<provider>:email`\n  \
          usagio rm <email>        Forget an account\n\n\
          With no [email], switch/start/continue auto-pick, from cached usage, the\n  \
          ready account (15+ min of room before the trigger) whose weekly limit\n  \
@@ -299,8 +308,11 @@ fn print_help() {
          one that lasts longest; never an account at its limit.\n  \
          With an [email], a pick already at/over the trigger holds until it's\n  \
          exhausted; one under the trigger swaps at the trigger as usual.\n\n\
-         Onboarding: log into an account with `claude` as usual, then\n  \
-         `usagio capture`. Repeat once per account.\n"
+         Onboarding: log into an account with the vendor CLI as usual (e.g.\n  \
+         `{first_hint}`), then `usagio capture [<provider>]`. Repeat once per account.\n",
+        names = names.join(", "),
+        slugs = slugs.join(", "),
+        ctx = crate::context_ledger::context_provider_slugs().join("|"),
     );
 }
 

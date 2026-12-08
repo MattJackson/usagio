@@ -4,25 +4,20 @@ use super::actions::run_on_ui_thread;
 use super::poller::request_poll_now;
 use crate::notifications::notify;
 use crate::providers;
-use crate::providers::CLAUDE_SLUG;
 use crate::store::State;
 use anyhow::Result;
 use chrono::DateTime;
 use std::time::Duration;
 
 /// Sign-in window store for a renew: the store the account was added with
-/// (Claude: `Account::login_store`; any other provider: its slot's
-/// `login_stores`), else one keyed by the account's email: workspaces of one
+/// (its slot's `login_stores`), else one keyed by the account's email: workspaces of one
 /// email share its vendor session (the sign-in page picks the workspace), and
 /// keys from before workspace keying keep theirs.
 pub(crate) fn renew_login_store(st: &State, slug: &str, key: &str) -> String {
-    let added = if slug == CLAUDE_SLUG {
-        st.find(key).and_then(|a| a.login_store.clone())
-    } else {
-        st.provider_accounts(slug)
-            .and_then(|pa| pa.login_store(key))
-            .map(String::from)
-    };
+    let added = st
+        .provider_accounts(slug)
+        .and_then(|pa| pa.login_store(key))
+        .map(String::from);
     added.unwrap_or_else(|| crate::providers::trait_def::key_email(key).to_string())
 }
 
@@ -225,17 +220,12 @@ fn track_flow_store(store: [u8; 16], progress: std::sync::Arc<crate::login::Prog
 /// Every sign-in store still wanted: each saved account's (the one its
 /// "Renew login…" opens, [`renew_login_store`]) plus those of running flows.
 pub(crate) fn sign_in_stores_to_keep(st: &State) -> std::collections::HashSet<[u8; 16]> {
-    let claude = st
-        .accounts
-        .iter()
-        .map(|a| (CLAUDE_SLUG, a.key().to_string()));
-    let others = st.providers.iter().flat_map(|(slug, p)| {
+    let accounts = st.providers.iter().flat_map(|(slug, p)| {
         p.accounts
             .iter()
             .map(move |a| (slug.as_str(), a.key.clone()))
     });
-    let mut keep: std::collections::HashSet<[u8; 16]> = claude
-        .chain(others)
+    let mut keep: std::collections::HashSet<[u8; 16]> = accounts
         .map(|(slug, key)| crate::login::store_id(slug, &renew_login_store(st, slug, &key)))
         .collect();
     let mut flows = FLOW_STORES.lock().unwrap_or_else(|e| e.into_inner());

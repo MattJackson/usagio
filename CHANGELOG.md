@@ -5,6 +5,24 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-08
+
+### Added
+
+- Antigravity (Google's `agy` CLI, Gemini on Google AI Pro/Ultra) as a provider: capture its login, see each account's Gemini quota (polled with each account's own token, so inactive accounts stay current), switch accounts by rewriting agy's keychain login, and refresh logins. Refreshing needs `agy` installed.
+- `usagio report --provider <slug>` picks which provider's accounts the report covers (default: the first provider with history).
+
+### Changed
+
+- Every provider now runs through one code path. Claude used its own (account storage, polling, switching, token refresh, plan/profile refresh); it now uses the same one as Codex and the rest, with Claude-only behaviour (profile refresh, prepaid balance, reset claims) behind provider hooks.
+- `state.json` moves to schema 3: Claude's accounts move from the top-level list into `providers.claude`, like every other provider's. The move happens once, on first run; older usagio versions can't read the new file.
+- Threshold, pace and reset-back notifications, the usage history and swap counts now cover every provider, not only Claude. History lines carry a `provider` field.
+- Auto-swap leaves an account earlier. Providers report whole percents, so a reading of 99 can be one request from the limit: 99 now counts as used up (never a target, leave now) and a draining account moves at 98 instead of 99. Over the trigger, the active account is read every 30 s instead of 60, and when the active account is draining or blocked, candidate checks are no longer held back by the per-minute request cap (the per-cycle and hourly caps still apply).
+- Faster, precise usage near the limit: once the active Claude account is within 5 points of the trigger, usagio reads its usage from the rate-limit headers of a minimal Messages request (Haiku, zero output tokens, ~33 input tokens) instead of the usage endpoint, which rate-limits polling. An account the usage endpoint answers 429 for is read the same way. A window the API reports as rejected counts as 100%.
+- An expired Antigravity login on the active account is refreshed by usagio when agy isn't running to refresh it (Google refresh tokens survive reuse, so agy's copy stays valid).
+- Claude's Opus weekly limit shows as a per-model limit ("Opus 7d") with the others, instead of its own column.
+- `usagio list` shows one section per provider. `switch`, `capture` and `renew` with no account or provider use the first registered provider that applies (Claude).
+
 ## [1.1.14] - 2026-12-04
 
 ### Added

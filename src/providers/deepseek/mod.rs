@@ -25,6 +25,10 @@ struct DeepSeekProvider;
 // TODO: derive account_id = `<nickname>-<last-4-of-key>`, persist
 // the key to the keychain under `deepseek/<account_id>`.
 impl Provider for DeepSeekProvider {
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/deepseek.png").as_slice())
+    }
+
     fn provider_id(&self) -> &'static str {
         "deepseek"
     }

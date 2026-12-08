@@ -1,5 +1,6 @@
 use super::*;
-use crate::poll::trackers::reset_usage_fetch_tracker;
+use crate::poll::trackers::{fetch_tracker_key, reset_usage_fetch_tracker};
+use crate::providers::CLAUDE_SLUG;
 use crate::store::State;
 use crate::test_support::{
     account_with_cache, cu, hit_count, seed_claude_state, spawn_mock_usage_server, uniq,
@@ -25,12 +26,12 @@ fn list_with_a_refresh_flag_fetches_once_and_without_it_never_does() {
         cmd_list(&["--refresh".to_string()]).unwrap();
         assert_eq!(hit_count(&hits), 1);
         let st = State::load().unwrap();
-        st.find(&email).unwrap();
+        st.find_provider_account(CLAUDE_SLUG, &email).unwrap();
         // The short flag is the same request, and it forces a fetch even
         // though the cache is now fresh.
         cmd_list(&["-r".to_string()]).unwrap();
         crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeUsage, None);
         assert_eq!(hit_count(&hits), 2);
     });
-    reset_usage_fetch_tracker(&email);
+    reset_usage_fetch_tracker(&fetch_tracker_key(CLAUDE_SLUG, &email));
 }

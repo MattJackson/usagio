@@ -1,4 +1,5 @@
 use super::*;
+use crate::providers::CLAUDE_SLUG;
 use crate::store::State;
 use crate::test_support::{
     claude_account_with_identity, row_full, seed_claude_state, usage_at, with_claude_home,
@@ -94,9 +95,15 @@ fn optimize_now_switches_to_the_best_account_and_stays_when_already_there() {
         let mut b = claude_account_with_identity("b@e.com", 3_600_000);
         b.cached_usage = Some(usage_at(10.0));
         seed_claude_state(vec![a, b], Some("a@e.com"));
-        assert_eq!(optimize_now().unwrap().as_deref(), Some("b@e.com"));
-        assert_eq!(State::load().unwrap().active.as_deref(), Some("b@e.com"));
-        assert_eq!(optimize_now().unwrap(), None);
+        assert_eq!(
+            optimize_now(CLAUDE_SLUG).unwrap().as_deref(),
+            Some("b@e.com")
+        );
+        assert_eq!(
+            State::load().unwrap().active_key(CLAUDE_SLUG),
+            Some("b@e.com")
+        );
+        assert_eq!(optimize_now(CLAUDE_SLUG).unwrap(), None);
     });
 }
 
