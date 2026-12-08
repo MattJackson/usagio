@@ -251,6 +251,14 @@ impl Provider for AntigravityProvider {
         "Antigravity"
     }
 
+    fn icon_png16(&self) -> Option<&'static [u8]> {
+        Some(include_bytes!("../../../assets/icons/16/antigravity.png"))
+    }
+
+    fn cli_login_hint(&self) -> Option<&'static str> {
+        Some("agy")
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             supports_usage: true,
