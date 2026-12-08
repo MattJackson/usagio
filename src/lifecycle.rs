@@ -366,6 +366,69 @@ pub(crate) fn matching_active_blob(
 /// anything changed. A renewal whose live write failed left
 /// `live_write_pending`; while that marker still names the stored refresh
 /// token, the stored login is written back to the slot instead.
+/// Refresh the ACTIVE account's expired login ourselves, for a provider whose
+/// refresh tokens survive being spent (`TokenLifecycle::refresh_token_reusable`):
+/// the vendor CLI isn't running to do it, and its copy stays valid. The new
+/// credential goes to state and, if the vendor slot still holds this login,
+/// back into the slot so the vendor CLI starts from it.
+pub(crate) fn refresh_active_if_reusable(
+    provider: &dyn Provider,
+    key: &str,
+) -> Result<ProviderAccount> {
+    let slug = provider.provider_id();
+    let _ownership = refresh_lock()?;
+    let acct = State::load()?
+        .find_provider_account(slug, key)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no {slug} account matches '{key}'"))?;
+    if acct.refresh_token.is_empty()
+        || !needs_refresh(
+            acct.expires_at.saturating_mul(1000),
+            Utc::now().timestamp_millis(),
+            crate::credentials::REFRESH_SKEW_SECS,
+        )
+    {
+        return Ok(acct);
+    }
+    let (grant, blob) = require(provider.token_lifecycle())?
+        .refresh_credential(&acct.secret_blob, &acct.refresh_token)?;
+    with_state_lock(|_| {
+        let mut state = State::load()?;
+        let Some(a) = state.find_provider_account_mut(slug, key) else {
+            return Ok(acct.clone());
+        };
+        // A capture or adoption installed a newer credential meanwhile.
+        if a.secret_blob != acct.secret_blob {
+            return Ok(a.clone());
+        }
+        a.secret_blob = blob;
+        a.access_token = grant.access.clone();
+        if let Some(r) = grant.refresh.clone() {
+            a.refresh_token = r;
+        }
+        a.expires_at = Utc::now().timestamp().saturating_add(grant.expires_in_secs);
+        a.needs_relogin = false;
+        let updated = a.clone();
+        state.save()?;
+        if matches!(
+            matching_active_blob(provider, &updated.identity_snapshot()),
+            Ok(Some(_))
+        ) {
+            if let Err(e) =
+                write_active_slot(provider, &updated.secret_blob, &updated.identity_snapshot())
+            {
+                logging::log(&format!(
+                    "event=active_refresh_slot_write_failed provider={slug} account={key}: {e}"
+                ));
+            }
+        }
+        logging::log(&format!(
+            "event=active_refreshed provider={slug} account={key}"
+        ));
+        Ok(updated)
+    })
+}
+
 /// Write `blob` into `provider`'s active slot, feeding the watchdog's
 /// secret-write health signal (a run of failures is the fd-exhaustion
 /// fingerprint; see `watchdog`).

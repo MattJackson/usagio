@@ -1021,6 +1021,14 @@ pub(crate) trait TokenLifecycle: Send + Sync {
     /// CAS is simpler than a keychain-backed provider's).
     fn supports_active_refresh(&self) -> bool;
 
+    /// Whether a refresh token survives being spent (Google: yes; Anthropic
+    /// and OpenAI rotate and single-use it). Then usagio may refresh the
+    /// ACTIVE login itself when it has expired (the vendor CLI isn't running
+    /// to do it) without invalidating the copy the vendor CLI holds.
+    fn refresh_token_reusable(&self) -> bool {
+        false
+    }
+
     /// When the login in `blob` itself dies (unix MILLIS) — a refresh-token
     /// lifetime the vendor states, after which only a new sign-in helps.
     /// `None` when the provider doesn't say.

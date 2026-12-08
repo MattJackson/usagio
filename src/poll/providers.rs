@@ -219,6 +219,21 @@ pub(crate) fn refresh_provider_usage_caches_with(
                         continue;
                     }
                 }
+            } else if provider
+                .token_lifecycle()
+                .is_some_and(|t| t.refresh_token_reusable())
+            {
+                // The vendor CLI isn't refreshing an expired active login (it
+                // isn't running) and spending this grant can't hurt its copy.
+                match lifecycle::refresh_active_if_reusable(provider.as_ref(), &key) {
+                    Ok(fresh) => fresh,
+                    Err(e) => {
+                        logging::log(&format!(
+                            "active refresh failed for {slug}/{key}: {e:#}; using the stored token"
+                        ));
+                        acct.clone()
+                    }
+                }
             } else {
                 acct.clone()
             };

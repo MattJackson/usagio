@@ -338,6 +338,10 @@ impl TokenLifecycle for AntigravityProvider {
     fn supports_active_refresh(&self) -> bool {
         true
     }
+
+    fn refresh_token_reusable(&self) -> bool {
+        true
+    }
 }
 
 impl UsageSource for AntigravityProvider {
