@@ -1054,6 +1054,17 @@ pub(crate) trait UsageSource: Send + Sync {
         let _ = account;
         self.fetch_usage(access_token)
     }
+
+    /// A cheap, precise reading of just the fixed windows that skips the
+    /// usage endpoint (Claude: a zero-output-token request whose response
+    /// headers carry the utilization), for when precision matters: the active
+    /// account near its limit, or the usage endpoint answering 429. The
+    /// snapshot's `reported` is empty; the caller keeps the last full
+    /// reading's. `None` = the provider has no such reading.
+    fn fetch_quick_usage(&self, access_token: &str) -> Option<PResult<UsageSnapshot>> {
+        let _ = access_token;
+        None
+    }
 }
 
 /// Asks the provider which plan the account is on, WITHOUT touching the

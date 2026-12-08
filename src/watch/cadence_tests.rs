@@ -373,7 +373,7 @@ fn claude_active_tier_boundary_is_exact() {
 // --- auto-swap v2 (0.12.2): counterparts of the flipped v1 tests (§8.4) ---
 
 #[test]
-fn next_interval_v2_holds_the_active_at_60s_in_the_tight_band() {
+fn next_interval_v2_holds_the_active_at_60s_in_band_and_30s_draining() {
     // Flip of the `next_interval_*` 30 s TIGHT expectations: under v2 the
     // active poll floor in band is 60 s (it ships with the blind projection).
     use autoswap::Urgency;
@@ -386,10 +386,15 @@ fn next_interval_v2_holds_the_active_at_60s_in_the_tight_band() {
         next_interval_v2(180, 180, false, Urgency::Band, Some(90.0), t, false),
         60
     );
-    // Draining/Blocked: TIGHT only with something to catch (actionable).
+    // Draining/Blocked: the 30 s drain floor, only with something to catch
+    // (actionable): the move waits on this reading.
     assert_eq!(
         next_interval_v2(180, 180, false, Urgency::Draining, Some(97.0), t, true),
-        60
+        30
+    );
+    assert_eq!(
+        next_interval_v2(180, 180, false, Urgency::Blocked, Some(100.0), t, true),
+        30
     );
     assert_eq!(
         next_interval_v2(180, 180, false, Urgency::Draining, Some(97.0), t, false),

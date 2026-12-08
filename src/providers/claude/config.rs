@@ -6,6 +6,13 @@ pub(crate) const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 
 /// Endpoint the `/usage` command hits. Returns limits + reset times.
 pub(crate) const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+/// Messages API. The usage probe sends a one-token request here and reads
+/// the `anthropic-ratelimit-unified-*` response headers.
+pub(crate) const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
+/// The cheapest model, for the probe (`max_tokens: 0`, ~33 input tokens).
+pub(crate) const PROBE_MODEL: &str = "claude-haiku-5-5";
+/// OAuth-bearer Messages requests must identify as Claude Code.
+pub(crate) const PROBE_SYSTEM: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 /// Profile endpoint, used to label an account with its email/name.
 pub(crate) const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 

@@ -177,6 +177,9 @@ pub(crate) enum ReadResult {
 pub(crate) struct ReadLog {
     pub(crate) key: String,
     pub(crate) is_active: bool,
+    /// A verification read let past the per-minute cap (the active account
+    /// was draining or blocked).
+    pub(crate) urgent: bool,
     /// `"ok"`, `"429"`, `"err"` or `"defer:<why>"`.
     pub(crate) outcome: String,
 }
@@ -234,6 +237,7 @@ pub(crate) fn decide_with_reads(
                     log.push(ReadLog {
                         key: key.clone(),
                         is_active,
+                        urgent: false,
                         outcome: format!("defer:{}", why.as_str()),
                     });
                 }
@@ -270,6 +274,7 @@ pub(crate) fn decide_with_reads(
                     log.push(ReadLog {
                         key: key.clone(),
                         is_active,
+                        urgent: urgent && !is_active,
                         outcome: outcome.to_string(),
                     });
                 }
@@ -568,7 +573,7 @@ fn log_decision_ndjson(
         "proj": d.diag.proj,
         "runway": if d.diag.soft_runway.is_finite() { Some(d.diag.soft_runway) } else { None },
         "rates": { "session": d.diag.rate_session, "weekly": d.diag.rate_weekly },
-        "need_reading": reads.iter().map(|r| serde_json::json!({"key": r.key, "outcome": r.outcome})).collect::<Vec<_>>(),
+        "need_reading": reads.iter().map(|r| serde_json::json!({"key": r.key, "outcome": r.outcome, "urgent": r.urgent})).collect::<Vec<_>>(),
         "budget": {
             "req_last_min": budget.requests_last_minute(now.timestamp()),
             "verify_last_hour": budget.verify_reads_last_hour(now.timestamp()),

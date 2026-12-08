@@ -15,6 +15,8 @@ pub(crate) enum Endpoint {
     ClaudeToken,
     /// Claude's `/api/oauth/profile`.
     ClaudeProfile,
+    /// Claude's Messages API, for the one-token usage probe.
+    ClaudeMessages,
     /// Codex's ChatGPT-backend usage endpoint.
     CodexUsage,
 }
@@ -25,6 +27,7 @@ impl Endpoint {
             Endpoint::ClaudeUsage => crate::providers::claude::config::USAGE_URL,
             Endpoint::ClaudeToken => crate::providers::claude::config::TOKEN_URL,
             Endpoint::ClaudeProfile => crate::providers::claude::config::PROFILE_URL,
+            Endpoint::ClaudeMessages => crate::providers::claude::config::MESSAGES_URL,
             Endpoint::CodexUsage => crate::providers::codex::USAGE_URL,
         }
     }
