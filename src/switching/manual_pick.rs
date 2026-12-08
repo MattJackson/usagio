@@ -3,7 +3,6 @@
 use crate::rows::{provider_rows, Row};
 use crate::state_ops::with_state_lock;
 use crate::store::State;
-use crate::watch::cadence::TRIGGER_PCT;
 use crate::{autoswap, logging};
 
 /// Whether a manual pick of `key` should hold. Only a pick of an account
@@ -20,7 +19,7 @@ fn pick_holds(state: &State, slug: &str, key: &str) -> bool {
 /// under the trigger, Draining at/over it, Blocked at the limit. A pick holds
 /// while its tier is Draining or worse (auto-swap v2 `manual_pick_tier`).
 pub(crate) fn pick_tier(state: &State, slug: &str, key: &str) -> autoswap::Tier {
-    let trigger = state.trigger_pct.unwrap_or(TRIGGER_PCT);
+    let trigger = state.trigger();
     provider_rows(state, slug)
         .iter()
         .find(|r| r.email.eq_ignore_ascii_case(key))
@@ -114,7 +113,7 @@ fn release_reset_hold(state: &mut State, slug: &str, rows: &[Row], trigger: f64)
 pub(crate) fn settle_manual_picks() {
     let settled = with_state_lock(|_| {
         let mut st = State::load()?;
-        let trigger = st.trigger_pct.unwrap_or(TRIGGER_PCT);
+        let trigger = st.trigger();
         let mut slugs: Vec<String> = st.manual_pick_at.keys().cloned().collect();
         slugs.extend(st.manual_holds.keys().cloned());
         slugs.sort();

@@ -21,10 +21,7 @@ pub(crate) fn cmd_list(args: &[String]) -> Result<()> {
     providers::init();
     // By default read the cache (no network); --refresh does exactly one fetch.
     if refresh {
-        let trigger = State::load()
-            .ok()
-            .and_then(|s| s.trigger_pct)
-            .unwrap_or(TRIGGER_PCT);
+        let trigger = State::load().ok().map_or(TRIGGER_PCT, |s| s.trigger());
         refresh_provider_usage_caches_with(true, trigger, &std::collections::HashSet::new());
         crate::poll::identity::refresh_identities(usize::MAX, true);
     }

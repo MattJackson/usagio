@@ -9,7 +9,7 @@
 
 See your Claude usage across multiple **Claude Max** accounts from your menu bar,
 switch between them without the `/login` browser dance, and (optionally) auto-ride
-each account's quota to ~95% without ever slamming into the 100% wall that
+each account's quota to ~99% without ever slamming into the 100% wall that
 interrupts your work.
 
 > **Renamed from `claude-usage`.** v0.4.0 renames the project to `usagio`; upgrading
@@ -168,8 +168,7 @@ Icon**). Click it for a dropdown:
   - **Remove…**
 - **Sign in to a new account ▸** and **Capture current login ▸**, one entry per
   provider
-- **Settings ▸** **Refresh usage now**, **Auto-swap ▸** (Off / 70% / 85% / 95% /
-  98%, **Use credits when every plan is used up**, **Switch to best account
+- **Settings ▸** **Refresh usage now**, **Auto-swap ▸** (Off / On (switch at 99%), **Use credits when every plan is used up**, **Switch to best account
   now**), **Tray Icon ▸** (At risk, or pin one provider), **Backups ▸**
   (Save… / Restore…) and **Notifications ▸**
 - **Quit**
@@ -249,8 +248,8 @@ The daemon's goal is to **exhaust each account's weekly quota in order of soones
 reset** — spend what's about to expire before it evaporates — without ever letting
 your active session hit the wall. It does this two ways:
 
-- **Reactive.** When the active account's session **or** weekly usage reaches your
-  threshold (default **95%**, set from the menu), it switches to another account with
+- **Reactive.** When the active account's session **or** weekly usage reaches
+  **99%** (the first reading that counts as used up), it switches to another account with
   room, so a long session keeps going instead of blocking. If the usage endpoint
   rate-limits (HTTP 429) and the active account was within 5 points of the threshold
   when last read, usagio projects its usage forward from the last reading at a

@@ -6,7 +6,6 @@ use crate::picking::auto_pick_for;
 use crate::rows::provider_rows;
 use crate::store::State;
 use crate::switching::provider::provider_by_slug;
-use crate::watch::cadence::TRIGGER_PCT;
 
 /// Resolve `selector` (a full account key, or a unique case-insensitive
 /// prefix, optionally `provider:`-qualified) against every provider's captured
@@ -61,7 +60,7 @@ pub(crate) fn select_account(state: &State, slug: &str, selector: Option<&str>) 
         Some(sel) => state.resolve_in(slug, sel),
         None => {
             let rows = provider_rows(state, slug);
-            let trigger = state.trigger_pct.unwrap_or(TRIGGER_PCT);
+            let trigger = state.trigger();
             auto_pick_for(state, &rows, trigger, trigger)
         }
     }

@@ -418,19 +418,16 @@ fn clicks_route_settings_actions_to_state() {
 
     handle_click("autoswap:off");
     assert!(load().autoswap_disabled);
+    handle_click("autoswap:on");
+    assert!(!load().autoswap_disabled, "On re-enables auto-swap");
+    handle_click("autoswap:off");
     handle_click("autoswap:90");
     let st = load();
-    assert_eq!(st.trigger_pct, Some(90.0));
     assert!(
-        !st.autoswap_disabled,
-        "picking a threshold re-enables auto-swap"
+        st.autoswap_disabled && st.trigger_pct.is_none(),
+        "an old percent id is ignored"
     );
-    handle_click("autoswap:not-a-number");
-    assert_eq!(
-        load().trigger_pct,
-        Some(90.0),
-        "garbage threshold is ignored"
-    );
+    handle_click("autoswap:on");
 
     handle_click("trayicon:codex");
     assert_eq!(load().tray_icon_mode.as_deref(), Some("codex"));
@@ -471,9 +468,6 @@ fn settings_handlers_write_exactly_their_field() {
     assert!(State::load().unwrap().autoswap_disabled);
     set_autoswap(true);
     assert!(!State::load().unwrap().autoswap_disabled);
-
-    set_autoswap_threshold(77.0);
-    assert_eq!(State::load().unwrap().trigger_pct, Some(77.0));
 
     set_tray_icon_mode("claude");
     assert_eq!(

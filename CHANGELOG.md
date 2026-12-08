@@ -5,6 +5,17 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-08
+
+### Changed
+
+- Auto-swap uses every account to the end: it switches at 99% (the first reading that counts as used up) instead of a user-chosen threshold. Near the limit the active account is read every 30 s from the rate-limit headers, so the old 95% buffer only left usage unused. Settings ▸ Auto-swap is now Off / On (switch at 99%); a `trigger_pct` saved by an older version is kept in `state.json` but ignored.
+- Each auto-swap decision in `decisions.<month>.ndjson` lists every candidate in rank order, with its tier and the checks behind it (`ready_basis`, `verified`, `post_leave_ok`, `trigger_latched`, weekly reset, runway).
+
+### Fixed
+
+- Auto-swap could pass over the account whose weekly usage resets soonest. An account you had switched away from, whose last reading predated the switch, ranked behind every Ready account and was never read again, so a later-resetting account won. A missing post-leave reading now gates only the switch, not the ranking: the account ranks by its reset, is read, and is chosen once the reading confirms room.
+
 ## [1.2.0] - 2026-12-08
 
 ### Added

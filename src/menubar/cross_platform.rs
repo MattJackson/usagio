@@ -296,20 +296,18 @@ pub(super) fn menu_tree_from_snapshot(snap: &Snapshot) -> MenuTree {
         ),
     ];
 
-    let cur = if snap.autoswap {
-        snap.threshold.round() as i32
-    } else {
-        0
-    };
-    let mut autoswap_items = vec![checkbox("autoswap:off", "Off", true, cur == 0)];
-    for t in [70i32, 85, 95, 98] {
-        autoswap_items.push(checkbox(
-            format!("autoswap:{t}"),
-            format!("{t}%"),
+    // One mode: use every account to the end (leave at the first 99%
+    // reading, the trigger). No percent choices: near-limit reads are fast
+    // enough that a buffer only leaves usage unused.
+    let mut autoswap_items = vec![
+        checkbox("autoswap:off", "Off", true, !snap.autoswap),
+        checkbox(
+            "autoswap:on",
+            format!("On (switch at {}%)", snap.threshold.round() as i32),
             true,
-            cur == t,
-        ));
-    }
+            snap.autoswap,
+        ),
+    ];
     autoswap_items.push(PMenuItem::Separator);
     autoswap_items.push(checkbox(
         "autoswap:credits",
