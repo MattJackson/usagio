@@ -471,7 +471,9 @@ pub(crate) struct State {
     /// Menu-bar: auto-swap is on unless this is set (defaults to enabled).
     #[serde(default)]
     pub(crate) autoswap_disabled: bool,
-    /// Menu-bar: swap trigger threshold percent (defaults to 95).
+    /// The swap trigger older versions saved from the menu (70/85/95/98).
+    /// Kept so the file round-trips, but ignored: auto-swap always leaves at
+    /// [`TRIGGER_PCT`](crate::watch::cadence::TRIGGER_PCT) (see [`State::trigger`]).
     #[serde(default)]
     pub(crate) trigger_pct: Option<f64>,
     /// Auto-swap may move onto an account that runs on usage credits (paid
@@ -688,6 +690,14 @@ fn state_path() -> Result<PathBuf> {
 }
 
 impl State {
+    /// The auto-swap trigger percent. Always [`TRIGGER_PCT`] (99): the
+    /// saved `trigger_pct` from older versions' menu is ignored.
+    ///
+    /// [`TRIGGER_PCT`]: crate::watch::cadence::TRIGGER_PCT
+    pub(crate) fn trigger(&self) -> f64 {
+        crate::watch::cadence::TRIGGER_PCT
+    }
+
     pub(crate) fn load() -> Result<State> {
         let path = state_path()?;
         let bytes = match std::fs::read(&path) {

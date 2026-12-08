@@ -4,7 +4,6 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::menubar;
 use crate::store::State;
-use crate::watch::cadence::TRIGGER_PCT;
 
 const WATCH_USAGE: &str =
     "usage: usagio watch [--interval <secs>] [--trigger <pct>] [--ceiling <pct>]";
@@ -38,9 +37,7 @@ pub(crate) fn cmd_watch(args: &[String]) -> Result<()> {
         eprintln!("usagio watch: could not read state.json ({e:#}); the banner below shows defaults, not your saved settings");
         State::default()
     });
-    let trigger = opts
-        .trigger
-        .unwrap_or_else(|| state.trigger_pct.unwrap_or(TRIGGER_PCT));
+    let trigger = opts.trigger.unwrap_or_else(|| state.trigger());
     let ceiling = opts.ceiling.unwrap_or(trigger).min(trigger);
     eprintln!(
         "usagio watch: every {}s, swap at {trigger:.0}%, target < {ceiling:.0}%{}",

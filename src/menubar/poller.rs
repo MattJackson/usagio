@@ -3,7 +3,7 @@
 use super::model::{build_snapshot, now_utc};
 use crate::providers;
 use crate::store::State;
-use crate::watch::cadence::{Cadence, TRIGGER_PCT, WATCH_INTERVAL_SECS};
+use crate::watch::cadence::{Cadence, WATCH_INTERVAL_SECS};
 use crate::watch::cycle::{watch_cycle, CycleOutcome, SwapGuards};
 use std::time::Duration;
 
@@ -300,9 +300,7 @@ pub(super) fn run_cycle_checked(
 ) -> (std::result::Result<CycleOutcome, String>, f64) {
     let st = State::load().unwrap_or_default();
     let autoswap = !st.autoswap_disabled;
-    let threshold = opts
-        .trigger
-        .unwrap_or_else(|| st.trigger_pct.unwrap_or(TRIGGER_PCT));
+    let threshold = opts.trigger.unwrap_or_else(|| st.trigger());
     // With auto-swap off, use an unreachable trigger so we only observe.
     let trigger = if autoswap { threshold } else { 101.0 };
     // The target ceiling follows the trigger (see `Row::eligible_target`).

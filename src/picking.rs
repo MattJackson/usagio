@@ -8,7 +8,6 @@ use crate::display::humanize_until;
 use crate::rows::{provider_rows, row_to_account_usage, Row};
 use crate::store::State;
 use crate::switching::provider::switch_to_provider_account;
-use crate::watch::cadence::TRIGGER_PCT;
 
 /// Use the shared display priority; active status never changes account order.
 pub(crate) fn menu_order(
@@ -39,7 +38,7 @@ pub(crate) fn optimize_now(slug: &str) -> Result<Option<String>> {
     let state = State::load()?;
     let active = state.active_key(slug).map(String::from);
     let rows: Vec<Row> = provider_rows(&state, slug);
-    let trigger = state.trigger_pct.unwrap_or(TRIGGER_PCT);
+    let trigger = state.trigger();
     let best = auto_pick_for(&state, &rows, trigger, trigger)?;
     if active.as_deref() == Some(best.as_str()) {
         return Ok(None);
