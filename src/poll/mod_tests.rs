@@ -1,65 +1,58 @@
 use super::*;
 use crate::poll::trackers::{
-    get_usage_fetch_tracker, record_fetch_attempt_failed, record_usage_fetch_429,
-    reset_usage_fetch_tracker,
+    fetch_tracker_key, get_usage_fetch_tracker, record_fetch_attempt_failed,
+    record_usage_fetch_429, reset_usage_fetch_tracker,
 };
 use crate::providers::CLAUDE_SLUG;
-use crate::store::{CachedUsage, State};
+use crate::store::{CachedUsage, ProviderAccount, State};
 use crate::test_support::{
-    account_with_cache, claude_account, claude_expired, cu, fetches, run_refresh,
-    spawn_mock_token_server, uniq, usage_at, usage_body, Fx, POLL_ACTIVE_LOCK,
+    account_with_cache, claude_account_with_identity, claude_expired, cu, fetches, run_refresh,
+    uniq, usage_at, usage_body, Fx,
 };
-use crate::{notifications, usage_log};
+use crate::usage_log;
 use chrono::{Duration, Utc};
 
+fn tracker(email: &str) -> String {
+    fetch_tracker_key(CLAUDE_SLUG, email)
+}
+
+fn stored(email: &str) -> ProviderAccount {
+    State::load()
+        .unwrap()
+        .find_provider_account(CLAUDE_SLUG, email)
+        .cloned()
+        .unwrap()
+}
+
 // ---------------------------------------------------------------------------
-// Inactive-account refresh still uses the plain network-outside-the-lock
-// path (unaffected by the active-account CAS redesign above).
+// Inactive-account refresh uses the plain network-outside-the-lock path.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn refresh_usage_cache_still_refreshes_inactive_accounts() {
-    let _poll = POLL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-    use crate::store::{Account, ScopedConfigDir};
-
-    let _g = ScopedConfigDir::new();
-    let (base_url, hits) = spawn_mock_token_server();
-    crate::endpoints::set_test_override(
-        crate::endpoints::Endpoint::ClaudeToken,
-        Some(&format!("{base_url}/v1/oauth/token")),
-    );
-    crate::endpoints::set_test_override(
-        crate::endpoints::Endpoint::ClaudeUsage,
-        Some(&format!("{base_url}/api/oauth/usage")),
-    );
-
-    let expired = Utc::now().timestamp_millis() - 1_000;
-    let mut inactive = Account::from_keychain_blob(&format!(
-        r#"{{"claudeAiOauth":{{"accessToken":"inactive-at","refreshToken":"inactive-rt","expiresAt":{expired}}}}}"#
-    ))
-    .unwrap();
-    inactive.email = Some("inactive@example.com".into());
-    // No account is marked active, so refresh_usage_cache's active-CAS branch
-    // is never entered (and never touches the real keychain) for this test.
-    let mut seed = State::default();
-    seed.accounts.push(inactive);
-    seed.active = None;
-    seed.save().unwrap();
-
-    refresh_usage_cache(false);
-    crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeToken, None);
-    crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeUsage, None);
-
-    assert_eq!(
-        hits.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "expected exactly one /token POST for the (only, inactive) account"
-    );
-    let after = State::load().unwrap();
-    let inactive_after = after.find("inactive@example.com").unwrap();
-    assert_eq!(inactive_after.access_token, "mock-refreshed-access-token");
-    assert_eq!(inactive_after.refresh_token, "mock-refreshed-refresh-token");
+    let email = uniq("inactive");
+    // No account is marked active, so only the inactive refresh path runs.
+    let mut fx = Fx::new(vec![claude_account_with_identity(&email, -1_000)], None);
+    fx.token = Some((
+        200,
+        serde_json::json!({
+            "access_token": "mock-refreshed-access-token",
+            "refresh_token": "mock-refreshed-refresh-token",
+            "expires_in": 3600,
+        })
+        .to_string(),
+    ));
+    run_refresh(fx, |_, usage_hits, token_hits| {
+        assert_eq!(
+            token_hits, 1,
+            "expected exactly one /token POST for the (only, inactive) account"
+        );
+        assert_eq!(usage_hits, 1);
+        let after = stored(&email);
+        assert_eq!(after.access_token, "mock-refreshed-access-token");
+        assert_eq!(after.refresh_token, "mock-refreshed-refresh-token");
+    });
+    reset_usage_fetch_tracker(&tracker(&email));
 }
 
 #[test]
@@ -70,8 +63,6 @@ fn reset_boundary_invalidates_recent_cache() {
         weekly_pct: Some(100.0),
         session_reset: None,
         weekly_reset: Some((now - Duration::seconds(5)).to_rfc3339()),
-        opus_pct: None,
-        opus_reset: None,
         fetched_at: (now - Duration::seconds(10)).timestamp(),
         ..Default::default()
     };
@@ -110,15 +101,15 @@ fn active_account_is_fetched_first_and_its_429_spares_the_inactive_ones() {
     };
     let (rate_limited, hits) = run_refresh(
         Fx::new(accounts(), Some(&active)).status(429, ""),
-        |out, hits, _| (out.rate_limited, hits),
+        |out, hits, _| (out.rate_limited.contains(CLAUDE_SLUG), hits),
     );
     assert!(rate_limited);
     assert_eq!(hits, 1, "only the active account is asked");
     // A forced refresh asks everyone regardless.
     let hits = fetches(Fx::new(accounts(), Some(&active)).status(429, "").force());
     assert_eq!(hits, 2);
-    reset_usage_fetch_tracker(&inactive);
-    reset_usage_fetch_tracker(&active);
+    reset_usage_fetch_tracker(&tracker(&inactive));
+    reset_usage_fetch_tracker(&tracker(&active));
 }
 
 #[test]
@@ -142,7 +133,11 @@ fn flagged_accounts_are_skipped_unless_they_are_the_active_one() {
     run_refresh(Fx::new(vec![a], Some(&active)), |_, hits, _| {
         assert_eq!(hits, 1);
         let st = State::load().unwrap();
-        assert!(!st.find(&active).unwrap().needs_relogin);
+        assert!(
+            !st.find_provider_account(CLAUDE_SLUG, &active)
+                .unwrap()
+                .needs_relogin
+        );
     });
 }
 
@@ -160,16 +155,19 @@ fn fetch_failures_back_off_inactive_accounts_but_never_the_active_one() {
             account_with_cache(&active, Some(cu(10.0, 10.0, 2000))),
         ];
         // A 429 count on each, to see which the failure path touches.
-        record_usage_fetch_429(&inactive);
-        record_usage_fetch_429(&active);
+        record_usage_fetch_429(&tracker(&inactive));
+        record_usage_fetch_429(&tracker(&active));
         run_refresh(
             Fx::new(accounts, Some(&active)).status(status, body),
             |out, hits, _| {
-                assert!(!out.rate_limited, "HTTP {status} is not a rate limit");
+                assert!(
+                    !out.rate_limited.contains(CLAUDE_SLUG),
+                    "HTTP {status} is not a rate limit"
+                );
                 assert_eq!(hits, 2);
             },
         );
-        let ti = get_usage_fetch_tracker(&inactive);
+        let ti = get_usage_fetch_tracker(&tracker(&inactive));
         assert!(
             ti.backoff_until_ts.is_some(),
             "HTTP {status}: inactive backs off"
@@ -179,7 +177,7 @@ fn fetch_failures_back_off_inactive_accounts_but_never_the_active_one() {
             ti.consecutive_429s, 0,
             "HTTP {status}: inactive counter reset"
         );
-        let ta = get_usage_fetch_tracker(&active);
+        let ta = get_usage_fetch_tracker(&tracker(&active));
         assert!(
             ta.backoff_until_ts.is_none(),
             "HTTP {status}: active never backs off"
@@ -195,8 +193,8 @@ fn fetch_failures_back_off_inactive_accounts_but_never_the_active_one() {
                 "HTTP {status}: active counter reset"
             );
         }
-        reset_usage_fetch_tracker(&inactive);
-        reset_usage_fetch_tracker(&active);
+        reset_usage_fetch_tracker(&tracker(&inactive));
+        reset_usage_fetch_tracker(&tracker(&active));
     }
 }
 
@@ -208,7 +206,7 @@ fn a_rejected_refresh_grant_flags_the_account_for_relogin() {
     run_refresh(fx, |_, usage_hits, token_hits| {
         assert_eq!(token_hits, 1);
         assert_eq!(usage_hits, 0, "no usable token, no usage request");
-        assert!(State::load().unwrap().find(&e).unwrap().needs_relogin);
+        assert!(stored(&e).needs_relogin);
     });
 }
 
@@ -237,7 +235,7 @@ fn a_fetched_reading_is_saved_and_its_notification_state_persisted() {
     run_refresh(fx, |_, hits, _| {
         assert_eq!(hits, 1);
         let st = State::load().unwrap();
-        let a = st.find(&e).unwrap();
+        let a = st.find_provider_account(CLAUDE_SLUG, &e).unwrap();
         assert_eq!(a.cached_usage.as_ref().unwrap().session_pct, Some(96.0));
         // Crossing the thresholds was recorded so it is not announced twice.
         assert_ne!(a.notif_state, crate::notifications::NotifState::default());
@@ -289,60 +287,10 @@ fn v2_active_fetch_skips_an_lb_blocked_active_until_reset_or_stale() {
         None
     );
     // A failed attempt within the provider's interval: honour its backoff.
-    record_fetch_attempt_failed(&key, now - 10);
+    record_fetch_attempt_failed(&tracker(&key), now - 10);
     assert_eq!(
         v2_active_fetch_skip(CLAUDE_SLUG, &key, &due, 95.0, now),
         Some("backoff")
     );
-    reset_usage_fetch_tracker(&key);
-}
-
-#[test]
-fn poll_merge_does_not_reflag_a_renewed_login() {
-    let mut stored = claude_account("m@e.com", 3_600_000);
-    stored.refresh_token = "renewed-rt".into();
-    let mut snap = claude_account("m@e.com", 3_600_000);
-    snap.refresh_token = "superseded-rt".into();
-    snap.needs_relogin = true;
-    merge_poll_update(&mut stored, &snap, None, None);
-    assert!(!stored.needs_relogin);
-    snap.refresh_token = "renewed-rt".into();
-    merge_poll_update(&mut stored, &snap, None, None);
-    assert!(stored.needs_relogin);
-}
-
-#[test]
-fn poll_merge_keeps_newer_usage_and_expiry_warning() {
-    let mut stored = claude_account("m@e.com", 3_600_000);
-    let mut newer = cu(10.0, 10.0, 2000);
-    newer.fetched_at = 2000;
-    stored.cached_usage = Some(newer);
-    stored.notif_state.login_expiry_warned = Some(42);
-    let snap = claude_account("m@e.com", 3_600_000);
-    let mut older = cu(50.0, 50.0, 2000);
-    older.fetched_at = 1000;
-    let ns = notifications::NotifState {
-        pace_fired_this_window: true,
-        ..Default::default()
-    };
-    merge_poll_update(&mut stored, &snap, Some(&older), Some(&ns));
-    assert_eq!(stored.cached_usage.as_ref().unwrap().fetched_at, 2000);
-    assert_eq!(stored.notif_state.login_expiry_warned, Some(42));
-    assert!(stored.notif_state.pace_fired_this_window);
-}
-
-#[test]
-fn poll_merge_replaces_a_reading_stamped_in_the_future() {
-    // Stored under a clock that was 3 h ahead, then corrected: a genuine new
-    // reading must replace it, not be refused for the whole offset.
-    let now = chrono::Utc::now().timestamp();
-    let mut stored = claude_account("m@e.com", 3_600_000);
-    let mut future = cu(10.0, 10.0, 2000);
-    future.fetched_at = now + 3 * 3600;
-    stored.cached_usage = Some(future);
-    let snap = claude_account("m@e.com", 3_600_000);
-    let mut fresh = cu(50.0, 50.0, 2000);
-    fresh.fetched_at = now;
-    merge_poll_update(&mut stored, &snap, Some(&fresh), None);
-    assert_eq!(stored.cached_usage.as_ref().unwrap().fetched_at, now);
+    reset_usage_fetch_tracker(&tracker(&key));
 }

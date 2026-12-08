@@ -94,7 +94,7 @@ pub(crate) struct CachedUsage {
 /// `ActiveSlot::write_active_account` reproduces exactly what a real login
 /// would have produced. `access_token`/`refresh_token`/`expires_at` mirror the
 /// blob's tokens for refresh math.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ProviderAccount {
     /// The provider's own identifier for this account (email, or a UUID/hash
     /// fallback — see `Provider::account_identifier`). Codex qualifies the

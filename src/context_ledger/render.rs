@@ -164,8 +164,8 @@ mod tests {
 
     #[test]
     fn provider_display_names() {
-        assert_eq!(display_provider("claude"), "Claude Code");
-        assert_eq!(display_provider("claude-code"), "Claude Code");
+        assert_eq!(display_provider("claude"), "Claude");
+        assert_eq!(display_provider("claude-code"), "Claude");
         assert_eq!(display_provider("codex"), "Codex");
         assert_eq!(display_provider("opencode"), "opencode");
         assert_eq!(display_provider("other-cli"), "other-cli");
@@ -201,7 +201,7 @@ mod tests {
     fn project_shown_in_heading() {
         let mut l = ledger("claude", vec![], None);
         l.project = Some(PathBuf::from("/tmp/proj"));
-        assert!(terminal(&l).starts_with("Context Ledger — Claude Code, project: /tmp/proj\n"));
+        assert!(terminal(&l).starts_with("Context Ledger — Claude, project: /tmp/proj\n"));
     }
 
     #[test]
@@ -218,7 +218,7 @@ mod tests {
         );
         let out = terminal(&l);
         let expected = [
-            "Context Ledger — Claude Code",
+            "Context Ledger — Claude",
             "  Global instructions              250 tok",
             "    Global CLAUDE.md               250 tok",
             "  Skills                         2,000 tok",

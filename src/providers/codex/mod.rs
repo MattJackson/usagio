@@ -1988,7 +1988,13 @@ mod tests {
         })
         .to_string();
         crate::endpoints::set_test_override(crate::endpoints::Endpoint::CodexUsage, Some(&url));
-        let result = CodexProvider.fetch_account_usage("at", &blob);
+        let account = crate::store::ProviderAccount {
+            key: "u@e.com#ws-1".into(),
+            secret_blob: blob,
+            access_token: "at".into(),
+            ..Default::default()
+        };
+        let result = CodexProvider.fetch_account_usage("at", &account);
         crate::endpoints::set_test_override(crate::endpoints::Endpoint::CodexUsage, None);
         result.unwrap();
         let headers = server.join().unwrap();
@@ -2082,6 +2088,7 @@ mod tests {
                     needs_relogin: false,
                     no_subscription: false,
                     plan: None,
+                    ..Default::default()
                 },
             );
             st.save()
@@ -2123,6 +2130,7 @@ mod tests {
                     needs_relogin: true,
                     no_subscription: false,
                     plan: None,
+                    ..Default::default()
                 },
             );
             st.save()
@@ -2206,6 +2214,7 @@ mod tests {
                     needs_relogin: false,
                     no_subscription: false,
                     plan: None,
+                    ..Default::default()
                 },
             );
             st.save()

@@ -270,6 +270,38 @@ impl LoginCapture for ClaudeProvider {
 }
 
 impl LoginFlow for ClaudeProvider {
+    /// Take the new login's `claudeAiOauth` fields (tokens, expiry, scopes,
+    /// plan) over the stored credential, keeping every other field Claude Code
+    /// put in it. The old login's expiry must not outlive it: a new login that
+    /// doesn't state one has an unknown expiry, not the old date.
+    fn merge_renewed_blob(&self, stored: &str, fresh: &str) -> String {
+        let Some(new) = serde_json::from_str::<Value>(fresh)
+            .ok()
+            .and_then(|v| v.get("claudeAiOauth").and_then(|x| x.as_object()).cloned())
+        else {
+            return fresh.to_string();
+        };
+        let mut blob = serde_json::from_str::<Value>(stored)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        if !blob.get("claudeAiOauth").is_some_and(Value::is_object) {
+            blob["claudeAiOauth"] = serde_json::json!({});
+        }
+        let Some(old) = blob["claudeAiOauth"].as_object_mut() else {
+            return fresh.to_string();
+        };
+        for (k, v) in &new {
+            if !v.is_null() {
+                old.insert(k.clone(), v.clone());
+            }
+        }
+        if !new.contains_key("refreshTokenExpiresAt") {
+            old.remove("refreshTokenExpiresAt");
+        }
+        blob.to_string()
+    }
+
     /// claude.ai keeps its session in the same store as the sign-in, so this
     /// opens signed in.
     fn account_page_url(&self) -> Option<&'static str> {

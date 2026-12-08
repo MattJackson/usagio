@@ -4,11 +4,10 @@ use crate::cli::report::{cmd_report, print_bars};
 use crate::cli::token::cmd_token;
 use crate::history::history_path;
 use crate::providers::CLAUDE_SLUG;
-use crate::rows::Cell;
 use crate::store::State;
 use crate::test_support::{
-    account_with_cache, claude_account, claude_expired, codex_account, cu, prime_active_account,
-    row_full, seed_claude_state, spawn_mock_token_server,
+    account_with_cache, claude_account, claude_expired, codex_account, cu, mock_claude_blob,
+    prime_active_account, row_full, seed_claude_state, spawn_mock_token_server,
 };
 use crate::usage_log;
 use chrono::{Duration, Utc};
@@ -70,7 +69,7 @@ fn probe_lines(text: &str) -> Vec<String> {
 
 fn history_line(ts: i64, account: &str, active: bool, session: f64, weekly: f64) -> String {
     serde_json::json!({
-        "ts": ts, "account": account, "active": active,
+        "ts": ts, "provider": CLAUDE_SLUG, "account": account, "active": active,
         "session": session, "weekly": weekly,
     })
     .to_string()
@@ -107,10 +106,6 @@ fn cli_output_probe() {
         "table" | "table-no-active" => {
             let mut live = row_full("live@e.com", 40.0, 80.0, reset);
             live.session.resets_at = Some(reset);
-            live.opus = Some(Cell {
-                pct: Some(25.0),
-                resets_at: Some(reset),
-            });
             let mut blank = row_full("blank@e.com", 0.0, 0.0, reset);
             blank.fetched_at = None;
             let mut lapsed = row_full("lapsed@e.com", 0.0, 0.0, reset);
@@ -153,7 +148,7 @@ fn cli_output_probe() {
             lines.push(history_line(ts[5] + 60, "a@e.com", true, 1.0, a_weekly));
             if swap {
                 lines.push(
-                    serde_json::json!({"ts": ts[2] + 5, "event": "swap", "active": true,
+                    serde_json::json!({"ts": ts[2] + 5, "event": "swap", "provider": CLAUDE_SLUG, "active": true,
                         "account": "a@e.com", "session": 99.0})
                     .to_string(),
                 );
@@ -169,9 +164,7 @@ fn cli_output_probe() {
             cmd_report(&["--pace".to_string()]).unwrap();
         }
         "pace" => {
-            let mut a = claude_account("pace@e.com", 3_600_000);
-            a.email = Some("pace@e.com".to_string());
-            seed_claude_state(vec![a], None);
+            seed_claude_state(vec![claude_account("pace@e.com", 3_600_000)], None);
             seed_history("pace@e.com", 10, |age_h, _| {
                 (60.0 - 10.0 * age_h, 80.0 - 4.0 * age_h)
             });
@@ -213,11 +206,14 @@ fn cli_output_probe() {
                 cmd_token(None).unwrap();
                 // Active: the vendor slot's token is printed, not the stored one.
                 let mut st = State::load().unwrap();
-                st.upsert(claude_expired("duo@e.com"));
-                st.active = Some("duo@e.com".to_string());
+                st.upsert_provider_account(CLAUDE_SLUG, claude_expired("duo@e.com"));
+                st.provider_accounts_mut(CLAUDE_SLUG).active = Some("duo@e.com".to_string());
                 st.save().unwrap();
                 let mut slot = claude_account("duo@e.com", 3_600_000);
-                slot.set_tokens("slot-at".into(), "slot-rt".into(), 9_999_999_999_999);
+                slot.secret_blob = mock_claude_blob("slot-at", "slot-rt", 9_999_999_999_999);
+                slot.access_token = "slot-at".into();
+                slot.refresh_token = "slot-rt".into();
+                slot.expires_at = 9_999_999_999;
                 prime_active_account(&slot);
                 cmd_token(Some("duo")).unwrap();
             });
@@ -264,7 +260,7 @@ fn table_marks_the_active_account_and_explains_rows_without_usage() {
     };
     let live = row("live@e.com");
     assert!(live.starts_with("▶  live@e.com"), "{live}");
-    assert!(live.contains("40%") && live.contains("80%") && live.contains("25%"));
+    assert!(live.contains("40%") && live.contains("80%"));
     assert!(live.contains("3h"), "reset countdown shown: {live}");
     let blank = row("blank@e.com");
     assert!(blank.starts_with("   blank@e.com"), "{blank}");
@@ -273,8 +269,6 @@ fn table_marks_the_active_account_and_explains_rows_without_usage() {
     assert!(lapsed.starts_with("   lapsed@e.com"), "{lapsed}");
     assert!(lapsed.contains("no subscription (Free plan)"));
     assert!(lapsed.contains("re-checked every 30m"));
-    // The Opus column only exists when some row has Opus usage.
-    assert!(lines.iter().any(|l| l.contains("WEEKLY OPUS")));
     assert!(!lines
         .iter()
         .any(|l| l.contains("no active account tracked")));
@@ -282,7 +276,7 @@ fn table_marks_the_active_account_and_explains_rows_without_usage() {
 }
 
 #[test]
-fn table_without_an_active_account_says_to_capture_and_omits_the_opus_column_when_unused() {
+fn table_without_an_active_account_says_to_capture() {
     let text = run_cli_probe("table-no-active", &[]);
     let lines = probe_lines(&text);
     assert!(lines
@@ -290,7 +284,6 @@ fn table_without_an_active_account_says_to_capture_and_omits_the_opus_column_whe
         .any(|l| l.contains("no active account tracked yet")));
     assert!(lines.iter().all(|l| !l.starts_with('▶')));
     let plain = probe_lines(&run_cli_probe("table-plain", &[]));
-    assert!(!plain.iter().any(|l| l.contains("WEEKLY OPUS")));
     assert!(plain.iter().any(|l| l.starts_with("▶  solo@e.com")));
 }
 

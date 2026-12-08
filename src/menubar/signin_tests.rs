@@ -1,6 +1,6 @@
 use super::*;
 use crate::menubar::actions::run_ui_tasks;
-use crate::menubar::test_support::{codex_state_acct, restore_test_acct};
+use crate::menubar::test_support::{codex_state_acct, push_claude, restore_test_acct};
 use crate::providers::CLAUDE_SLUG;
 use crate::store::State;
 use std::time::Duration;
@@ -9,9 +9,10 @@ use std::time::Duration;
 fn renew_login_store_only_uses_claude_store_for_claude() {
     let _g = crate::store::ScopedConfigDir::new();
     let mut st = State::default();
-    let mut a = restore_test_acct("me@x.com");
-    a.login_store = Some("s-abc".into());
-    st.accounts.push(a);
+    push_claude(&mut st, restore_test_acct("me@x.com"));
+    st.provider_accounts_mut(CLAUDE_SLUG)
+        .login_stores
+        .insert("me@x.com".into(), "s-abc".into());
     assert_eq!(renew_login_store(&st, CLAUDE_SLUG, "me@x.com"), "s-abc");
     assert_eq!(renew_login_store(&st, "codex", "me@x.com"), "me@x.com");
 }
@@ -184,10 +185,11 @@ fn a_sign_in_falls_back_to_the_browser_and_is_tracked() {
 #[test]
 fn every_saved_account_keeps_the_sign_in_store_its_renew_opens() {
     let mut st = State::default();
-    let mut added = restore_test_acct("added@x.io");
-    added.login_store = Some("new:abc".into());
-    st.upsert(added);
-    st.upsert(restore_test_acct("plain@x.io"));
+    push_claude(&mut st, restore_test_acct("added@x.io"));
+    st.provider_accounts_mut(CLAUDE_SLUG)
+        .login_stores
+        .insert("added@x.io".into(), "new:abc".into());
+    push_claude(&mut st, restore_test_acct("plain@x.io"));
     st.providers
         .entry("codex".into())
         .or_default()
@@ -234,7 +236,7 @@ fn an_unreadable_state_never_sweeps_the_stores() {
         "an unreadable state would read as no accounts: keep all"
     );
     let mut st = State::default();
-    st.upsert(restore_test_acct("kept@x.io"));
+    push_claude(&mut st, restore_test_acct("kept@x.io"));
     std::fs::remove_file(&path).unwrap();
     st.save().unwrap();
     let mut kept = None;

@@ -1,22 +1,25 @@
 use super::*;
 use crate::cli::capture::capture_current_generic;
-use crate::poll::claude::{refresh_usage_cache, MAX_LOCKED_STALENESS_SECS};
 use crate::poll::plan::SUBSCRIPTION_RECHECK_SECS;
 use crate::poll::providers::refresh_provider_usage_caches;
-use crate::providers;
+use crate::poll::MAX_LOCKED_STALENESS_SECS;
 use crate::providers::CLAUDE_SLUG;
-use crate::rows::{row_from_account, row_from_provider_account};
+use crate::rows::row_from_provider_account;
 use crate::store::{CachedUsage, State};
-use crate::switching::claude::apply_account;
 use crate::switching::provider::switch_to_provider_account;
 use crate::test_support::{
-    account_with_cache, acct_with_cache, at_stable_second, claude_account_with_identity,
-    codex_account, codex_auth_json, cu, cu_at, escalation_test_email, fetches, hit_count,
-    seed_claude_state, spawn_mock_usage_server, uniq, usage_at, with_claude_home, Fx,
+    account_with_cache, at_stable_second, claude_account_with_identity, codex_account,
+    codex_auth_json, cu, cu_at, escalation_test_email, fetches, hit_count, prime_active_account,
+    run_refresh, seed_claude_state, spawn_mock_usage_server, uniq, usage_at, with_claude_home, Fx,
     POLL_ACTIVE_LOCK,
 };
 use crate::watch::cadence::WATCH_INTERVAL_SECS;
 use chrono::{Duration, Utc};
+
+/// The fetch-tracker key of a Claude account.
+fn claude_tracker(email: &str) -> String {
+    fetch_tracker_key(CLAUDE_SLUG, email)
+}
 
 // --- v0.8.5: active account gets the request budget; inactive backs off alone ---
 
@@ -60,88 +63,40 @@ fn inactive_fetch_failure_sets_backoff_and_success_clears_it() {
     reset_usage_fetch_tracker(&email);
 }
 
-/// Mock usage endpoint that answers every request with HTTP 429 and counts hits.
-fn spawn_mock_429_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::{Shutdown, TcpListener};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock 429 server");
-    let addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let hits_thread = Arc::clone(&hits);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let mut reader = BufReader::new(&stream);
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
-                    break;
-                }
-            }
-            hits_thread.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.write_all(
-                b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
-            let _ = stream.flush();
-            let _ = stream.shutdown(Shutdown::Write);
-        }
-    });
-    (format!("http://{addr}"), hits)
-}
-
 /// The v0.8.5 incident: a 429 on an INACTIVE account set the global
 /// `rate_limited` flag, pushing the loop to 1200s so the active account ran
 /// out between polls. Now it must not slow the loop, and must back that
 /// account off on its own so the next cycle doesn't fetch it again.
 #[test]
 fn inactive_429_does_not_rate_limit_loop_and_backs_off_that_account() {
-    let _poll = POLL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-    use crate::store::{Account, ScopedConfigDir};
-
-    let _g = ScopedConfigDir::new();
-    let (base_url, hits) = spawn_mock_429_server();
-    crate::endpoints::set_test_override(
-        crate::endpoints::Endpoint::ClaudeUsage,
-        Some(&format!("{base_url}/api/oauth/usage")),
-    );
-
     let email = escalation_test_email("inactive-429");
-    let fresh = Utc::now().timestamp_millis() + 3_600_000;
-    let mut inactive = Account::from_keychain_blob(&format!(
-        r#"{{"claudeAiOauth":{{"accessToken":"inactive-at","refreshToken":"inactive-rt","expiresAt":{fresh}}}}}"#
-    ))
-    .unwrap();
-    inactive.email = Some(email.clone());
-    let mut seed = State::default();
-    seed.accounts.push(inactive);
-    seed.active = None;
-    seed.save().unwrap();
-
-    let first = refresh_usage_cache(false);
-    let second = refresh_usage_cache(false);
-    crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeUsage, None);
+    let tracker = claude_tracker(&email);
+    let pass = || {
+        run_refresh(
+            Fx::new(vec![account_with_cache(&email, None)], None).status(429, ""),
+            |out, hits, _| (out.rate_limited.contains(CLAUDE_SLUG), hits),
+        )
+    };
+    let (first_limited, first_hits) = pass();
+    let (second_limited, second_hits) = pass();
 
     assert!(
-        !first.rate_limited,
+        !first_limited,
         "an inactive 429 must not slow the global loop"
     );
-    assert!(!second.rate_limited);
+    assert!(!second_limited);
+    assert_eq!(first_hits, 1);
     assert_eq!(
-        hits.load(std::sync::atomic::Ordering::SeqCst),
-        1,
+        second_hits, 0,
         "the backed-off inactive account must not be re-fetched next cycle"
     );
-    assert!(get_usage_fetch_tracker(&email).backoff_until_ts.is_some());
-    reset_usage_fetch_tracker(&email);
+    assert!(get_usage_fetch_tracker(&tracker).backoff_until_ts.is_some());
+    reset_usage_fetch_tracker(&tracker);
 }
 
 #[test]
 fn fetch_tracker_keys_are_namespaced_per_provider() {
-    assert_eq!(fetch_tracker_key(CLAUDE_SLUG, "a@e.com"), "a@e.com");
+    assert_eq!(fetch_tracker_key(CLAUDE_SLUG, "a@e.com"), "claude/a@e.com");
     assert_eq!(fetch_tracker_key("codex", "a@e.com"), "codex/a@e.com");
 }
 
@@ -192,24 +147,6 @@ fn non_429_error_only_resets_an_existing_counter() {
 }
 
 #[test]
-fn note_polled_active_reports_only_a_change_of_active_account() {
-    let _l = POLL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Other (unlocked) tests may poll concurrently; accept the first clean pass.
-    for _ in 0..50 {
-        note_polled_active(Some("a@e.com"));
-        let same = note_polled_active(Some("a@e.com"));
-        let switched = note_polled_active(Some("b@e.com"));
-        let same_again = note_polled_active(Some("b@e.com"));
-        let cleared = note_polled_active(None);
-        let cleared_again = note_polled_active(None);
-        if !same && switched && !same_again && cleared && !cleared_again {
-            return;
-        }
-    }
-    panic!("note_polled_active never behaved like a change detector");
-}
-
-#[test]
 fn switching_codex_resets_the_tracker_of_the_account_left_behind_only() {
     let _cfg = crate::store::ScopedConfigDir::new();
     let dir = tempfile::tempdir().unwrap();
@@ -244,29 +181,23 @@ fn cu_locked(age: i64) -> CachedUsage {
 
 #[test]
 fn skipping_is_decided_per_poll_not_remembered_by_the_subscription_throttle() {
-    let _poll = POLL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let email = uniq("repoll");
-    with_claude_home("scratch-json@e.com", |_| {
-        let (url, hits) = spawn_mock_usage_server(500, String::new());
-        crate::endpoints::set_test_override(
-            crate::endpoints::Endpoint::ClaudeUsage,
-            Some(&format!("{url}/api/oauth/usage")),
-        );
-        seed_claude_state(
-            vec![account_with_cache(&email, Some(cu(10.0, 10.0, 2000)))],
-            None,
-        );
-        note_polled_active(None);
-        refresh_usage_cache(false);
-        assert_eq!(hit_count(&hits), 1);
-        // The failure put the account in backoff; forget that and poll again.
-        // Nothing else stands in the way of fetching it again.
-        clear_inactive_fetch_backoff(&email);
-        refresh_usage_cache(false);
-        crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeUsage, None);
-        assert_eq!(hit_count(&hits), 2);
-    });
-    reset_usage_fetch_tracker(&email);
+    let tracker = claude_tracker(&email);
+    let pass = || {
+        fetches(
+            Fx::new(
+                vec![account_with_cache(&email, Some(cu(10.0, 10.0, 2000)))],
+                None,
+            )
+            .status(500, ""),
+        )
+    };
+    assert_eq!(pass(), 1);
+    // The failure put the account in backoff; forget that and poll again.
+    // Nothing else stands in the way of fetching it again.
+    clear_inactive_fetch_backoff(&tracker);
+    assert_eq!(pass(), 1);
+    reset_usage_fetch_tracker(&tracker);
 }
 
 #[test]
@@ -285,7 +216,7 @@ fn locked_inactive_accounts_are_skipped_until_stale_or_forced() {
     assert_eq!(one(cu_locked(5 * hour), true), 1);
     // Not locked, merely old: polled.
     assert_eq!(one(cu(10.0, 10.0, 5 * hour), false), 1);
-    reset_usage_fetch_tracker(&e);
+    reset_usage_fetch_tracker(&claude_tracker(&e));
 }
 
 #[test]
@@ -313,7 +244,7 @@ fn the_active_account_is_polled_even_when_it_looks_locked() {
     let mut pending = cu_locked(5 * 3600);
     pending.session_reset = Some((Utc::now() - Duration::seconds(30)).to_rfc3339());
     assert_eq!(one(pending, false), 1, "reset-pending: read at once");
-    reset_usage_fetch_tracker(&e);
+    reset_usage_fetch_tracker(&claude_tracker(&e));
 }
 
 #[test]
@@ -331,17 +262,17 @@ fn inactive_accounts_wait_out_their_floor_and_their_failure_backoff() {
     crossed.weekly_reset = Some((Utc::now() - Duration::seconds(100)).to_rfc3339());
     assert_eq!(one(crossed), 1);
     // Failure backoff holds a stale account off...
-    record_inactive_fetch_failure(&e, Utc::now().timestamp());
+    record_inactive_fetch_failure(&claude_tracker(&e), Utc::now().timestamp());
     assert_eq!(one(cu(10.0, 10.0, floor + 100)), 0);
     // ...unless a reset crossing makes its reading untrustworthy.
     let mut crossed = cu(10.0, 10.0, floor + 100);
     crossed.weekly_reset = Some((Utc::now() - Duration::seconds(100)).to_rfc3339());
     assert_eq!(one(crossed), 1);
-    reset_usage_fetch_tracker(&e);
+    reset_usage_fetch_tracker(&claude_tracker(&e));
     // Once the backoff has lapsed it is polled again.
-    record_inactive_fetch_failure(&e, Utc::now().timestamp() - 10_000);
+    record_inactive_fetch_failure(&claude_tracker(&e), Utc::now().timestamp() - 10_000);
     assert_eq!(one(cu(10.0, 10.0, floor + 100)), 1);
-    reset_usage_fetch_tracker(&e);
+    reset_usage_fetch_tracker(&claude_tracker(&e));
 }
 
 #[test]
@@ -374,7 +305,7 @@ fn the_active_account_follows_its_own_tier_not_the_inactive_floor() {
     crossed.weekly_reset = Some((Utc::now() - Duration::seconds(5)).to_rfc3339());
     crossed.fetched_at = Utc::now().timestamp() - 60;
     assert_eq!(one(crossed, same), 1);
-    reset_usage_fetch_tracker(&e);
+    reset_usage_fetch_tracker(&claude_tracker(&e));
 }
 
 /// `(token-endpoint, usage-endpoint)` requests made by one
@@ -508,17 +439,23 @@ fn a_renewed_locked_account_is_fetched_on_the_next_poll() {
         ))
     };
     assert_eq!(one(), 0, "locked: skipped");
-    note_refresh_error(&e, Some("usage fetch failed: auth error".into()));
-    record_inactive_fetch_failure(&e, Utc::now().timestamp());
-    note_login_renewed(&e);
+    note_refresh_error(
+        &claude_tracker(&e),
+        Some("usage fetch failed: auth error".into()),
+    );
+    record_inactive_fetch_failure(&claude_tracker(&e), Utc::now().timestamp());
+    note_login_renewed(&claude_tracker(&e));
     // The renewal clears the old error and backoff at once...
-    assert_eq!(last_refresh_error(&e), None);
-    assert_eq!(get_usage_fetch_tracker(&e).backoff_until_ts, None);
+    assert_eq!(last_refresh_error(&claude_tracker(&e)), None);
+    assert_eq!(
+        get_usage_fetch_tracker(&claude_tracker(&e)).backoff_until_ts,
+        None
+    );
     // ...and the next poll fetches it despite the lock, once.
     assert_eq!(one(), 1, "renewed: fetched");
-    clear_inactive_fetch_backoff(&e);
+    clear_inactive_fetch_backoff(&claude_tracker(&e));
     assert_eq!(one(), 0, "then the lock is trusted again");
-    reset_usage_fetch_tracker(&e);
+    reset_usage_fetch_tracker(&claude_tracker(&e));
 }
 
 #[test]
@@ -635,7 +572,7 @@ fn claude_inactive_boundaries_are_exact() {
     let floor = INACTIVE_FETCH_FLOOR_SECS as i64;
     let run = |cache: &dyn Fn(i64) -> CachedUsage, prep: &dyn Fn(i64)| {
         at_stable_second(|t0| {
-            reset_usage_fetch_tracker(&e);
+            reset_usage_fetch_tracker(&claude_tracker(&e));
             prep(t0);
             fetches(Fx::new(vec![account_with_cache(&e, Some(cache(t0)))], None))
         })
@@ -646,7 +583,10 @@ fn claude_inactive_boundaries_are_exact() {
     assert_eq!(run(&|t| cu_at(10.0, 10.0, t - floor + 1), &nothing), 0);
     // A backoff that ends exactly now is over.
     let until_now = |t0: i64| {
-        record_inactive_fetch_failure(&e, t0 - inactive_fetch_backoff_secs(1) as i64);
+        record_inactive_fetch_failure(
+            &claude_tracker(&e),
+            t0 - inactive_fetch_backoff_secs(1) as i64,
+        );
     };
     assert_eq!(run(&|t| cu_at(10.0, 10.0, t - 2000), &until_now), 1);
     // A locked reading exactly 12h old is still trusted; one second older is not.
@@ -659,7 +599,7 @@ fn claude_inactive_boundaries_are_exact() {
     };
     assert_eq!(run(&locked(MAX_LOCKED_STALENESS_SECS), &nothing), 0);
     assert_eq!(run(&locked(MAX_LOCKED_STALENESS_SECS + 1), &nothing), 1);
-    reset_usage_fetch_tracker(&e);
+    reset_usage_fetch_tracker(&claude_tracker(&e));
 }
 
 #[test]
@@ -708,21 +648,17 @@ fn codex_boundaries_are_exact() {
 
 #[test]
 fn claude_self_switch_keeps_the_usage_fetch_tracker() {
-    with_claude_home("old@e.com", |_| {
-        let email = "selfswitch-tracker@e.com";
-        let acct = claude_account_with_identity(email, 1_000);
-        let identity = acct.oauth_account.clone().unwrap();
-        record_usage_fetch_429(email);
-        apply_account(
-            providers::get(CLAUDE_SLUG).unwrap(),
-            &acct,
-            &identity,
-            Some(email),
-            email,
-        )
-        .unwrap();
-        assert_eq!(get_usage_fetch_tracker(email).consecutive_429s, 1);
-        reset_usage_fetch_tracker(email);
+    let _poll = POLL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let email = "selfswitch-tracker@e.com";
+    with_claude_home(email, |_| {
+        let acct = claude_account_with_identity(email, 3_600_000);
+        prime_active_account(&acct);
+        seed_claude_state(vec![acct], Some(email));
+        let tracker = claude_tracker(email);
+        record_usage_fetch_429(&tracker);
+        switch_to_provider_account(CLAUDE_SLUG, email, false).unwrap();
+        assert_eq!(get_usage_fetch_tracker(&tracker).consecutive_429s, 1);
+        reset_usage_fetch_tracker(&tracker);
     });
 }
 
@@ -762,14 +698,14 @@ fn a_just_switched_to_locked_codex_account_is_refetched() {
 #[test]
 fn a_refresh_failure_reaches_the_row_until_a_fetch_succeeds() {
     let email = uniq("row-refresh-error");
-    let mut a = acct_with_cache(Some(usage_at(40.0)));
-    a.email = Some(email.clone());
-    assert_eq!(row_from_account(&a).error, None);
-    note_refresh_error(&email, Some("token refresh failed: HTTP 500".into()));
-    let row = row_from_account(&a);
+    let tracker = claude_tracker(&email);
+    let a = account_with_cache(&email, Some(usage_at(40.0)));
+    assert_eq!(row_from_provider_account(CLAUDE_SLUG, &a).error, None);
+    note_refresh_error(&tracker, Some("token refresh failed: HTTP 500".into()));
+    let row = row_from_provider_account(CLAUDE_SLUG, &a);
     assert_eq!(row.error.as_deref(), Some("token refresh failed: HTTP 500"));
     assert!(row.has_data(), "the cached sample still counts");
-    // Provider rows read their own namespaced key.
+    // Each provider's rows read their own namespaced key.
     let mut p = codex_account(&email, None);
     p.cached_usage = Some(usage_at(40.0));
     assert_eq!(row_from_provider_account("codex", &p).error, None);
@@ -781,8 +717,8 @@ fn a_refresh_failure_reaches_the_row_until_a_fetch_succeeds() {
         row_from_provider_account("codex", &p).error.as_deref(),
         Some("usage fetch failed: boom")
     );
-    record_usage_fetch_success(&email);
+    record_usage_fetch_success(&tracker);
     record_usage_fetch_success(&fetch_tracker_key("codex", &email));
-    assert_eq!(row_from_account(&a).error, None);
+    assert_eq!(row_from_provider_account(CLAUDE_SLUG, &a).error, None);
     assert_eq!(row_from_provider_account("codex", &p).error, None);
 }

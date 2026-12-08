@@ -1,4 +1,5 @@
 use super::*;
+use crate::providers::CLAUDE_SLUG;
 use crate::store::State;
 use crate::test_support::{claude_account, codex_account, usage_at};
 
@@ -14,14 +15,7 @@ fn resolve_provider_selector_matches_exact_and_unique_prefix() {
             refresh_token: "rt".into(),
             expires_at: 0,
             identity_email: Some("dev@example.com".into()),
-            identity_uuid: None,
-            identity_display_name: None,
-            identity_native_blob: serde_json::Value::Null,
-            cached_usage: None,
-            notif_state: Default::default(),
-            needs_relogin: false,
-            no_subscription: false,
-            plan: None,
+            ..Default::default()
         },
     );
 
@@ -37,28 +31,46 @@ fn resolve_provider_selector_matches_exact_and_unique_prefix() {
 }
 
 #[test]
-fn select_email_resolves_a_selector_or_auto_picks_without_one() {
+fn select_account_resolves_a_selector_or_auto_picks_without_one() {
     let mut st = State::default();
     let mut busy = claude_account("busy@e.com", 3_600_000);
     busy.cached_usage = Some(usage_at(80.0));
     let mut calm = claude_account("calm@e.com", 3_600_000);
     calm.cached_usage = Some(usage_at(10.0));
-    st.upsert(busy);
-    st.upsert(calm);
-    assert_eq!(select_email(&st, None).unwrap(), "calm@e.com");
-    assert_eq!(select_email(&st, Some("busy")).unwrap(), "busy@e.com");
-    assert!(select_email(&st, Some("nobody")).is_err());
+    st.upsert_provider_account(CLAUDE_SLUG, busy);
+    st.upsert_provider_account(CLAUDE_SLUG, calm);
+    assert_eq!(
+        select_account(&st, CLAUDE_SLUG, None).unwrap(),
+        "calm@e.com"
+    );
+    assert_eq!(
+        select_account(&st, CLAUDE_SLUG, Some("busy")).unwrap(),
+        "busy@e.com"
+    );
+    assert!(select_account(&st, CLAUDE_SLUG, Some("nobody")).is_err());
 }
 
 #[test]
 fn unqualified_selector_matching_several_providers_must_be_qualified() {
     let mut state = State::default();
-    state.upsert(claude_account("dev@a.com", 3_600_000));
+    state.upsert_provider_account(CLAUDE_SLUG, claude_account("dev@a.com", 3_600_000));
     state.upsert_provider_account("codex", codex_account("dev@b.com", None));
     state.upsert_provider_account("codex", codex_account("dev@c.com", None));
-    // `rm dev` matched three accounts in two providers.
-    let err = resolve_account_selector(&state, "dev").unwrap_err();
-    assert!(err.to_string().contains("qualify"), "{err}");
+    // `rm dev` matched three accounts in two providers: every match is
+    // named, qualified with its provider.
+    let err = resolve_account_selector(&state, "dev")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("more than one"), "{err}");
+    assert!(
+        err.contains("claude:dev@a.com") && err.contains("codex:dev@b.com"),
+        "{err}"
+    );
+    // A provider prefix disambiguates.
+    assert_eq!(
+        resolve_account_selector(&state, "claude:dev").unwrap(),
+        ("claude".to_string(), "dev@a.com".to_string())
+    );
     // No Claude match, two Codex matches: ambiguous, not "no account".
     let mut codex_only = State::default();
     codex_only.upsert_provider_account("codex", codex_account("dev@b.com", None));

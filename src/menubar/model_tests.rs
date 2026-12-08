@@ -1,7 +1,7 @@
 use super::*;
 use crate::menubar::render::{menu_signature, submenu_info_rows, title_for};
 use crate::menubar::test_support::{
-    acct, acct_with_resets, bands, codex_state_acct, next_mtime_tag, one_section_snap,
+    acct, acct_with_resets, bands, codex_state_acct, next_mtime_tag, one_section_snap, push_claude,
     recovery_with, restore_test_acct, save_state_with_mtime, two_section_snap, SNAPSHOT_LOCK,
 };
 use crate::menubar::tray::tray_target;
@@ -799,21 +799,15 @@ fn acctview_from_row_orders_windows_and_flags_the_active_account() {
         email: "a@x.com".to_string(),
         session: cell(1.0),
         weekly: cell(2.0),
-        opus: Some(cell(3.0)),
         error: None,
         fetched_at: None,
         reported: Default::default(),
     };
-    let v = acctview_from_row(
-        &row,
-        &Some("a@x.com".to_string()),
-        CLAUDE_SLUG,
-        &["weekly", "session"],
-    );
+    let v = acctview_from_row(&row, &Some("a@x.com".to_string()), CLAUDE_SLUG, &["weekly"]);
     let ids: Vec<&str> = v.windows.iter().map(|w| w.id.as_str()).collect();
     assert_eq!(
         ids,
-        ["weekly", "session", "opus"],
+        ["weekly", "session"],
         "declared order first, undeclared windows after"
     );
     assert!(v.active);
@@ -959,8 +953,8 @@ fn build_snapshot_omits_sections_for_providers_with_zero_accounts() {
     let _l = SNAPSHOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = crate::store::ScopedConfigDir::new();
     let mut st = State::default();
-    st.accounts.push(restore_test_acct("only@x.com"));
-    st.active = Some("only@x.com".to_string());
+    push_claude(&mut st, restore_test_acct("only@x.com"));
+    st.provider_accounts_mut(CLAUDE_SLUG).active = Some("only@x.com".to_string());
     save_state_with_mtime(&st, next_mtime_tag());
 
     let snap = build_snapshot();
@@ -977,9 +971,9 @@ fn build_snapshot_buckets_accounts_by_provider_with_their_own_active() {
     let _l = SNAPSHOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = crate::store::ScopedConfigDir::new();
     let mut st = State::default();
-    st.accounts.push(restore_test_acct("a@x.com"));
-    st.accounts.push(restore_test_acct("b@x.com"));
-    st.active = Some("a@x.com".to_string());
+    push_claude(&mut st, restore_test_acct("a@x.com"));
+    push_claude(&mut st, restore_test_acct("b@x.com"));
+    st.provider_accounts_mut(CLAUDE_SLUG).active = Some("a@x.com".to_string());
     st.upsert_provider_account("codex", codex_state_acct("cx@x.com"));
     st.upsert_provider_account("codex", codex_state_acct("cy@x.com"));
     st.provider_accounts_mut("codex").active = Some("cy@x.com".to_string());
@@ -1018,7 +1012,7 @@ fn build_snapshot_buckets_accounts_by_provider_with_their_own_active() {
     assert_eq!(
         active(claude),
         ["a@x.com"],
-        "Claude's active comes from state.active"
+        "Claude's active comes from its own slot"
     );
     assert_eq!(
         active(codex),

@@ -85,8 +85,14 @@ fn report_counts_only_claude_swaps() {
         ..sample("a@e.com", 0.0, 1)
     };
     let samples = [swap(Some("codex")), swap(Some("claude")), swap(None)];
+    // The Claude report keeps Claude rows plus provider-less (legacy) rows
+    // owned by Claude, as `cmd_report` filters them.
+    let claude: Vec<&Sample> = samples
+        .iter()
+        .filter(|s| sample_provider(s, Some("claude")) == Some("claude"))
+        .collect();
     assert_eq!(
-        report_swap_count(&samples),
+        report_swap_count(&claude),
         2,
         "codex swaps entered the Claude report"
     );

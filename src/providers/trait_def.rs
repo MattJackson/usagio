@@ -976,6 +976,14 @@ pub(crate) trait LoginFlow: Send + Sync {
     /// vendor CLI would have written.
     fn complete_login(&self, token_response: &Value) -> PResult<CapturedAccount>;
 
+    /// The credential to store when a fresh login (`fresh`) renews an account
+    /// already holding `stored`. Defaults to the fresh one; a provider whose
+    /// vendor CLI keeps other fields in the same credential merges them over.
+    fn merge_renewed_blob(&self, stored: &str, fresh: &str) -> String {
+        let _ = stored;
+        fresh.to_string()
+    }
+
     /// The vendor's account page for "Open account…", opened in the account's
     /// own sign-in window store (so it shows that account, signed in).
     fn account_page_url(&self) -> Option<&'static str> {

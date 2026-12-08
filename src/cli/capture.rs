@@ -130,6 +130,9 @@ pub(crate) fn persist_login(
         let mut acct =
             account_from_login(provider, key.clone(), captured.clone(), existing.as_ref());
         acct.no_subscription = existing.as_ref().is_some_and(|a| a.no_subscription);
+        if let (Some(old), Some(flow)) = (existing.as_ref(), provider.login_flow()) {
+            acct.secret_blob = flow.merge_renewed_blob(&old.secret_blob, &acct.secret_blob);
+        }
         if let Some(store) = new_store {
             state
                 .provider_accounts_mut(slug)

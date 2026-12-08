@@ -367,7 +367,7 @@ fn claude_active_tier_boundary_is_exact() {
     };
     assert_eq!(run(base), 1, "due exactly one interval after the reading");
     assert_eq!(run(base - 1), 0);
-    reset_usage_fetch_tracker(&e);
+    reset_usage_fetch_tracker(&crate::poll::trackers::fetch_tracker_key(CLAUDE_SLUG, &e));
 }
 
 // --- auto-swap v2 (0.12.2): counterparts of the flipped v1 tests (§8.4) ---

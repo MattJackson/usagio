@@ -659,10 +659,15 @@ fn scoped_opus_limit_defers_to_the_fixed_opus_window() {
           "scope": { "model": { "display_name": "Other" } } }
     ]);
     let r = reported_usage(&parse(v));
-    assert_eq!(r.scoped_limits.len(), 1, "{:?}", r.scoped_limits);
-    assert_eq!(r.scoped_limits[0].label, "Fable 7d");
-    assert_eq!(r.scoped_limits[0].utilization, Some(42.0));
-    assert!(r.scoped_limits[0].resets_at.is_none());
+    // The fixed window is reported as the Opus scoped limit; the `limits[]`
+    // Opus entry is its duplicate and the percent-less one is dropped.
+    assert_eq!(r.scoped_limits.len(), 2, "{:?}", r.scoped_limits);
+    assert_eq!(r.scoped_limits[0].id, "scoped:opus");
+    assert_eq!(r.scoped_limits[0].label, "Opus 7d");
+    assert_eq!(r.scoped_limits[0].utilization, Some(12.0));
+    assert_eq!(r.scoped_limits[1].label, "Fable 7d");
+    assert_eq!(r.scoped_limits[1].utilization, Some(42.0));
+    assert!(r.scoped_limits[1].resets_at.is_none());
 }
 
 #[test]

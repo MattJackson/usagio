@@ -882,7 +882,7 @@ fn t32_r3b1_token_adoption_is_not_an_active_change() {
             ..Default::default()
         },
     );
-    st.active = Some("a".to_string());
+    st.provider_accounts_mut("claude").active = Some("a".to_string());
     st.manual_picks
         .insert("claude".to_string(), "a".to_string());
     let before = st.swap_memory["claude"].clone();
@@ -1755,10 +1755,8 @@ fn stale_stuck_decision_never_touches_the_new_actives_memory() {
 #[test]
 fn a_pick_set_after_the_cycle_began_is_detected() {
     use crate::store::State;
-    let before = State {
-        active: Some("a@x.io".to_string()),
-        ..Default::default()
-    };
+    let mut before = State::default();
+    before.provider_accounts_mut("claude").active = Some("a@x.io".to_string());
     let mut after = before.clone();
     assert!(!super::shell::pick_changed(&before, &after, "claude"));
     after.set_manual_pick("claude", Some("a@x.io"));
@@ -2128,10 +2126,8 @@ fn ready_serve_ranks_an_unknown_weekly_reset_after_a_known_one() {
 #[test]
 fn a_hold_or_a_cleared_or_moved_pick_after_the_cycle_began_is_detected() {
     use crate::store::State;
-    let mut before = State {
-        active: Some("a@x.io".to_string()),
-        ..Default::default()
-    };
+    let mut before = State::default();
+    before.provider_accounts_mut("claude").active = Some("a@x.io".to_string());
     before.set_manual_pick("claude", Some("a@x.io"));
     // A hold added with the pick unchanged.
     let mut held = before.clone();
