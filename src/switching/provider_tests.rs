@@ -44,7 +44,7 @@ fn switch_to_provider_account_writes_auth_json_and_updates_active() {
         let mut st = State::load().unwrap();
         st.find_provider_account_mut("codex", "a@example.com")
             .unwrap()
-            .cached_usage = Some(usage_at(97.0));
+            .cached_usage = Some(usage_at(99.0));
         st.save().unwrap();
 
         let label = switch_to_provider_account("codex", "a@example.com", true).unwrap();
