@@ -10,15 +10,22 @@
 //!   GEMINI}.md` and `<dir>/.agents/{AGENTS,GEMINI}.md`. Modular rules
 //!   (`~/.gemini/config/rules/*.md`, `<dir>/.agents/rules/*.md`, and
 //!   `~/.gemini/config/plugins/<p>/rules/*.md`) carry a frontmatter
-//!   `trigger`: `always_on` puts the whole file in the system prompt every
-//!   turn; `model_decision` puts only its path and description there; `glob`
-//!   and `manual` load nothing up front. Any one rule file is cut at 24,000
-//!   bytes. Rules are cumulative: every one found loads.
-//! - Skills: only the frontmatter (name, description) is injected. CLI
-//!   personal dirs (`~/.gemini/antigravity-cli/skills/`, `~/.gemini/skills/`)
+//!   `trigger`: `always_on` puts the body (frontmatter stripped) in the system
+//!   prompt every turn, `model_decision` only `- file://<path>:
+//!   <description>`, `glob` and `manual` nothing up front. Any one rule file
+//!   is cut at 24,000 bytes. Rules are cumulative: every one found loads.
+//! - Skills: one line each, `- <name> (<path>): <description>` (name and
+//!   description from the frontmatter); `disable-model-invocation: true`
+//!   skills are left out. CLI personal dirs (`~/.gemini/antigravity-cli/
+//!   skills/`, `~/.gemini/skills/`) and the cross-agent `~/.agents/skills/`
 //!   beat the workspace (`<dir>/.agents/skills/`), which beats
-//!   `~/.gemini/config/skills/`, which beats agy's built-in skills; a name
-//!   counts once.
+//!   `~/.gemini/config/skills/`; a name counts once. agy's built-in skills
+//!   are its baseline (and it gates which it offers), so they are not listed.
+//!   `~/.claude/skills/` is not read.
+//!
+//! The formats and sources above were checked against the system prompt agy
+//! 1.5.27 actually sends (a captured request from a project with one file of
+//! each kind), not only the docs.
 //! - Custom agents: `<n>.md` or `<n>/agent.md` under `.agents/agents/` and
 //!   `~/.gemini/config/agents/`, frontmatter only.
 //! - MCP: `mcpServers` in `~/.gemini/config/mcp_config.json` and
@@ -43,43 +50,95 @@ pub(super) const RULE_MAX_BYTES: usize = 24_000;
 /// The folder names agy reads as the workspace customization folder.
 const AGENTS_DIRS: &[&str] = &[".agents", ".agent", "_agents", "_agent"];
 
+/// A file's YAML frontmatter as (key, value) pairs plus the body after it.
+/// Values are unquoted; a block scalar (`>` / `|`) or indented continuation
+/// lines are joined with spaces. `None` when there is no terminated block.
+pub(super) fn frontmatter(text: &str) -> Option<(Vec<(String, String)>, &str)> {
+    let rest = text
+        .strip_prefix("---\r\n")
+        .or_else(|| text.strip_prefix("---\n"))?;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        offset += line.len();
+        let l = line.trim_end();
+        if l == "---" {
+            for (_, v) in &mut pairs {
+                *v = v.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+            }
+            return Some((pairs, &rest[offset..]));
+        }
+        let continuation = l.starts_with([' ', '\t']);
+        match (continuation, l.split_once(':')) {
+            (false, Some((k, v))) => {
+                let v = v.trim();
+                let v = if matches!(v, ">" | "|" | ">-" | "|-") {
+                    ""
+                } else {
+                    v
+                };
+                pairs.push((k.trim().to_string(), v.to_string()));
+            }
+            (true, _) => {
+                if let Some((_, v)) = pairs.last_mut() {
+                    if !v.is_empty() {
+                        v.push(' ');
+                    }
+                    v.push_str(l.trim());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn fm_get<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
 /// How a modular rule's frontmatter `trigger` loads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RuleLoad {
-    /// `always_on`: the whole body (capped) every turn.
-    Full,
-    /// `model_decision`: the path and description only.
+    /// `always_on`: the body (frontmatter stripped, capped) every turn.
+    Full(String),
+    /// `model_decision`: `- file://<path>: <description>` only.
     Description(String),
     /// `glob`, `manual`, unknown or missing: nothing up front.
     Nothing,
 }
 
-/// Parse a modular rule's frontmatter into how agy loads it up front.
+/// Parse a modular rule into how agy loads it up front.
 pub(super) fn rule_load(text: &str) -> RuleLoad {
-    let mut lines = text.lines();
-    if lines.next().map(str::trim_end) != Some("---") {
+    let Some((pairs, body)) = frontmatter(text) else {
         return RuleLoad::Nothing;
-    }
-    let mut trigger = None;
-    let mut description = None;
-    for line in lines {
-        if line.trim_end() == "---" {
-            return match trigger.as_deref() {
-                Some("always_on") => RuleLoad::Full,
-                Some("model_decision") => RuleLoad::Description(description.unwrap_or_default()),
-                _ => RuleLoad::Nothing,
-            };
+    };
+    match fm_get(&pairs, "trigger") {
+        Some("always_on") => RuleLoad::Full(body.to_string()),
+        Some("model_decision") => {
+            RuleLoad::Description(fm_get(&pairs, "description").unwrap_or("").to_string())
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let v = v.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
-            match k.trim() {
-                "trigger" => trigger = Some(v),
-                "description" => description = Some(v),
-                _ => {}
-            }
-        }
+        _ => RuleLoad::Nothing,
     }
-    RuleLoad::Nothing // unterminated frontmatter
+}
+
+/// The skill line agy puts in its system prompt, or `None` if the skill is
+/// never offered to the model (`disable-model-invocation: true`).
+pub(super) fn skill_line(text: &str, path: &Path, dir_name: &str) -> Option<(String, String)> {
+    let (pairs, _) = frontmatter(text).unwrap_or_default();
+    if fm_get(&pairs, "disable-model-invocation") == Some("true") {
+        return None;
+    }
+    let name = fm_get(&pairs, "name")
+        .filter(|n| !n.is_empty())
+        .unwrap_or(dir_name)
+        .to_string();
+    let desc = fm_get(&pairs, "description").unwrap_or("");
+    let line = format!("- {name} ({}): {desc}\n", path.display());
+    Some((name, line))
 }
 
 fn count(text: &str) -> usize {
@@ -101,13 +160,25 @@ fn push_text(items: &mut Vec<LedgerItem>, path: &Path, kind: ItemKind, name: Str
     });
 }
 
+/// `text` cut at agy's per-rule cap (on a char boundary).
+fn cap(text: &str) -> &str {
+    if text.len() <= RULE_MAX_BYTES {
+        return text;
+    }
+    let mut end = RULE_MAX_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// A standalone AGENTS.md / GEMINI.md: always on, cut at the rule cap.
 fn push_standalone(items: &mut Vec<LedgerItem>, path: PathBuf, kind: ItemKind, name: String) {
-    let Some(mut bytes) = crate::context_ledger::read_capped(&path) else {
+    let Some(bytes) = crate::context_ledger::read_capped(&path) else {
         return;
     };
-    bytes.truncate(RULE_MAX_BYTES);
-    push_text(items, &path, kind, name, &String::from_utf8_lossy(&bytes));
+    let text = String::from_utf8_lossy(&bytes);
+    push_text(items, &path, kind, name, cap(&text));
 }
 
 /// Every `*.md` directly in `dir` (agy scans one level), sorted.
@@ -135,14 +206,12 @@ fn push_rules(items: &mut Vec<LedgerItem>, dir: &Path, kind: ItemKind, scope: &s
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         match rule_load(&full) {
-            RuleLoad::Full => {
-                let mut capped = bytes;
-                capped.truncate(RULE_MAX_BYTES);
-                let text = String::from_utf8_lossy(&capped);
-                push_text(items, &path, kind, format!("{scope} rule: {stem}"), &text);
+            RuleLoad::Full(body) => {
+                let text = cap(&body);
+                push_text(items, &path, kind, format!("{scope} rule: {stem}"), text);
             }
             RuleLoad::Description(d) => {
-                let text = format!("{}\n{d}", path.display());
+                let text = format!("- file://{}: {d}\n", path.display());
                 push_text(
                     items,
                     &path,
@@ -167,19 +236,28 @@ fn push_skills(items: &mut Vec<LedgerItem>, root: &Path, seen: &mut Vec<String>,
         .collect();
     dirs.sort();
     for dir in dirs {
-        let name = dir
+        let path = dir.join("SKILL.md");
+        let Some(bytes) = crate::context_ledger::read_capped(&path) else {
+            continue;
+        };
+        let dir_name = dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let Some((name, line)) = skill_line(&String::from_utf8_lossy(&bytes), &path, &dir_name)
+        else {
+            continue;
+        };
         if seen.contains(&name) {
             continue;
         }
         seen.push(name.clone());
-        crate::context_ledger::push_frontmatter_if_exists(
+        push_text(
             items,
-            dir.join("SKILL.md"),
+            &path,
             ItemKind::Skill,
-            &format!("{scope} skill: {name}"),
+            format!("{scope} skill: {name}"),
+            &line,
         );
     }
 }
@@ -281,7 +359,9 @@ pub(super) fn collect_from(
     project: Option<&Path>,
 ) -> Result<Vec<LedgerItem>, LedgerError> {
     let mut items = Vec::new();
-    let gemini = home.map(|h| h.join(".gemini"));
+    let gemini = home.as_ref().map(|h| h.join(".gemini"));
+    // The cross-agent personal skills folder (`npx skills` installs here).
+    let shared_skills = home.as_ref().map(|h| h.join(".agents").join("skills"));
     let config = gemini.as_ref().map(|g| g.join("config"));
     let proj = project.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
     // Workspace levels, repository root first (outermost to innermost).
@@ -390,19 +470,18 @@ pub(super) fn collect_from(
         );
         push_skills(&mut items, &g.join("skills"), &mut seen, "Personal");
     }
+    if let Some(s) = &shared_skills {
+        push_skills(&mut items, s, &mut seen, "Personal");
+    }
     for dir in levels.iter().rev() {
         for ad in agents_dirs(dir) {
             push_skills(&mut items, &ad.join("skills"), &mut seen, "Project");
         }
     }
-    if let (Some(g), Some(c)) = (&gemini, &config) {
+    // agy's own built-in skills are not listed: like the CLI's system prompt,
+    // they are agy's baseline, and agy decides which it offers (feature-gated).
+    if let Some(c) = &config {
         push_skills(&mut items, &c.join("skills"), &mut seen, "Global");
-        push_skills(
-            &mut items,
-            &g.join("antigravity-cli").join("builtin").join("skills"),
-            &mut seen,
-            "Built-in",
-        );
     }
 
     // Custom agents.
