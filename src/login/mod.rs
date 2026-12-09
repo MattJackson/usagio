@@ -464,12 +464,48 @@ fn page(title: &str, text: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// Trade the authorization code for tokens at the provider's token endpoint.
+/// With `secrets`, each is sent as `client_secret` in turn while the endpoint
+/// answers `invalid_client` (client authentication fails before the code is
+/// consumed, so the code survives a wrong secret).
 fn exchange(
     spec: &LoginSpec,
     code: &str,
     verifier: &str,
     state: &str,
     redirect_uri: &str,
+    secrets: &[String],
+) -> Result<serde_json::Value> {
+    if secrets.is_empty() {
+        return exchange_once(spec, code, verifier, state, redirect_uri, None);
+    }
+    for secret in secrets {
+        match exchange_once(spec, code, verifier, state, redirect_uri, Some(secret)) {
+            Err(e) if e.downcast_ref::<InvalidClient>().is_some() => continue,
+            other => return other,
+        }
+    }
+    bail!("the sign-in was rejected: no client secret matched")
+}
+
+/// The token endpoint rejected the client credentials (`invalid_client`).
+#[derive(Debug)]
+struct InvalidClient;
+
+impl std::fmt::Display for InvalidClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the sign-in was rejected (invalid_client)")
+    }
+}
+
+impl std::error::Error for InvalidClient {}
+
+fn exchange_once(
+    spec: &LoginSpec,
+    code: &str,
+    verifier: &str,
+    state: &str,
+    redirect_uri: &str,
+    secret: Option<&str>,
 ) -> Result<serde_json::Value> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(30))
@@ -487,19 +523,39 @@ fn exchange(
             if include_state {
                 body["state"] = state.into();
             }
+            if let Some(s) = secret {
+                body["client_secret"] = s.into();
+            }
             req.set("Content-Type", "application/json").send_json(body)
         }
-        TokenRequestStyle::Form => req.send_form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", redirect_uri),
-            ("client_id", spec.client_id),
-            ("code_verifier", verifier),
-        ]),
+        TokenRequestStyle::Form => {
+            let mut form = vec![
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", redirect_uri),
+                ("client_id", spec.client_id),
+                ("code_verifier", verifier),
+            ];
+            if let Some(s) = secret {
+                form.push(("client_secret", s));
+            }
+            req.send_form(&form)
+        }
     };
     match resp {
         Ok(r) => r.into_json().context("parsing the token response"),
-        // Never echo the body: it can carry submitted secrets.
+        // Never echo the body: it can carry submitted secrets. Only its
+        // OAuth error code is read, to tell a wrong client secret apart.
+        Err(ureq::Error::Status(code @ (400 | 401), r)) => {
+            let body = r.into_string().unwrap_or_default();
+            let error = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(String::from));
+            if error.as_deref() == Some("invalid_client") {
+                return Err(InvalidClient.into());
+            }
+            bail!("the sign-in was rejected (HTTP {code})")
+        }
         Err(ureq::Error::Status(code, _)) => bail!("the sign-in was rejected (HTTP {code})"),
         Err(e) => bail!("exchanging the sign-in code failed: {e}"),
     }
@@ -641,7 +697,15 @@ pub(crate) fn start(
     crate::store::spawn_in_config_scope(move || {
         let result = (|| {
             let code = wait_and_release(loopback, &state, LOGIN_TIMEOUT, &worker.cancelled)?;
-            let tokens = exchange(&spec, &code, &pkce.verifier, &state, &redirect_uri)?;
+            let secrets = flow.client_secrets();
+            let tokens = exchange(
+                &spec,
+                &code,
+                &pkce.verifier,
+                &state,
+                &redirect_uri,
+                &secrets,
+            )?;
             let captured = flow.complete_login(&tokens).map_err(|e| anyhow!("{e}"))?;
             check_signed_in_as(
                 &provider.account_identifier(&captured.identity),
