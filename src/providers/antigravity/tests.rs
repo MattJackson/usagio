@@ -538,7 +538,7 @@ fn g1_credits_match_agy_credits() {
         {"creditType": "GOOGLE_ONE_AI", "creditAmount": "1250"}
     ]}});
     let c = api::parse_credits(&some).unwrap();
-    let bal = c.balance.unwrap();
+    let bal = c.balance.clone().unwrap();
     assert_eq!((bal.amount_minor, bal.exponent), (1250, 0));
     assert_eq!(bal.unit, crate::providers::trait_def::Money::CREDITS);
     // A balance only: spending credits past the quota is an agy setting.

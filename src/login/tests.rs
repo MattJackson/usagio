@@ -261,7 +261,7 @@ fn exchange_posts_json_with_verifier_and_state() {
     assert_eq!(body["grant_type"], "authorization_code");
     assert_eq!(body["code"], "the-code");
     assert_eq!(body["code_verifier"], "the-verifier");
-    assert_eq!(body["redirect_uri"], "http://localhost:7/callback", &[]);
+    assert_eq!(body["redirect_uri"], "http://localhost:7/callback");
     assert_eq!(body["client_id"], "client-123");
     assert_eq!(body["state"], "S9");
 }
