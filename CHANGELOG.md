@@ -5,6 +5,19 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2] - Unreleased
+
+### Added
+
+- Antigravity has the same features as Claude and Codex: `usagio start` / `usagio continue` launch `agy` (`agy --continue` resumes its latest conversation); `usagio login` / `usagio renew` and the menu's sign-in sign a Google account in through the browser with agy's own OAuth client; `usagio context --provider antigravity` (or `agy`) audits what agy injects every turn — AGENTS.md / GEMINI.md, rules by `trigger`, skills, custom agents and MCP servers, as agy's docs describe; and the menu shows the account's Google AI credit balance when it is above zero, as agy's `/credits` does.
+- A test fails the build if any account-switching provider lacks one of those features.
+
+### Fixed
+
+- Antigravity usage always read 0%. usagio's User-Agent lacked agy's `cli/` segment, and for such a client Google's quota summary leaves out the "Gemini Models" group, the quota agy's default models draw on; the untouched "Claude and GPT models" group stood in for it. usagio now sends agy's own User-Agent and reads the Gemini group's 5-hour and weekly limits, matching `agy /usage`. A summary without a Gemini group now shows usage as unknown (and logs why) instead of 0%.
+- Antigravity token refreshes and usage reads failed about every 50 minutes with "Connection reset by peer": they reused a keep-alive connection Google had already dropped. Antigravity calls now open a fresh connection each time.
+- `usagio.log` gained an `epoch_end` line every poll for an untouched window whose reported reset slides forward (Antigravity reports `now + 7 days` until a window is first used). A window now counts as reset only once its old reset time is reached or its usage falls.
+
 ## [1.2.1] - 2026-12-08
 
 ### Changed
