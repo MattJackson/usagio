@@ -558,7 +558,7 @@ fn a_new_login_blob_is_what_agy_would_store() {
     };
     let blob = new_blob(&grant, "user@example.com").unwrap();
     let d = decode_blob(&blob).unwrap();
-    assert_eq!(d.wrapped, cfg!(target_os = "macos"));
+    assert_eq!(d.wrapped, keyring_wraps());
     assert_eq!(email_of(&d).as_deref(), Some("user@example.com"));
     assert_eq!(d.json["auth_method"], "consumer");
     assert_eq!(d.json["token"]["token_type"], "Bearer");
