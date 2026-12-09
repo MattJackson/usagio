@@ -481,6 +481,11 @@ const LOGIN_SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/experimentsandconfigs",
 ];
 
+/// Whether go-keyring base64-wraps values here (its macOS backend does).
+fn keyring_wraps() -> bool {
+    crate::platform::current().os_display_name() == "macOS"
+}
+
 /// A fresh keychain blob in agy's format for a new login. go-keyring's macOS
 /// backend base64-wraps the value; Secret Service stores it as-is.
 fn new_blob(grant: &TokenGrant, email: &str) -> PResult<String> {
@@ -490,7 +495,7 @@ fn new_blob(grant: &TokenGrant, email: &str) -> PResult<String> {
             "auth_method": "consumer",
             "id_token_email": email,
         }),
-        wrapped: cfg!(target_os = "macos"),
+        wrapped: keyring_wraps(),
     };
     patch_blob(&encode_blob(&skeleton), grant)
 }
