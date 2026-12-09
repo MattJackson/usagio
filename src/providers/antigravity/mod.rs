@@ -29,6 +29,7 @@
 //! token, so inactive accounts are polled too — see `api`.
 
 mod api;
+mod context;
 
 #[cfg(test)]
 mod tests;
@@ -41,9 +42,10 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
 
 use crate::providers::trait_def::{
-    AccountKey, ActiveSlot, Capabilities, CaptureMode, CapturedAccount, CredentialFreshness,
-    CredentialSync, IdentitySnapshot, LoginCapture, PResult, PlanCheck, PlanStatus, Provider,
-    ProviderError, SecretBackend, TokenGrant, TokenLifecycle, UsageSnapshot, UsageSource,
+    AccountKey, ActiveSlot, Capabilities, CaptureMode, CapturedAccount, ContextSource,
+    CredentialFreshness, CredentialSync, IdentitySnapshot, LaunchMode, Launcher, LoginCapture,
+    LoginFlow, LoginSpec, PResult, PlanCheck, PlanStatus, Provider, ProviderError, SecretBackend,
+    TokenGrant, TokenLifecycle, TokenRequestStyle, UsageSnapshot, UsageSource,
 };
 
 /// go-keyring's (service, account) for agy's login.
@@ -263,7 +265,7 @@ impl Provider for AntigravityProvider {
         Capabilities {
             supports_usage: true,
             supports_switching: true,
-            supports_launch: false,
+            supports_launch: true,
             supports_remove: true,
             supports_email_capture: true,
             secret_backend: SecretBackend::Keychain,
@@ -296,6 +298,18 @@ impl Provider for AntigravityProvider {
     }
 
     fn credential_sync(&self) -> Option<&dyn CredentialSync> {
+        Some(self)
+    }
+
+    fn login_flow(&self) -> Option<&dyn LoginFlow> {
+        Some(self)
+    }
+
+    fn launcher(&self) -> Option<&dyn Launcher> {
+        Some(self)
+    }
+
+    fn context_source(&self) -> Option<&dyn ContextSource> {
         Some(self)
     }
 }
@@ -449,5 +463,119 @@ impl CredentialSync for AntigravityProvider {
             }
             Ok(())
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Browser login, launch, context
+// ---------------------------------------------------------------------------
+
+/// agy's OAuth scopes (what its own consumer login is granted).
+const LOGIN_SCOPES: &[&str] = &[
+    "openid",
+    "email",
+    "profile",
+    "https://www.googleapis.com/auth/cloud-platform",
+    "https://www.googleapis.com/auth/aicode",
+    "https://www.googleapis.com/auth/cclog",
+    "https://www.googleapis.com/auth/experimentsandconfigs",
+];
+
+/// A fresh keychain blob in agy's format for a new login. go-keyring's macOS
+/// backend base64-wraps the value; Secret Service stores it as-is.
+fn new_blob(grant: &TokenGrant, email: &str) -> PResult<String> {
+    let skeleton = Decoded {
+        json: serde_json::json!({
+            "token": {},
+            "auth_method": "consumer",
+            "id_token_email": email,
+        }),
+        wrapped: cfg!(target_os = "macos"),
+    };
+    patch_blob(&encode_blob(&skeleton), grant)
+}
+
+impl LoginFlow for AntigravityProvider {
+    /// agy's client is a Google installed-app client, so any loopback
+    /// redirect is accepted. `access_type=offline` + `prompt=consent` make
+    /// Google issue a refresh token on every sign-in, renewals included.
+    fn login_spec(&self) -> LoginSpec {
+        LoginSpec {
+            authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
+            token_url: api::TOKEN_URL,
+            client_id: api::CLIENT_ID,
+            scopes: LOGIN_SCOPES,
+            redirect_port: None,
+            fallback_redirect_port: None,
+            redirect_host: "127.0.0.1",
+            redirect_path: "/callback",
+            extra_authorize_params: &[("access_type", "offline"), ("prompt", "consent")],
+            login_hint_param: Some("login_hint"),
+            token_request: TokenRequestStyle::Form,
+        }
+    }
+
+    /// The installed-app secret, read from the installed agy (as refresh does).
+    fn client_secrets(&self) -> Vec<String> {
+        api::client_secrets()
+    }
+
+    fn complete_login(&self, response: &Value) -> PResult<CapturedAccount> {
+        let field = |f: &str| {
+            response
+                .get(f)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .ok_or_else(|| ProviderError::Other(format!("Google sign-in returned no {f}")))
+        };
+        let grant = TokenGrant {
+            access: field("access_token")?,
+            refresh: Some(field("refresh_token")?),
+            expires_in_secs: response["expires_in"].as_i64().unwrap_or(3599),
+        };
+        // Identity from Google, never from the browser window.
+        let email = api::fetch_email(&grant.access)?.ok_or_else(|| {
+            ProviderError::Other("Google sign-in did not say which account it was".into())
+        })?;
+        capture_blob(new_blob(&grant, &email)?)
+    }
+
+    fn account_page_url(&self) -> Option<&'static str> {
+        Some("https://myaccount.google.com/")
+    }
+}
+
+/// `agy`, or `agy --continue` (its most recent conversation).
+fn launch_command(mode: LaunchMode) -> std::process::Command {
+    let bin = api::agy_binary().unwrap_or_else(|| PathBuf::from("agy"));
+    let mut command = std::process::Command::new(bin);
+    if matches!(mode, LaunchMode::Continue) {
+        command.arg("--continue");
+    }
+    command
+}
+
+impl Launcher for AntigravityProvider {
+    fn launch_client(&self, mode: LaunchMode) -> PResult<std::process::ExitStatus> {
+        launch_command(mode).status().map_err(ProviderError::Io)
+    }
+}
+
+impl ContextSource for AntigravityProvider {
+    fn collect_context(
+        &self,
+        project: Option<&std::path::Path>,
+    ) -> Result<Vec<crate::context_ledger::LedgerItem>, crate::context_ledger::LedgerError> {
+        context::collect(project)
+    }
+
+    fn input_usd_per_million(&self) -> f64 {
+        2.0 // ballpark Gemini Pro-class input; not tied to one model
+    }
+
+    fn context_aliases(&self) -> &'static [&'static str] {
+        &["agy"]
     }
 }

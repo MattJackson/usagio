@@ -38,7 +38,7 @@ fn identity_and_capabilities_are_locked() {
     let caps = p.capabilities();
     assert!(caps.supports_usage);
     assert!(caps.supports_switching);
-    assert!(!caps.supports_launch);
+    assert!(caps.supports_launch);
     assert!(caps.supports_email_capture);
     assert_eq!(caps.secret_backend, SecretBackend::Keychain);
     assert_eq!(caps.capture_mode, CaptureMode::CredsOnDisk);
@@ -48,7 +48,9 @@ fn identity_and_capabilities_are_locked() {
     assert!(p.usage_source().is_some());
     assert!(p.plan_check().is_some());
     assert!(p.active_slot().is_some());
-    assert!(p.launcher().is_none());
+    assert!(p.launcher().is_some());
+    assert!(p.login_flow().is_some());
+    assert!(p.context_source().is_some());
     assert!(p.client_handoff().is_none());
 }
 
@@ -198,10 +200,13 @@ fn write_refuses_unusable_blobs() {
 
 #[test]
 fn user_agent_names_antigravity() {
-    // The backend answers UNSUPPORTED_CLIENT / 403 to any other product token.
+    // The backend answers UNSUPPORTED_CLIENT / 403 to any other product token,
+    // and leaves the Gemini group out of the quota summary without `cli/`.
     let ua = api::user_agent();
-    assert!(ua.starts_with("antigravity/"), "{ua}");
-    assert_eq!(ua.split(' ').count(), 2, "{ua}");
+    assert!(ua.starts_with("antigravity/cli/"), "{ua}");
+    assert!(ua.contains("(aidev_client; os_type="), "{ua}");
+    assert!(ua.ends_with("; auth_method=consumer)"), "{ua}");
+    assert!(!ua.contains("os_type=macos"), "Go spelling: {ua}");
     let body = api::load_code_assist_body();
     assert_eq!(body["metadata"]["ideType"], "ANTIGRAVITY");
     assert_eq!(body["metadata"]["pluginType"], "GEMINI");
@@ -404,6 +409,40 @@ fn gemini_group_is_primary_wherever_it_sits() {
 }
 
 #[test]
+fn summary_without_gemini_group_leaves_usage_unknown() {
+    // What the backend sent to a non-`cli/` User-Agent on an Ultra account
+    // (2026-12-09) while agy's Gemini group was 1-3% used: only the untouched
+    // third-party group. It must not stand in as session/weekly and read 0%.
+    let body = json!({"groups": [
+        {"displayName": "Claude and GPT models", "buckets": [
+            {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1},
+            {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1}
+        ]}
+    ]});
+    let (windows, reported) = api::parse_quota_summary(&body, false);
+    assert!(windows.is_empty(), "{windows:?}");
+    let scoped: Vec<&str> = reported
+        .scoped_limits
+        .iter()
+        .map(|w| w.id.as_str())
+        .collect();
+    assert_eq!(scoped, ["3p-weekly", "3p-5h"]);
+    let snap = UsageSnapshot {
+        windows,
+        fetched_at: Utc::now(),
+        plan: None,
+        reported,
+    };
+    let cu = crate::rows::cached_from_usage_snapshot(&snap);
+    assert_eq!(cu.session_pct, None);
+    assert_eq!(cu.weekly_pct, None);
+
+    // Free tier keeps only the primary group, so nothing at all.
+    let (windows, reported) = api::parse_quota_summary(&body, true);
+    assert!(windows.is_empty() && reported.scoped_limits.is_empty());
+}
+
+#[test]
 fn odd_buckets_degrade_gracefully() {
     let body = json!({"groups": [{"displayName": "Gemini Models", "buckets": [
         {"bucketId": "gemini-weekly", "window": "weekly", "remainingAmount": "40"},
@@ -480,4 +519,239 @@ fn client_secrets_are_found_in_binary_bytes() {
     assert_eq!(api::scan_client_secrets(bytes.as_bytes()), [a, packed, b]);
     assert!(api::scan_client_secrets(b"").is_empty());
     assert!(api::scan_client_secrets(prefix.as_bytes()).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Credits, browser login, launch, context
+// ---------------------------------------------------------------------------
+
+#[test]
+fn g1_credits_match_agy_credits() {
+    // Live Ultra shape (2026-12-09): agy `/credits` said 0; proto3 JSON drops
+    // a zero `creditAmount`. Zero is not worth a row.
+    let zero = json!({"paidTier": {"id": "g1-ultra-tier", "availableCredits": [
+        {"creditType": "GOOGLE_ONE_AI", "minimumCreditAmountForUsage": "50"}
+    ]}});
+    assert_eq!(api::parse_credits(&zero), None);
+    let some = json!({"paidTier": {"availableCredits": [
+        {"creditType": "OTHER", "creditAmount": "9"},
+        {"creditType": "GOOGLE_ONE_AI", "creditAmount": "1250"}
+    ]}});
+    let c = api::parse_credits(&some).unwrap();
+    let bal = c.balance.unwrap();
+    assert_eq!((bal.amount_minor, bal.exponent), (1250, 0));
+    assert_eq!(bal.unit, crate::providers::trait_def::Money::CREDITS);
+    // A balance only: spending credits past the quota is an agy setting.
+    assert!(!c.enabled && c.spendable().is_none());
+    assert_eq!(
+        api::parse_credits(&json!({"currentTier": {"id": "free-tier"}})),
+        None
+    );
+}
+
+#[test]
+fn a_new_login_blob_is_what_agy_would_store() {
+    let grant = TokenGrant {
+        access: "ya29.new".into(),
+        refresh: Some("1//new-rt".into()),
+        expires_in_secs: 3599,
+    };
+    let blob = new_blob(&grant, "user@example.com").unwrap();
+    let d = decode_blob(&blob).unwrap();
+    assert_eq!(d.wrapped, cfg!(target_os = "macos"));
+    assert_eq!(email_of(&d).as_deref(), Some("user@example.com"));
+    assert_eq!(d.json["auth_method"], "consumer");
+    assert_eq!(d.json["token"]["token_type"], "Bearer");
+    let g = AntigravityProvider.parse_stored_blob(&blob).unwrap();
+    assert_eq!(g.access, "ya29.new");
+    assert_eq!(g.refresh.as_deref(), Some("1//new-rt"));
+    assert!(g.expires_in_secs > 3500);
+    // ...and it is accepted as the active login.
+    let captured = capture_blob(blob).unwrap();
+    assert_eq!(captured.identity.email.as_deref(), Some("user@example.com"));
+}
+
+#[test]
+fn login_spec_is_googles_installed_app_flow() {
+    let s = AntigravityProvider.login_spec();
+    assert_eq!(s.client_id, api::CLIENT_ID);
+    assert_eq!(s.token_url, "https://oauth2.googleapis.com/token");
+    assert!(s.authorize_url.starts_with("https://accounts.google.com/"));
+    assert_eq!(s.redirect_host, "127.0.0.1");
+    assert_eq!(s.redirect_port, None);
+    assert!(s
+        .extra_authorize_params
+        .contains(&("access_type", "offline")));
+    assert!(s.extra_authorize_params.contains(&("prompt", "consent")));
+    assert!(s
+        .scopes
+        .contains(&"https://www.googleapis.com/auth/cloud-platform"));
+    assert_eq!(s.token_request, TokenRequestStyle::Form);
+}
+
+#[test]
+fn complete_login_needs_both_tokens() {
+    let err = AntigravityProvider
+        .complete_login(&json!({"access_token": "ya29.x", "expires_in": 3599}))
+        .unwrap_err();
+    assert!(format!("{err}").contains("refresh_token"), "{err}");
+}
+
+#[test]
+fn launch_runs_agy_and_continue_resumes() {
+    let fresh = launch_command(LaunchMode::Fresh);
+    assert!(fresh.get_program().to_string_lossy().ends_with("agy"));
+    assert_eq!(fresh.get_args().count(), 0);
+    let cont = launch_command(LaunchMode::Continue);
+    let args: Vec<_> = cont.get_args().collect();
+    assert_eq!(args, ["--continue"]);
+}
+
+mod context_tests {
+    use super::super::context::{self, rule_load, RuleLoad, RULE_MAX_BYTES};
+    use crate::context_ledger::ItemKind;
+    use serde_json::json;
+    use std::fs;
+    use std::path::Path;
+
+    fn write(p: &Path, text: &str) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn rule_triggers_load_as_documented() {
+        assert_eq!(
+            rule_load("---\ntrigger: always_on\n---\nbody"),
+            RuleLoad::Full
+        );
+        assert_eq!(
+            rule_load("---\ntrigger: model_decision\ndescription: \"Use for SQL\"\n---\nbody"),
+            RuleLoad::Description("Use for SQL".into())
+        );
+        assert_eq!(
+            rule_load("---\ntrigger: glob\nglobs: *.rs\n---\nx"),
+            RuleLoad::Nothing
+        );
+        assert_eq!(rule_load("---\ntrigger: manual\n---\nx"), RuleLoad::Nothing);
+        assert_eq!(rule_load("no frontmatter"), RuleLoad::Nothing);
+        assert_eq!(
+            rule_load("---\ntrigger: always_on\nunterminated"),
+            RuleLoad::Nothing
+        );
+    }
+
+    #[test]
+    fn mcp_skips_disabled_servers() {
+        let cfg = json!({"mcpServers": {
+            "on": {"command": "x"},
+            "off": {"command": "y", "disabled": true}
+        }});
+        let names: Vec<String> = context::mcp_servers(&cfg)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(names, ["on"]);
+    }
+
+    #[test]
+    fn discovery_follows_agy_docs() {
+        let home = tempfile::tempdir().unwrap();
+        let g = home.path().join(".gemini");
+        write(&g.join("GEMINI.md"), "global gemini");
+        write(&g.join("config/AGENTS.md"), "config agents");
+        write(
+            &g.join("config/rules/on.md"),
+            "---\ntrigger: always_on\n---\nalways",
+        );
+        write(
+            &g.join("config/rules/dec.md"),
+            "---\ntrigger: model_decision\ndescription: db work\n---\nlong body",
+        );
+        write(
+            &g.join("config/rules/man.md"),
+            "---\ntrigger: manual\n---\nnever",
+        );
+        write(
+            &g.join("config/skills/dup/SKILL.md"),
+            "---\nname: dup\ndescription: global\n---\n",
+        );
+        write(
+            &g.join("skills/dup/SKILL.md"),
+            "---\nname: dup\ndescription: cli wins\n---\n",
+        );
+        write(
+            &g.join("antigravity-cli/builtin/skills/auto/SKILL.md"),
+            "---\nname: auto\ndescription: builtin\n---\nbody",
+        );
+        write(&g.join("config/mcp_config.json"), ""); // agy's empty default
+
+        let repo = tempfile::tempdir().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let proj = repo.path().join("app");
+        write(&repo.path().join("AGENTS.md"), "root agents");
+        write(&proj.join("GEMINI.md"), "project gemini");
+        write(
+            &proj.join(".agents/rules/p.md"),
+            "---\ntrigger: always_on\n---\nproject rule",
+        );
+        write(
+            &proj.join("sub/AGENTS.md"),
+            "below the workspace: never loaded",
+        );
+        write(
+            &proj.join(".agents/agents/rev.md"),
+            "---\nname: rev\ndescription: reviewer\n---\n",
+        );
+
+        let items = context::collect_from(Some(home.path().to_path_buf()), Some(&proj)).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        for want in [
+            "Global GEMINI.md (~/.gemini)",
+            "Global AGENTS.md (~/.gemini/config)",
+            "Global rule: on",
+            "Global rule: dec (on demand)",
+            "Project GEMINI.md",
+            "Project rule: p",
+            "Personal skill: dup",
+            "Built-in skill: auto",
+            "Project agent: rev",
+        ] {
+            assert!(names.contains(&want), "missing {want}: {names:?}");
+        }
+        assert!(
+            names.iter().any(|n| n.starts_with("AGENTS.md (")),
+            "repo root: {names:?}"
+        );
+        assert!(
+            !names.contains(&"Global rule: man"),
+            "manual rule loaded: {names:?}"
+        );
+        assert!(
+            !names.contains(&"Global skill: dup"),
+            "dup counted twice: {names:?}"
+        );
+        assert!(
+            !items.iter().any(|i| i.path.ends_with("sub/AGENTS.md")),
+            "subfolder loaded: {names:?}"
+        );
+        let dec = items
+            .iter()
+            .find(|i| i.name == "Global rule: dec (on demand)")
+            .unwrap();
+        assert!(dec.content_bytes < "long body".len() + 200);
+        let kinds = |k: ItemKind| items.iter().filter(|i| i.kind == k).count();
+        assert_eq!(kinds(ItemKind::Skill), 2);
+        assert_eq!(kinds(ItemKind::SubagentDef), 1);
+        assert_eq!(kinds(ItemKind::McpTools), 0);
+    }
+
+    #[test]
+    fn a_rule_is_cut_at_agys_cap() {
+        let home = tempfile::tempdir().unwrap();
+        let big = "x".repeat(RULE_MAX_BYTES * 2);
+        write(&home.path().join(".gemini/GEMINI.md"), &big);
+        let items = context::collect_from(Some(home.path().to_path_buf()), None).unwrap();
+        assert_eq!(items[0].content_bytes, RULE_MAX_BYTES);
+    }
 }
