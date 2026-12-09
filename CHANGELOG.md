@@ -5,7 +5,13 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.2.2] - Unreleased
+## [1.2.3] - 2026-12-09
+
+### Fixed
+
+- `usagio context --provider antigravity` now counts exactly what agy puts in its system prompt, checked against a captured agy 1.5.27 request: skills in `~/.agents/skills/` are included (they were missed), each skill counts as agy's one-line `- name (path): description` entry, `disable-model-invocation` skills and agy's own built-in skills are left out, `always_on` rules count without their frontmatter, and `model_decision` rules count as agy's `- file://path: description` line.
+
+## [1.2.2] - 2026-12-09
 
 ### Added
 

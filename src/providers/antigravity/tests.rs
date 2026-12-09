@@ -621,9 +621,10 @@ mod context_tests {
 
     #[test]
     fn rule_triggers_load_as_documented() {
+        // always_on injects the body only (captured agy 1.5.27 prompt).
         assert_eq!(
-            rule_load("---\ntrigger: always_on\n---\nbody"),
-            RuleLoad::Full
+            rule_load("---\ntrigger: always_on\n---\nbody\n"),
+            RuleLoad::Full("body\n".into())
         );
         assert_eq!(
             rule_load("---\ntrigger: model_decision\ndescription: \"Use for SQL\"\n---\nbody"),
@@ -684,6 +685,18 @@ mod context_tests {
             &g.join("antigravity-cli/builtin/skills/auto/SKILL.md"),
             "---\nname: auto\ndescription: builtin\n---\nbody",
         );
+        write(
+            &home.path().join(".agents/skills/shared/SKILL.md"),
+            "---\nname: shared\ndescription: npx skills\n---\n",
+        );
+        write(
+            &home.path().join(".agents/skills/hidden/SKILL.md"),
+            "---\nname: hidden\ndescription: x\ndisable-model-invocation: true\n---\n",
+        );
+        write(
+            &home.path().join(".claude/skills/claude-only/SKILL.md"),
+            "---\nname: claude-only\ndescription: not read by agy\n---\n",
+        );
         write(&g.join("config/mcp_config.json"), ""); // agy's empty default
 
         let repo = tempfile::tempdir().unwrap();
@@ -714,7 +727,7 @@ mod context_tests {
             "Project GEMINI.md",
             "Project rule: p",
             "Personal skill: dup",
-            "Built-in skill: auto",
+            "Personal skill: shared",
             "Project agent: rev",
         ] {
             assert!(names.contains(&want), "missing {want}: {names:?}");
@@ -741,6 +754,23 @@ mod context_tests {
             .unwrap();
         assert!(dec.content_bytes < "long body".len() + 200);
         let kinds = |k: ItemKind| items.iter().filter(|i| i.kind == k).count();
+        for gone in [
+            "Built-in skill: auto",
+            "Personal skill: hidden",
+            "Personal skill: claude-only",
+        ] {
+            assert!(!names.contains(&gone), "{gone} listed: {names:?}");
+        }
+        let on = items.iter().find(|i| i.name == "Global rule: on").unwrap();
+        assert_eq!(
+            on.content_bytes,
+            "always".len(),
+            "frontmatter is not injected"
+        );
+        assert_eq!(
+            dec.content_bytes,
+            format!("- file://{}: db work\n", dec.path.display()).len()
+        );
         assert_eq!(kinds(ItemKind::Skill), 2);
         assert_eq!(kinds(ItemKind::SubagentDef), 1);
         assert_eq!(kinds(ItemKind::McpTools), 0);
@@ -754,4 +784,30 @@ mod context_tests {
         let items = context::collect_from(Some(home.path().to_path_buf()), None).unwrap();
         assert_eq!(items[0].content_bytes, RULE_MAX_BYTES);
     }
+}
+
+#[test]
+fn skill_lines_match_agys_prompt() {
+    use super::context::{frontmatter, skill_line};
+    let p = std::path::Path::new("/h/.agents/skills/x/SKILL.md");
+    // Captured: `- zz-test-skill (/…/SKILL.md): ZZ_SKILL_DESC`.
+    let (name, line) =
+        skill_line("---\nname: zz\ndescription: \"Does Z\"\n---\nbody", p, "x").unwrap();
+    assert_eq!(name, "zz");
+    assert_eq!(line, "- zz (/h/.agents/skills/x/SKILL.md): Does Z\n");
+    // The name comes from the frontmatter, else the folder (antigravity_guide
+    // is offered as `antigravity-guide`).
+    assert_eq!(skill_line("no frontmatter", p, "x").unwrap().0, "x");
+    assert!(skill_line(
+        "---\nname: n\ndisable-model-invocation: true\n---\n",
+        p,
+        "x"
+    )
+    .is_none());
+    // Folded descriptions join their lines.
+    let (pairs, body) =
+        frontmatter("---\nname: a\ndescription: >\n  one\n  two\nmeta:\n  k: v\n---\nB").unwrap();
+    assert_eq!(pairs[1], ("description".to_string(), "one two".to_string()));
+    assert_eq!(body, "B");
+    assert!(frontmatter("---\nunterminated").is_none());
 }
