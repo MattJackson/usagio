@@ -202,6 +202,47 @@ fn log_watched_fields(provider: &str, body: &serde_json::Value, paths: &[&str]) 
 #[cfg(test)]
 pub(crate) const CLAUDE_SLUG: &str = "claude";
 
+/// Owner rule: every account-switching provider has the same user-facing
+/// features as Claude and Codex. A gap fails here, not in a user's hands.
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+
+    #[test]
+    fn every_switching_provider_has_full_parity() {
+        let switching: Vec<_> = all()
+            .iter()
+            .filter(|p| p.capabilities().supports_switching)
+            .collect();
+        assert!(!switching.is_empty());
+        for p in switching {
+            let id = p.provider_id();
+            let caps = p.capabilities();
+            let gaps: Vec<&str> = [
+                ("usage", caps.supports_usage && p.usage_source().is_some()),
+                (
+                    "launch (start/continue)",
+                    caps.supports_launch && p.launcher().is_some(),
+                ),
+                ("remove", caps.supports_remove),
+                ("email capture", caps.supports_email_capture),
+                ("capture", p.login_capture().is_some()),
+                ("browser login/renew", p.login_flow().is_some()),
+                ("token refresh", p.token_lifecycle().is_some()),
+                ("switch", p.active_slot().is_some()),
+                ("credential sync", p.credential_sync().is_some()),
+                ("context audit", p.context_source().is_some()),
+                ("menu icon", p.icon_png16().is_some()),
+            ]
+            .into_iter()
+            .filter(|(_, ok)| !ok)
+            .map(|(name, _)| name)
+            .collect();
+            assert!(gaps.is_empty(), "{id} lacks parity: {gaps:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod watch_tests {
     use super::watched_values;

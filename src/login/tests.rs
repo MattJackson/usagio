@@ -184,36 +184,48 @@ fn token_server(
     status: u16,
     body: &'static str,
 ) -> (&'static str, std::thread::JoinHandle<String>) {
+    let (url, h) = token_server_seq(vec![(status, body)]);
+    (url, std::thread::spawn(move || h.join().unwrap().remove(0)))
+}
+
+/// A token endpoint answering each request with the next (status, body).
+fn token_server_seq(
+    replies: Vec<(u16, &'static str)>,
+) -> (&'static str, std::thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url: &'static str = Box::leak(
         format!("http://{}/v1/oauth/token", listener.local_addr().unwrap()).into_boxed_str(),
     );
     let handle = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(&stream);
-        let mut head = String::new();
-        let mut len = 0usize;
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                len = v.trim().parse().unwrap();
+        let mut seen = Vec::new();
+        for (status, body) in replies {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut head = String::new();
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                head.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
             }
-            head.push_str(&line);
-            if line == "\r\n" {
-                break;
-            }
-        }
-        let mut req_body = vec![0u8; len];
-        reader.read_exact(&mut req_body).unwrap();
-        let mut s = &stream;
-        write!(
+            let mut req_body = vec![0u8; len];
+            reader.read_exact(&mut req_body).unwrap();
+            let mut s = &stream;
+            write!(
             s,
             "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
-        head + &String::from_utf8(req_body).unwrap()
+            seen.push(head + &String::from_utf8(req_body).unwrap());
+        }
+        seen
     });
     (url, handle)
 }
@@ -236,6 +248,7 @@ fn exchange_posts_json_with_verifier_and_state() {
         "the-verifier",
         "S9",
         "http://localhost:7/callback",
+        &[],
     )
     .unwrap();
     assert_eq!(tok["access_token"], "at");
@@ -248,7 +261,7 @@ fn exchange_posts_json_with_verifier_and_state() {
     assert_eq!(body["grant_type"], "authorization_code");
     assert_eq!(body["code"], "the-code");
     assert_eq!(body["code_verifier"], "the-verifier");
-    assert_eq!(body["redirect_uri"], "http://localhost:7/callback");
+    assert_eq!(body["redirect_uri"], "http://localhost:7/callback", &[]);
     assert_eq!(body["client_id"], "client-123");
     assert_eq!(body["state"], "S9");
 }
@@ -257,7 +270,7 @@ fn exchange_posts_json_with_verifier_and_state() {
 fn exchange_can_post_a_form() {
     let (url, req) = token_server(200, r#"{"access_token":"at"}"#);
     let s = spec(url, TokenRequestStyle::Form);
-    exchange(&s, "c0de", "v", "S", "http://localhost:7/callback").unwrap();
+    exchange(&s, "c0de", "v", "S", "http://localhost:7/callback", &[]).unwrap();
     let req = req.join().unwrap();
     assert!(req
         .to_ascii_lowercase()
@@ -278,10 +291,61 @@ fn exchange_reports_a_rejected_code_without_its_body() {
     );
     let err = format!(
         "{:#}",
-        exchange(&s, "c", "v", "S", "http://localhost:7/callback").unwrap_err()
+        exchange(&s, "c", "v", "S", "http://localhost:7/callback", &[]).unwrap_err()
     );
     assert!(err.contains("400") && !err.contains("leak"), "{err}");
     req.join().unwrap();
+}
+
+#[test]
+fn exchange_tries_each_client_secret_until_one_is_not_invalid_client() {
+    // Google's installed-app clients need a client_secret; usagio reads
+    // candidates from the vendor binary and the wrong ones get invalid_client.
+    let (url, reqs) = token_server_seq(vec![
+        (401, r#"{"error":"invalid_client"}"#),
+        (200, r#"{"access_token":"at"}"#),
+    ]);
+    let s = spec(url, TokenRequestStyle::Form);
+    let secrets = ["GOCSPX-wrong".to_string(), "GOCSPX-right".to_string()];
+    let tok = exchange(&s, "c0de", "v", "S", "http://localhost:7/cb", &secrets).unwrap();
+    assert_eq!(tok["access_token"], "at");
+    let reqs = reqs.join().unwrap();
+    assert!(
+        reqs[0].contains("client_secret=GOCSPX-wrong"),
+        "{}",
+        reqs[0]
+    );
+    assert!(
+        reqs[1].contains("client_secret=GOCSPX-right"),
+        "{}",
+        reqs[1]
+    );
+    assert!(reqs[1].contains("code=c0de"), "the same code is reused");
+}
+
+#[test]
+fn exchange_stops_at_a_rejection_that_is_not_the_client() {
+    let (url, reqs) = token_server_seq(vec![(400, r#"{"error":"invalid_grant"}"#)]);
+    let s = spec(url, TokenRequestStyle::Form);
+    let secrets = ["a".to_string(), "b".to_string()];
+    let err = format!(
+        "{:#}",
+        exchange(&s, "c", "v", "S", "http://localhost:7/cb", &secrets).unwrap_err()
+    );
+    assert!(err.contains("400"), "{err}");
+    assert_eq!(
+        reqs.join().unwrap().len(),
+        1,
+        "no second secret after invalid_grant"
+    );
+}
+
+#[test]
+fn exchange_without_secrets_sends_none() {
+    let (url, req) = token_server(200, r#"{"access_token":"at"}"#);
+    let s = spec(url, TokenRequestStyle::Form);
+    exchange(&s, "c", "v", "S", "http://localhost:7/cb", &[]).unwrap();
+    assert!(!req.join().unwrap().contains("client_secret"));
 }
 
 #[test]

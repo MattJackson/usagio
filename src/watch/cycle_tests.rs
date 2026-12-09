@@ -403,3 +403,48 @@ fn provider_swap_cycle_v2_logs_one_decision_line_per_change() {
         assert_eq!(read_log().matches("action=stayed reason=ok").count(), 1);
     });
 }
+
+#[test]
+fn epoch_ended_only_on_a_real_reset() {
+    let now = 1_000_000;
+    let ahead = now + 7 * 86_400;
+    // Untouched Antigravity window: reset slides to `now + 7d`, usage stays 0.
+    assert!(!epoch_ended(
+        0.0,
+        Some(0.0),
+        Some(ahead),
+        Some(ahead + 240),
+        now
+    ));
+    // Reset jitter while the old reset is still ahead and usage hasn't fallen.
+    assert!(!epoch_ended(
+        40.0,
+        Some(41.0),
+        Some(ahead),
+        Some(ahead - 1),
+        now
+    ));
+    // Unchanged or unknown old reset: nothing ended.
+    assert!(!epoch_ended(40.0, Some(0.0), Some(ahead), Some(ahead), now));
+    assert!(!epoch_ended(40.0, Some(0.0), None, Some(ahead), now));
+    // The old reset has been reached: a real epoch end, even if usage
+    // is unchanged (it stayed at 0 all window) or the new reading is unknown.
+    assert!(epoch_ended(0.0, Some(0.0), Some(now - 5), Some(ahead), now));
+    assert!(epoch_ended(70.0, None, Some(now - 5), Some(ahead), now));
+    // Within the clock-skew minute of the old reset.
+    assert!(epoch_ended(
+        70.0,
+        Some(70.0),
+        Some(now + 30),
+        Some(ahead),
+        now
+    ));
+    // Early reset (e.g. a claimed reset grant): reset moved and usage fell.
+    assert!(epoch_ended(
+        80.0,
+        Some(0.0),
+        Some(ahead),
+        Some(ahead + 3_600),
+        now
+    ));
+}
