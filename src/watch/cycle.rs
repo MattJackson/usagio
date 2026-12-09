@@ -160,19 +160,44 @@ pub(crate) fn verify_swap_target_detailed(slug: &str, key: &str) -> std::result:
     }
 }
 
-/// Epoch-end stranding log (§6, B18): when a window's reported reset changes
-/// (it reset), log the last pre-reset pct — how much room expired unused.
+/// Whether a window's epoch ended between two readings: its reported reset
+/// changed AND either the old reset time has been reached or usage fell
+/// (an early reset). A reset that moves while the old one is still ahead and
+/// usage hasn't fallen is not an epoch end: an untouched Antigravity window
+/// reports `now + window` on every read, and Claude's reset can jitter.
+pub(crate) fn epoch_ended(
+    old_pct: f64,
+    new_pct: Option<f64>,
+    old_reset: Option<i64>,
+    new_reset: Option<i64>,
+    now: i64,
+) -> bool {
+    let Some(o) = old_reset else {
+        return false;
+    };
+    if Some(o) == new_reset {
+        return false;
+    }
+    // A minute of slack for clock skew against the provider.
+    now + 60 >= o || new_pct.is_some_and(|p| p < old_pct)
+}
+
+/// Epoch-end stranding log (§6, B18): when a window reset (`epoch_ended`),
+/// log the last pre-reset pct — how much room expired unused.
 pub(crate) fn log_epoch_ends(slug: &str, key: &str, old: &CachedUsage, new: &CachedUsage) {
-    for (name, old_pct, old_reset, new_reset) in [
+    let now = Utc::now().timestamp();
+    for (name, old_pct, new_pct, old_reset, new_reset) in [
         (
             "session",
             old.session_pct,
+            new.session_pct,
             old.session_reset.as_deref(),
             new.session_reset.as_deref(),
         ),
         (
             "weekly",
             old.weekly_pct,
+            new.weekly_pct,
             old.weekly_reset.as_deref(),
             new.weekly_reset.as_deref(),
         ),
@@ -181,7 +206,7 @@ pub(crate) fn log_epoch_ends(slug: &str, key: &str, old: &CachedUsage, new: &Cac
             continue;
         };
         let parse = |s: &str| DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp());
-        if parse(o).is_some() && parse(o) != parse(n) {
+        if epoch_ended(pct, new_pct, parse(o), parse(n), now) {
             // R2-m4: room left on an account held back by a `trigger_left`
             // latch is the capacity-ordering cost of the latch.
             let latched = State::load().ok().is_some_and(|st| {

@@ -976,6 +976,13 @@ pub(crate) trait LoginFlow: Send + Sync {
     /// vendor CLI would have written.
     fn complete_login(&self, token_response: &Value) -> PResult<CapturedAccount>;
 
+    /// Client secrets for the code exchange, tried in order until one is not
+    /// `invalid_client`. Empty (the default) for a public PKCE client that
+    /// sends none; Google's installed-app clients need theirs.
+    fn client_secrets(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The credential to store when a fresh login (`fresh`) renews an account
     /// already holding `stored`. Defaults to the fresh one; a provider whose
     /// vendor CLI keeps other fields in the same credential merges them over.

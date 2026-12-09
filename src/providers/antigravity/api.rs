@@ -6,10 +6,15 @@
 //!
 //! - Every call is `POST https://daily-cloudcode-pa.googleapis.com/v1internal:<rpc>`
 //!   with `Authorization: Bearer <access_token>`, `Content-Type:
-//!   application/json` and a `User-Agent` that starts `antigravity/<version>`.
-//!   The User-Agent is what the backend keys the client on: any other UA gets
-//!   `loadCodeAssist` answering `UNSUPPORTED_CLIENT` (no tier, no project) and
-//!   every quota RPC answering 403.
+//!   application/json` and agy's own `User-Agent`, `antigravity/cli/<version>
+//!   (aidev_client; os_type=<os>; arch=<arch>; auth_method=consumer)`. The
+//!   User-Agent is what the backend keys the client on: a UA without the
+//!   `antigravity/` product token gets `loadCodeAssist` answering
+//!   `UNSUPPORTED_CLIENT` (no tier, no project) and every quota RPC 403; one
+//!   with it but without the `cli/` segment (e.g. `antigravity/1.5.26
+//!   darwin/arm64`) is answered, but `retrieveUserQuotaSummary` then omits the
+//!   "Gemini Models" group, so agy's default models look unused (verified
+//!   2026-12-09 against agy 1.5.27's captured request).
 //! - `loadCodeAssist` body: `{"metadata":{"ideType":"ANTIGRAVITY","platform":
 //!   "<PLATFORM>","pluginType":"GEMINI"}}`. Returns `currentTier`, `paidTier`
 //!   (`id` "free-tier" on the free plan) and `cloudaicompanionProject`, the
@@ -33,16 +38,15 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use crate::providers::trait_def::{
-    ClearedLimit, PResult, PlanStatus, ProviderError, ReportedUsage, ResetGrant, UsageSnapshot,
-    UsageWindow, SESSION_LIMIT_KEY, WEEKLY_LIMIT_KEY,
+    ClearedLimit, Credits, Money, PResult, PlanStatus, ProviderError, ReportedUsage, ResetGrant,
+    UsageSnapshot, UsageWindow, SESSION_LIMIT_KEY, WEEKLY_LIMIT_KEY,
 };
 
 /// The Code Assist host agy talks to (its logs show every call going here).
 const API_BASE: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
 
-/// agy version we present as. The backend only checks the `antigravity/`
-/// product token today; keep the version a real agy release.
-const AGY_VERSION: &str = "1.5.26";
+/// agy version we present as. Keep it a real agy release.
+const AGY_VERSION: &str = "1.5.27";
 
 /// Google's token endpoint, used for refresh grants.
 pub(super) const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -66,9 +70,16 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 fn http_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
+        // No pooled connections: Google's front end drops idle keep-alive
+        // connections without a close ureq sees, so a POST on a reused one
+        // (a token refresh ~50 min after the last) died with "Connection
+        // reset by peer", and ureq never retries a POST. Polls are minutes
+        // apart, so a fresh connection per call costs nothing that matters.
         ureq::AgentBuilder::new()
             .timeout_read(HTTP_TIMEOUT)
             .timeout_write(HTTP_TIMEOUT)
+            .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
             .build()
     })
 }
@@ -87,9 +98,14 @@ fn go_os_arch() -> (&'static str, &'static str) {
     (os, arch)
 }
 
+/// agy's own User-Agent (minus its build `cl=` number). The `cli/` segment
+/// matters: without it `retrieveUserQuotaSummary` leaves out the Gemini group.
 pub(super) fn user_agent() -> String {
     let (os, arch) = go_os_arch();
-    format!("antigravity/{AGY_VERSION} {os}/{arch}")
+    format!(
+        "antigravity/cli/{AGY_VERSION} (aidev_client; os_type={os}; arch={arch}; \
+         auth_method=consumer)"
+    )
 }
 
 /// `ClientMetadata.Platform` enum value for this host.
@@ -303,6 +319,28 @@ fn scan_file(path: &std::path::Path) -> std::io::Result<Vec<String>> {
 /// once per process; agy updates are picked up on the next launch).
 static WORKING_SECRET: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// The installed `agy` binary, if any (first of `agy_binary_paths`).
+pub(super) fn agy_binary() -> Option<std::path::PathBuf> {
+    agy_binary_paths().into_iter().find(|p| p.is_file())
+}
+
+/// Client secrets to try, the one that last worked first (login exchange
+/// and refresh share them).
+pub(super) fn client_secrets() -> Vec<String> {
+    let mut out: Vec<String> = WORKING_SECRET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .into_iter()
+        .collect();
+    for c in client_secret_candidates() {
+        if !out.contains(c) {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
 fn client_secret_candidates() -> &'static [String] {
     static CANDIDATES: OnceLock<Vec<String>> = OnceLock::new();
     CANDIDATES.get_or_init(|| {
@@ -365,17 +403,7 @@ pub(super) fn refresh(refresh_token: &str) -> PResult<Refreshed> {
         return Err(ProviderError::Auth);
     }
     // The secret that worked last time first, then the rest from agy.
-    let mut candidates: Vec<String> = WORKING_SECRET
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .into_iter()
-        .collect();
-    for c in client_secret_candidates() {
-        if !candidates.contains(c) {
-            candidates.push(c.clone());
-        }
-    }
+    let candidates = client_secrets();
     for secret in &candidates {
         match refresh_with(refresh_token, secret) {
             Attempt::WrongSecret => continue,
@@ -430,6 +458,34 @@ pub(super) fn is_free_tier(load: &Value) -> bool {
 /// The plan from `loadCodeAssist`. Free accounts still get a weekly Gemini
 /// allowance, so every tier is `active`; only an account `loadCodeAssist`
 /// reports no tier for at all (ineligible) is not.
+/// The account's Google AI (G1) credit balance, as agy's `/credits` shows it:
+/// `paidTier.availableCredits[]` entry of type `GOOGLE_ONE_AI`, whose
+/// `creditAmount` proto3 JSON leaves out when it is 0. Reported as a balance
+/// only: whether agy spends credits past the quota is an agy setting, so
+/// credits are never treated as switched on. `None` for a zero balance
+/// (Claude and Codex hide an all-zero report too).
+pub(super) fn parse_credits(load: &Value) -> Option<Credits> {
+    let entry = load["paidTier"]["availableCredits"]
+        .as_array()?
+        .iter()
+        .find(|c| c["creditType"].as_str() == Some("GOOGLE_ONE_AI"))?;
+    let amount = match &entry["creditAmount"] {
+        Value::Null => 0,
+        v => v
+            .as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))?,
+    };
+    let credits = Credits {
+        balance: Some(Money {
+            amount_minor: amount,
+            exponent: 0,
+            unit: Money::CREDITS.to_string(),
+        }),
+        ..Credits::default()
+    };
+    credits.is_meaningful().then_some(credits)
+}
+
 pub(super) fn parse_plan(load: &Value) -> Option<PlanStatus> {
     let Some(id) = tier_id(load) else {
         // An ineligible account: no tier, a reason code instead.
@@ -517,11 +573,12 @@ fn parse_bucket(b: &Value) -> Option<Bucket> {
 }
 
 /// The index of the group that drives the fixed session/weekly windows: the
-/// Gemini group (agy's default models), else the first group.
+/// Gemini group (agy's default models). There is no fallback: every plan agy
+/// serves has a Gemini group, so a summary without one means the backend did
+/// not recognise the client, and promoting another group (an untouched
+/// "Claude and GPT models" reads 0%) would pass that off as unused quota.
+/// With no primary group the fixed windows stay unknown.
 fn primary_group(groups: &[Value]) -> Option<usize> {
-    if groups.is_empty() {
-        return None;
-    }
     let is_gemini = |g: &Value| {
         g["displayName"]
             .as_str()
@@ -534,7 +591,7 @@ fn primary_group(groups: &[Value]) -> Option<usize> {
                 })
             })
     };
-    Some(groups.iter().position(is_gemini).unwrap_or(0))
+    groups.iter().position(is_gemini)
 }
 
 /// The quota summary as usagio windows.
@@ -687,7 +744,22 @@ pub(super) fn fetch_usage(access_token: &str) -> PResult<UsageSnapshot> {
     })?;
     let body = retrieve_quota_summary(access_token, &project)?;
     crate::providers::log_watched_fields("antigravity", &body, WATCHED_FIELDS);
-    let (windows, reported) = parse_quota_summary(&body, is_free_tier(&load));
+    let (windows, mut reported) = parse_quota_summary(&body, is_free_tier(&load));
+    reported.credits = parse_credits(&load);
+    if windows.is_empty() {
+        let groups: Vec<&str> = body["groups"]
+            .as_array()
+            .map(|gs| {
+                gs.iter()
+                    .filter_map(|g| g["displayName"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::logging::log(&format!(
+            "antigravity quota summary has no Gemini group (groups: {groups:?}); \
+             session/weekly left unknown"
+        ));
+    }
     Ok(UsageSnapshot {
         windows,
         fetched_at: Utc::now(),
