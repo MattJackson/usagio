@@ -5,6 +5,12 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.4] - 2026-12-10
+
+### Fixed
+
+- Antigravity sign-in from the menu ("Sign in to a new account…", "Renew login…") failed with Google's "This browser isn't supported anymore" page: Google refuses sign-in inside an embedded web view, which usagio's sign-in window is. Antigravity sign-in and "Open account…" now open in the default browser; the account being renewed is still pre-selected.
+
 ## [1.2.3] - 2026-12-09
 
 ### Fixed
