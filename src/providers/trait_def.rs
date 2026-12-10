@@ -996,6 +996,14 @@ pub(crate) trait LoginFlow: Send + Sync {
     fn account_page_url(&self) -> Option<&'static str> {
         None
     }
+
+    /// Whether the vendor lets this login run in usagio's embedded sign-in
+    /// window. `false` sends it (and "Open account…") to the default browser:
+    /// Google refuses sign-in inside embedded web views ("browser not
+    /// supported", `disallowed_useragent`).
+    fn embedded_window_allowed(&self) -> bool {
+        true
+    }
 }
 
 /// The stored credential blob's token lifecycle.

@@ -589,6 +589,13 @@ fn login_spec_is_googles_installed_app_flow() {
     assert_eq!(s.token_request, TokenRequestStyle::Form);
 }
 
+/// Google rejects sign-in in embedded web views ("browser not supported"),
+/// so Antigravity's login must go to the default browser.
+#[test]
+fn login_refuses_the_embedded_window() {
+    assert!(!AntigravityProvider.embedded_window_allowed());
+}
+
 #[test]
 fn complete_login_needs_both_tokens() {
     let err = AntigravityProvider
