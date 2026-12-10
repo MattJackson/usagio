@@ -550,6 +550,12 @@ impl LoginFlow for AntigravityProvider {
     fn account_page_url(&self) -> Option<&'static str> {
         Some("https://myaccount.google.com/")
     }
+
+    /// Google blocks sign-in in embedded web views; `login_hint` still picks
+    /// the account in the browser's account chooser.
+    fn embedded_window_allowed(&self) -> bool {
+        false
+    }
 }
 
 /// `agy`, or `agy --continue` (its most recent conversation).
