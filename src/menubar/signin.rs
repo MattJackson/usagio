@@ -87,7 +87,7 @@ pub(super) fn handle_open_account(slug: &str, key: &str) {
         .map(|st| renew_login_store(&st, slug, key))
         .unwrap_or_else(|| email.to_string());
     let platform = crate::platform();
-    if platform.sign_in_window_available() {
+    if embedded_window_for(slug) {
         // Never finishes: the window lives until the user closes it.
         let progress = std::sync::Arc::new(crate::login::Progress::default());
         let title = format!("{email} — {} account", provider.display_name());
@@ -145,8 +145,17 @@ fn begin_sign_in(slug: &str) {
     }
 }
 
+/// Whether `slug`'s login may use the embedded sign-in window here: the
+/// platform can show one and the vendor allows sign-in inside it.
+fn embedded_window_for(slug: &str) -> bool {
+    crate::platform().sign_in_window_available()
+        && providers::get(slug)
+            .and_then(|p| p.login_flow())
+            .is_none_or(|f| f.embedded_window_allowed())
+}
+
 /// Show a started login in the sign-in window, or the default browser where
-/// no window can be shown here. UI thread only.
+/// no window can be shown here (or the vendor refuses one). UI thread only.
 /// `prefill`: the email to fill into the sign-in page (the account being renewed).
 fn show_sign_in(
     title: &str,
@@ -160,7 +169,7 @@ fn show_sign_in(
         slug,
         crate::login::store_id(slug, store),
         started,
-        platform.sign_in_window_available().then_some(|| {
+        embedded_window_for(slug).then_some(|| {
             platform.open_sign_in_window(
                 title,
                 &started.url,
