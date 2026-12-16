@@ -2318,3 +2318,33 @@ fn a_recently_left_account_that_resets_sooner_is_read_not_passed_over() {
     );
     assert!(!assessed(&s, "soon").ready_basis);
 }
+
+/// Antigravity reports exact fractions: its 99.38% still serves requests.
+/// With the provider's 99.9 threshold that account isn't blocked, so Prepare
+/// must not park it on an account that is really at 100% (the 1.2.5 flap:
+/// merseywaydev 99.38% -> mattjackson86 100% every cooldown).
+#[test]
+fn exact_fraction_provider_keeps_an_account_with_room_left() {
+    let now = at(12, 0, 0);
+    let accounts = || {
+        vec![
+            acct("act", 23.0, 99.38, now).wreset(Some(now + Duration::days(5))),
+            acct("soon", 0.0, 100.0, now).wreset(Some(now + Duration::hours(13))),
+        ]
+    };
+    // Whole-percent default: 99.38 counts as blocked and Prepare moves.
+    let d = decide(&snap(now, "act", accounts()));
+    assert_eq!(switched(&d), Some(("soon", Kind::Prepare)), "{d:?}");
+    // Exact-fraction provider: it has room, so it stays.
+    let mut s = snap(now, "act", accounts());
+    s.policy.blocked = 99.9;
+    let d = decide(&s);
+    assert_eq!(switched(&d), None, "{d:?}");
+    assert!(!assessed(&s, "act").windows.iter().any(|w| w.blocked));
+    // At the limit it is blocked again.
+    let mut s = snap(now, "act", accounts());
+    s.policy.blocked = 99.9;
+    s.accounts[0].weekly.as_mut().unwrap().pct = 99.95;
+    let d = decide(&s);
+    assert_eq!(switched(&d), Some(("soon", Kind::Prepare)), "{d:?}");
+}

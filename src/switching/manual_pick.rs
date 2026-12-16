@@ -24,12 +24,24 @@ pub(crate) fn pick_tier(state: &State, slug: &str, key: &str) -> autoswap::Tier 
         .iter()
         .find(|r| r.email.eq_ignore_ascii_case(key))
         .filter(|r| r.has_data())
-        .map(|r| tier_for_pct(r.max_pct(), trigger))
+        .map(|r| {
+            tier_for(
+                r.max_pct(),
+                trigger,
+                autoswap::policy::blocked_pct_for(slug),
+            )
+        })
         .unwrap_or(autoswap::Tier::Ready)
 }
 
+#[cfg(test)]
 pub(crate) fn tier_for_pct(pct: f64, trigger: f64) -> autoswap::Tier {
-    if pct >= autoswap::policy::BLOCKED_PCT {
+    tier_for(pct, trigger, autoswap::policy::BLOCKED_PCT)
+}
+
+/// The tier for `pct` against `trigger` and the provider's blocked percent.
+pub(crate) fn tier_for(pct: f64, trigger: f64, blocked: f64) -> autoswap::Tier {
+    if pct >= blocked {
         autoswap::Tier::Blocked
     } else if pct >= trigger {
         autoswap::Tier::Draining
@@ -68,7 +80,11 @@ fn settle_manual_pick(state: &mut State, slug: &str, rows: &[Row], trigger: f64)
     }
     let hold = row.max_pct() >= trigger;
     state.set_manual_hold(slug, hold.then_some(key.as_str()));
-    let tier = tier_for_pct(row.max_pct(), trigger);
+    let tier = tier_for(
+        row.max_pct(),
+        trigger,
+        autoswap::policy::blocked_pct_for(slug),
+    );
     state.set_manual_pick_tier(slug, Some(tier.as_str()));
     logging::log(&format!(
         "event=manual_pick_settled provider={slug} account={key} pct={:.0} hold={hold} tier={}",

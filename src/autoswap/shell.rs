@@ -469,6 +469,7 @@ pub(crate) fn build_snapshot(
     let mut policy = Policy::new(trigger, ceiling);
     policy.use_credits = state.use_credits_when_exhausted;
     policy.env_override = env_override;
+    policy.blocked = super::policy::blocked_pct_for(slug);
     Snapshot {
         now,
         provider: slug.to_string(),
