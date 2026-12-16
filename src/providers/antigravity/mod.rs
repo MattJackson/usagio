@@ -235,7 +235,8 @@ fn slot_read() -> PResult<Option<String>> {
     if !slot_supported() {
         return Ok(None);
     }
-    let secrets = crate::platform::current().secrets();
+    let platform = crate::platform::current();
+    let secrets = platform.secrets();
     let get = |account: &str| {
         secrets
             .get(KEYRING_SERVICE, account)
@@ -263,7 +264,8 @@ fn slot_write(blob: &str) -> PResult<()> {
     if !slot_supported() {
         return Err(ProviderError::Unsupported);
     }
-    let secrets = crate::platform::current().secrets();
+    let platform = crate::platform::current();
+    let secrets = platform.secrets();
     let set = |account: &str, value: &str| {
         secrets
             .set(KEYRING_SERVICE, account, value.trim())
