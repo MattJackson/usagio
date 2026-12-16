@@ -39,7 +39,7 @@ pub(crate) fn tier_for_pct(pct: f64, trigger: f64) -> autoswap::Tier {
     tier_for(pct, trigger, autoswap::policy::BLOCKED_PCT)
 }
 
-/// [`tier_for_pct`] with the provider's own blocked percent.
+/// The tier for `pct` against `trigger` and the provider's blocked percent.
 pub(crate) fn tier_for(pct: f64, trigger: f64, blocked: f64) -> autoswap::Tier {
     if pct >= blocked {
         autoswap::Tier::Blocked
