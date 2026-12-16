@@ -1513,9 +1513,36 @@ fn s13_skipped_integer_values_98_to_100() {
         let mut sc = Scenario::new(start, start + Duration::minutes(30), "dev8", accts);
         sc.workload = vec![(start, 1.0, rate)];
         let tr = run(sc);
+        let path: Vec<String> = tr
+            .switches
+            .iter()
+            .map(|s| {
+                format!(
+                    "{} {}→{} {:?} from_true={:?} target_hard={:.2} target_cur={:?}",
+                    s.t.format("%H:%M:%S"),
+                    s.from,
+                    s.to,
+                    s.kind,
+                    s.from_true,
+                    s.target.hard_runway,
+                    s.target
+                        .windows
+                        .iter()
+                        .map(|w| (w.lb, w.est))
+                        .collect::<Vec<_>>()
+                )
+            })
+            .collect();
+        let last: Vec<String> = tr
+            .decisions
+            .iter()
+            .rev()
+            .take(3)
+            .map(|(t, d)| format!("{} {:?} {:?}", t.format("%H:%M:%S"), d.reason, d.action))
+            .collect();
         assert!(
             tr.blocked_minutes() <= 3.0,
-            "blocked {}",
+            "rate {rate}: blocked {}\n{path:#?}\n{last:#?}",
             tr.blocked_minutes()
         );
         for s in tr.switches.iter().filter(|s| s.kind == Kind::Serve) {
