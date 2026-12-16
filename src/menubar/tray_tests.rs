@@ -76,7 +76,7 @@ fn tray_countdown_uses_earliest_usable_account_then_waits_for_refresh() {
     snap.sections[0].accounts[0].active = false;
     snap.sections[0].accounts[1].active = true;
     with_now(now + chrono::Duration::hours(2), || {
-        assert_eq!(title_for(&snap), "0%")
+        assert_eq!(title_for(&snap), "0%w")
     });
 }
 

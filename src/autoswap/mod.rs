@@ -457,13 +457,11 @@ impl<'a> Decider<'a> {
                 return Out::Switch(t.key.clone(), kind);
             }
             let mut pending = self.reset_pending_unread();
-            // Accounts a read could make servable (a pre-leave reading); never
-            // ones without the room to land on.
+            // Accounts a read could make servable (a stale or pre-leave
+            // reading); not one whose fresh reading already shows too little
+            // room to land on.
             for c in self.sorted(|c| {
-                availability::worth_landing(c.blocked, c.hard_runway)
-                    && !c.servable
-                    && !c.any_pending
-                    && !c.attempted
+                !c.blocked && !c.servable && !c.verified && !c.any_pending && !c.attempted
             }) {
                 pending.push(c.key.clone());
             }

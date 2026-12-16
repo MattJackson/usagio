@@ -375,6 +375,7 @@ be a Trigger or Rebalance target. Its room is logged as `latched_pts` in the str
 |---|---|---|
 | `UsageModel::WHOLE_PERCENT` / `EXACT` | `L` = 100 / 99.99 (1.2.9) | the used-up percent `L` and whole-percent flag per provider (`Provider::usage_model`, §14); replaces `BLOCKED_PCT` |
 | `NO_CAP_PCT`, `SWAP_LATENCY_S`, `STEP_TOP_GAP`, `STEP_LOOKBACK_MIN`, `PICK_HOLD_PTS` | 100, 5, 0.001, 360, 1 | 1.2.9 runway rule (§13). `DRAIN_EXIT_PCT` and `TRIGGER_PCT` are deleted |
+| `MIN_SERVE_LANDING_MIN` | 1 | minutes of hard runway a Serve target needs (`worth_landing`, §14); also the tray's "Switch" |
 | `MIN_LANDING_MIN` | 15 | Ready entry (owner Q2) |
 | `MIN_DRAIN_LANDING_MIN`, `DRAIN_GAIN_MIN` | 5, 5 | the real-gain rule. It supersedes 0.8.8's 5-point gain: 1 weekly point at the default rate is 4 min, which is under the gain |
 | `REAL_MAX_AGE_S`, `EST_MAX_AGE_S` | 180, 600 | evidence classes |
@@ -999,7 +1000,7 @@ number of its own.
    - `UsageModel::of(slug)` looks it up; tests use the `WHOLE_PERCENT` / `EXACT` constants.
 2. **Account availability** — the engine's assessment (`assess`, §3.3 and §13) of one account: the true-now
    estimate, runway at its rate, "leave now" (active) and **"worth switching to"**:
-   `worth_landing = !used_up && runway to L at the floored rate ≥ MIN_DRAIN_LANDING_MIN`. The engine's Serve
+   `worth_landing = !used_up && runway to L at the floored rate ≥ MIN_SERVE_LANDING_MIN` (1 min). The engine's Serve
    targets (`servable`) require it, and `availability::worth_switching_to(&AccountIn, model, now)` exposes the
    same assessment to the menu. Ready targets keep the stricter `MIN_LANDING_MIN`.
 

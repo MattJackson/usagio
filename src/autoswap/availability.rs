@@ -60,10 +60,11 @@ impl UsageModel {
 }
 
 /// Enough room to be worth landing on at all: not used up, and at least
-/// `MIN_DRAIN_LANDING_MIN` of runway to `L` at the floored rate. Serve targets
-/// need it (an account at 99.97% would be refused within seconds).
+/// `MIN_SERVE_LANDING_MIN` of runway to `L` at the floored rate. Serve
+/// targets need it (an account at 99.97% would be refused within seconds);
+/// Drain and Ready targets need more.
 pub(crate) fn worth_landing(used_up: bool, hard_runway: f64) -> bool {
-    !used_up && hard_runway >= super::policy::MIN_DRAIN_LANDING_MIN
+    !used_up && hard_runway >= super::policy::MIN_SERVE_LANDING_MIN
 }
 
 /// Whether account `a` (as last read) is worth switching to: the engine's own

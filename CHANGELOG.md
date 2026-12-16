@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- With the active Antigravity account used up and another at 99.97% (0.03% left), the menu-bar title said "Switch" forever while auto-swap rightly never switched there. The title now says "Switch" only for an account auto-swap would switch to (one with at least 5 minutes of room at its pace); otherwise it counts down to when one is usable again. Auto-swap no longer serves onto such an account either.
+- With the active Antigravity account used up and another at 99.97% (0.03% left), the menu-bar title said "Switch" forever while auto-swap rightly never switched there. The title now says "Switch" only for an account auto-swap would switch to (one with at least a minute of room at its pace); otherwise it counts down to when one is usable again. Auto-swap no longer serves onto such an account either.
 
 ### Known limits
 
