@@ -408,10 +408,11 @@ mod tests {
     }
 
     #[test]
-    fn boundary_99_locked_is_skippable_98_9_is_not() {
-        let at = usage(Some(99.0), Some(2000), None, None);
+    fn boundary_100_locked_is_skippable_99_9_is_not() {
+        // Whole percents: 99 still has room; 100 is used up.
+        let at = usage(Some(100.0), Some(2000), None, None);
         assert!(is_locked_until_reset(&at, t(1000)));
-        let below = usage(Some(98.9), Some(2000), None, None);
+        let below = usage(Some(99.9), Some(2000), None, None);
         assert!(!is_locked_until_reset(&below, t(1000)));
     }
 
@@ -502,8 +503,8 @@ mod tests {
     }
 
     #[test]
-    fn boundary_exactly_99_is_locked() {
-        let u = usage(Some(99.0), Some(2000), None, None);
+    fn boundary_exactly_100_is_locked() {
+        let u = usage(Some(100.0), Some(2000), None, None);
         assert_eq!(
             compute_display(&u, t(1000)),
             DisplayState::Locked {

@@ -882,9 +882,9 @@ fn recovery_offers_a_healthy_alternative_and_skips_unusable_ones() {
 #[test]
 fn recovery_does_not_offer_an_account_sitting_exactly_at_the_lock_threshold() {
     let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
-    // 99.5% with a reset that already passed and a fresh reading after it:
+    // 100% with a reset that already passed and a fresh reading after it:
     // not stale, not locked, but still effectively exhausted.
-    let mut edge = acct("edge@x.com", Some(99.5), Some(0.0), false);
+    let mut edge = acct("edge@x.com", Some(100.0), Some(0.0), false);
     edge.session_reset_at = Some(now - chrono::Duration::minutes(10));
     edge.fetched_at = Some(now);
     let (title, _) = recovery_with(now, edge).expect("recovery info");
