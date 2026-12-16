@@ -928,6 +928,7 @@ fn menu_signature_changes_when_a_window_reset_changes() {
         label: "Opus 7d".into(),
         pct: Some(30.0),
         reset: "3h".into(),
+        blocked: crate::autoswap::policy::BLOCKED_PCT,
     });
     let base = one_section_snap(a);
     let sig1 = menu_signature(&base);
@@ -968,6 +969,7 @@ fn window_status_row_locks_at_the_countdown_threshold() {
         label: "7d".into(),
         pct: Some(99.7),
         reset: "3d".into(),
+        blocked: crate::autoswap::policy::BLOCKED_PCT,
     };
     let (text, locked) = window_status_row_at(&w, false).unwrap();
     assert!(locked, "99.7% is locked per countdown threshold: {text}");
@@ -1309,6 +1311,7 @@ fn stat_display_label_names_claude_windows_and_falls_back_to_the_short_label() {
         label: "short".into(),
         pct: None,
         reset: String::new(),
+        blocked: crate::autoswap::policy::BLOCKED_PCT,
     };
     assert_eq!(stat_display_label(&w("session")), "Session");
     assert_eq!(stat_display_label(&w("weekly")), "Weekly");
@@ -1402,6 +1405,7 @@ fn submenu_info_rows_edge_cases_for_missing_data() {
         label: "Opus".into(),
         pct: Some(100.0),
         reset: "1d".into(),
+        blocked: crate::autoswap::policy::BLOCKED_PCT,
     });
     assert_eq!(
         submenu_info_items(&sec, &a),
@@ -1524,6 +1528,7 @@ fn recovery_ignores_a_maxed_opus_only_window() {
             label: "Opus 7d".into(),
             pct: Some(100.0),
             reset: "2d".into(),
+            blocked: crate::autoswap::policy::BLOCKED_PCT,
         });
         a
     };
@@ -1700,6 +1705,7 @@ fn stale_after_reset_window_is_not_shown_as_locked() {
         label: "7d".into(),
         pct: Some(100.0),
         reset: "<1m".into(),
+        blocked: crate::autoswap::policy::BLOCKED_PCT,
     };
     let (text, locked) = window_status_row_at(&w, true).unwrap();
     assert!(!locked && !text.contains("locked"), "{text}");
@@ -1736,4 +1742,15 @@ fn a_weekly_lock_whose_reset_passed_is_not_shown_locked_in_the_submenu() {
     );
     // The stale weekly does not lead: the session row keeps its place.
     assert!(items[0].0.starts_with("Session"), "{items:?}");
+}
+
+/// An exact-fraction reading just under 100 keeps one decimal, rounded down:
+/// 99.71% must not read "100%" (it still has room); whole readings stay whole.
+#[test]
+fn near_limit_fraction_never_reads_as_100() {
+    assert_eq!(pct(Some(99.71)), "99.7%");
+    assert_eq!(pct(Some(99.97)), "99.9%");
+    assert_eq!(pct(Some(99.0)), "99%");
+    assert_eq!(pct(Some(100.0)), "100%");
+    assert_eq!(pct(Some(42.4)), "42%");
 }

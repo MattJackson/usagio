@@ -150,7 +150,10 @@ pub(crate) fn refresh_provider_usage_caches_with(
                     && !is_active
                     && !recheck_subscription
                     && !stale
-                    && countdown::is_locked_until_reset(&cached_to_account_usage(cu), Utc::now())
+                    && countdown::is_locked_until_reset(
+                        &cached_to_account_usage(cu, slug),
+                        Utc::now(),
+                    )
                 {
                     continue;
                 }
