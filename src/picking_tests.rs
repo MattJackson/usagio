@@ -67,20 +67,34 @@ fn menu_order_sinks_active_locked_account() {
 }
 
 #[test]
-fn menu_order_sinks_lapsed_subscriptions_last_alphabetically() {
+fn menu_order_sinks_lapsed_subscriptions_last_by_running_week() {
     let now = Utc::now();
     // Lapsed rows carry stale, "attractive" caches (0% / soonest reset) —
-    // they must still sink below every live account, even the active one,
-    // and order among themselves by email only.
+    // they must still sink below every live account, even the active one.
+    // Among themselves, a still-running last week orders by its reset; those
+    // whose week is over (shown as "Free") follow, by email.
     let mut zed = row_full("zed@e.com", 0.0, 0.0, now + Duration::hours(1));
     zed.no_subscription = true;
     let mut abe = row_full("abe@e.com", 0.0, 100.0, now + Duration::days(6));
     abe.no_subscription = true;
+    let mut ann = row_full("ann@e.com", 0.0, 0.0, now - Duration::hours(1));
+    ann.no_subscription = true;
+    let mut amy = row_full("amy@e.com", 0.0, 0.0, now - Duration::hours(2));
+    amy.no_subscription = true;
     let live = row_full("live@e.com", 100.0, 100.0, now + Duration::days(5));
-    let mut rows = [zed, live, abe];
+    let mut rows = [ann, zed, live, abe, amy];
     rows.sort_by(|a, b| menu_order(a, b, Some("zed@e.com"), now));
     let order: Vec<&str> = rows.iter().map(|r| r.email.as_str()).collect();
-    assert_eq!(order, ["live@e.com", "abe@e.com", "zed@e.com"]);
+    assert_eq!(
+        order,
+        [
+            "live@e.com",
+            "zed@e.com",
+            "abe@e.com",
+            "amy@e.com",
+            "ann@e.com"
+        ]
+    );
 }
 
 #[test]
