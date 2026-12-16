@@ -10,7 +10,6 @@ use crate::poll::providers::refresh_provider_usage_caches_with;
 use crate::providers;
 use crate::rows::{provider_rows, Row};
 use crate::store::State;
-use crate::watch::cadence::TRIGGER_PCT;
 
 // ---------------------------------------------------------------------------
 // list (default) — dashboard
@@ -21,7 +20,7 @@ pub(crate) fn cmd_list(args: &[String]) -> Result<()> {
     providers::init();
     // By default read the cache (no network); --refresh does exactly one fetch.
     if refresh {
-        let trigger = State::load().ok().map_or(TRIGGER_PCT, |s| s.trigger());
+        let trigger = crate::autoswap::policy::NO_CAP_PCT;
         refresh_provider_usage_caches_with(true, trigger, &std::collections::HashSet::new());
         crate::poll::identity::refresh_identities(usize::MAX, true);
     }

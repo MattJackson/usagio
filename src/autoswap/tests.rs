@@ -101,7 +101,12 @@ fn snap(now: DateTime<Utc>, active: &str, accounts: Vec<AccountIn>) -> Snapshot 
         accounts,
         manual: None,
         memory: SwapMemory::default(),
-        policy: Policy::new(95.0, 95.0),
+        // The arm tables read percents as exact: whole-percent stepping has
+        // its own tests (and the simulator reads whole percents).
+        policy: Policy {
+            whole_percent: false,
+            ..Policy::new(95.0, 95.0)
+        },
         sleep: Vec::new(),
     }
 }
@@ -298,7 +303,7 @@ fn t21_rate_includes_zero_deltas_and_skips_gaps() {
             weekly: Some(70.0),
         })
         .collect();
-    let r = rates_from_points(&flat, now);
+    let r = rates_from_points(&flat, now, false);
     assert_eq!(r.session, Some(0.0), "flat data gives rate 0");
     assert_eq!(r.weekly, Some(0.0));
     // An 8 h gap is ignored; a drop (reset) is skipped.
@@ -324,7 +329,7 @@ fn t21_rate_includes_zero_deltas_and_skips_gaps() {
             weekly: Some(61.0),
         },
     ];
-    let r = rates_from_points(&gappy, now);
+    let r = rates_from_points(&gappy, now, false);
     assert_eq!(
         r.session,
         Some(1.0),
@@ -332,7 +337,7 @@ fn t21_rate_includes_zero_deltas_and_skips_gaps() {
     );
     assert!((r.weekly.unwrap() - 1.0 / 7.0).abs() < 1e-9);
     // Fewer than two readings: no rate (defaults apply).
-    assert_eq!(rates_from_points(&gappy[..1], now).session, None);
+    assert_eq!(rates_from_points(&gappy[..1], now, false).session, None);
 }
 
 #[test]

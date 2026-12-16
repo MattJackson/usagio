@@ -323,6 +323,11 @@ impl Provider for AntigravityProvider {
         true
     }
 
+    /// Remaining fractions are exact, not rounded to whole percents.
+    fn whole_percent(&self) -> bool {
+        false
+    }
+
     /// A running agy CLI keeps its login in memory: it never re-reads the
     /// keychain mid-session (only agy's IDE language server does), so it stays
     /// on the old account until restarted.

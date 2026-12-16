@@ -291,6 +291,9 @@ pub(crate) struct Decision {
     /// Accounts to read before deciding again (`NeedReading`), best first.
     need_reading: Vec<String>,
     pub(crate) next_check_at: Option<DateTime<Utc>>,
+    /// When the active account's next reading is due by its runway (the
+    /// poller lets it past the tier floor then, §5).
+    pub(crate) active_check_at: Option<DateTime<Utc>>,
     pub(crate) urgency: Urgency,
     /// Draining/Blocked with any candidate that is verified, unknown or
     /// could be read (TIGHT cadence instead of BASE).
@@ -482,9 +485,12 @@ impl<'a> Decider<'a> {
                 if p.settled >= Tier::Draining {
                     return Out::Stay(Reason::ManualHold);
                 }
-                // A pick leaves at the trigger only on a Real reading at it,
-                // never on an estimate or projection (0.10.4).
-                let lb_over = act.windows.iter().any(|w| w.binds && w.lb >= w.limit);
+                // A pick leaves only on a Real reading that says leave, never
+                // on the blind projection (0.10.4).
+                let lb_over = act
+                    .windows
+                    .iter()
+                    .any(|w| w.binds && (w.lb >= w.limit || (w.proj.is_none() && w.leave)));
                 if act.evidence != Evidence::Real || !lb_over {
                     if self.active_readable() && act.evidence != Evidence::Real {
                         return Out::Need(vec![act.key.clone()], Reason::ManualPick);
@@ -496,7 +502,7 @@ impl<'a> Decider<'a> {
             if let Some(o) = self.evidence_pick(&ready, Kind::Trigger) {
                 return o;
             }
-            if act.lb_drain_eligible() {
+            if act.leave_hard_on_reading() {
                 let need = MIN_DRAIN_LANDING_MIN.max(act.hard_runway + DRAIN_GAIN_MIN);
                 let drain = self.sorted(|c| {
                     c.tier == Tier::Draining && !c.drained_latched && c.hard_runway >= need
@@ -514,8 +520,9 @@ impl<'a> Decider<'a> {
             return Out::StayStuck(Reason::Draining);
         }
 
-        // 3P. Blind in band: pre-verify the best Ready target (never a pick).
-        if act.blind_in_band && self.pick.is_none() {
+        // 3P. Blind in band, or within a check of leaving: pre-verify the
+        //     best Ready target (never a pick) so the move needs no read.
+        if (act.blind_in_band || act.approaching()) && self.pick.is_none() {
             let ready = self.sorted(|c| c.ready_basis);
             if let Some(best) = ready.first() {
                 if !best.verified && !best.attempted && !best.unverified {
@@ -585,6 +592,7 @@ impl<'a> Decider<'a> {
             Tier::Draining => Urgency::Draining,
             Tier::Ready
                 if act.blind_in_band
+                    || act.approaching()
                     || act
                         .windows
                         .iter()
@@ -596,6 +604,18 @@ impl<'a> Decider<'a> {
         }
     }
 
+    /// The runway check (§5): half the active account's runway to its
+    /// limit, at least the fast active floor. `None` with no rate or blocked.
+    fn active_check_at(&self) -> Option<DateTime<Utc>> {
+        let m = self.act.check_in_min;
+        if !m.is_finite() {
+            return None;
+        }
+        // A hugely out-of-range pct must not overflow the date.
+        let secs = (m * 60.0).min(1.0e9) as i64;
+        Duration::try_seconds(secs).and_then(|d| self.s.now.checked_add_signed(d))
+    }
+
     fn next_check_at(&self, out: &Out) -> Option<DateTime<Utc>> {
         let now = self.s.now;
         let mut best: Option<DateTime<Utc>> = None;
@@ -604,27 +624,8 @@ impl<'a> Decider<'a> {
                 best = Some(best.map_or(t, |b| b.min(t)));
             }
         };
-        let act_in = self
-            .s
-            .accounts
-            .iter()
-            .find(|a| a.key.eq_ignore_ascii_case(&self.act.key));
-        if let Some(a) = act_in.filter(|_| !self.act.blocked) {
-            for w in self.act.windows.iter().filter(|w| w.binds) {
-                let r = a.rate.own(w.id).unwrap_or(0.0);
-                for limit in [w.limit, DRAIN_EXIT_PCT] {
-                    let m = runway::time_to(w.est, limit, r);
-                    if m.is_finite() && m > 0.0 {
-                        // A hugely out-of-range pct must not overflow the date.
-                        let secs = (m * 60.0).min(1.0e9) as i64;
-                        if let Some(t) =
-                            Duration::try_seconds(secs).and_then(|d| now.checked_add_signed(d))
-                        {
-                            take(t);
-                        }
-                    }
-                }
-            }
+        if let Some(t) = self.active_check_at() {
+            take(t);
         }
         for a in &self.s.accounts {
             for w in [a.session.as_ref(), a.weekly.as_ref()]
@@ -665,6 +666,7 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
         reason,
         need_reading: Vec::new(),
         next_check_at: None,
+        active_check_at: None,
         urgency: Urgency::Calm,
         actionable: false,
         active_tier: tier,
@@ -712,6 +714,7 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
             .iter()
             .any(|c| !c.blocked || c.tier == Tier::Unknown);
     let next_check_at = d.next_check_at(&out);
+    let active_check_at = d.active_check_at();
     let diag = Diag {
         lb: d.act.max_lb(),
         est: d.act.max_est(),
@@ -761,6 +764,7 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
         reason,
         need_reading,
         next_check_at,
+        active_check_at,
         urgency,
         actionable,
         active_tier: d.act.tier,

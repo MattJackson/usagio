@@ -877,11 +877,12 @@ fn refresh_rejections_pick_the_next_secret_client_or_give_up() {
 
 /// Google's quota is an exact remaining fraction, so only a window within a
 /// hundredth of a point of the limit counts as blocked (whole-percent providers
-/// keep 99).
+/// use 100), and its readings are exact, not whole percents.
 #[test]
 fn blocked_threshold_is_near_the_exact_limit() {
     assert!((AntigravityProvider.blocked_pct() - 99.99).abs() < 1e-9);
-    assert!(AntigravityProvider.blocked_pct() > crate::autoswap::policy::BLOCKED_PCT);
+    assert!(AntigravityProvider.blocked_pct() < crate::autoswap::policy::BLOCKED_PCT);
+    assert!(!AntigravityProvider.whole_percent());
 }
 
 /// A running agy never re-reads the keychain, so a swap tells the user to

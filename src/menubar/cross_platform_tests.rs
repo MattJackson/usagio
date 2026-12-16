@@ -143,15 +143,14 @@ fn menu_tree_checks_the_current_autoswap_threshold_and_tray_mode() {
         Some("codex".to_string()),
     );
     snap.autoswap = true;
-    snap.threshold = 99.0;
     let tree = cross_platform::menu_tree_from_snapshot(&snap);
     let settings = find_submenu(&tree.items, "Settings");
     let auto = find_submenu(settings, "Auto-swap");
     assert!(checked_of(auto, "autoswap:on"));
     assert!(!checked_of(auto, "autoswap:off"));
     assert!(
-        auto.iter().any(|item| matches!(item, crate::platform::MenuItem::Action { id, label, .. } if id == "autoswap:on" && label == "On (switch at 99%)")),
-        "the one On mode names the 99% trigger"
+        auto.iter().any(|item| matches!(item, crate::platform::MenuItem::Action { id, label, .. } if id == "autoswap:on" && label == "On (switch just before an account runs out)")),
+        "the one On mode names no percent"
     );
     for t in ["70", "85", "95", "98"] {
         let id = format!("autoswap:{t}");

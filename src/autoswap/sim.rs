@@ -98,6 +98,9 @@ pub(crate) struct Scenario {
     post_leave_lag: bool,
     pub(crate) use_credits: bool,
     pub(crate) seed: u64,
+    /// Readings are exact fractions (Antigravity: used-up at 99.99) instead
+    /// of whole percents.
+    pub(crate) exact: bool,
 }
 
 impl Scenario {
@@ -123,6 +126,7 @@ impl Scenario {
             post_leave_lag: true,
             use_credits: false,
             seed: 7,
+            exact: false,
         }
     }
 }
@@ -144,6 +148,8 @@ struct SimSwitch {
     pub(crate) source: Assessed,
     /// Some other account was servable when the switch was decided.
     servable_existed: bool,
+    /// The left account's true usage `(session, weekly)` at the switch.
+    pub(crate) from_true: (f64, f64),
 }
 
 /// What a run did (§8.2).
@@ -166,6 +172,9 @@ pub(crate) struct Trace {
     /// The first time the active account was read at or over the trigger,
     /// per account.
     first_real_at_trigger: Vec<(String, DateTime<Utc>)>,
+    /// Times the active account truly ran out while active (a refused
+    /// request: the CLI stalls).
+    pub(crate) refusals: usize,
 }
 
 impl Trace {
@@ -197,13 +206,36 @@ struct World {
     first_after_wake: bool,
     rng: rand::rngs::StdRng,
     trace: Trace,
+    /// The engine's last runway check time for the active account.
+    active_check_at: Option<i64>,
+    /// The active account was truly out at the last step.
+    active_out: bool,
 }
 
 fn floor_int(p: f64) -> f64 {
     p.clamp(0.0, 100.0).floor()
 }
 
+/// A reading of true usage `p`: whole percents (floored), or exact
+/// hundredths of a point (Antigravity-style).
+fn quant(p: f64, exact: bool) -> f64 {
+    if exact {
+        (p.clamp(0.0, 100.0) * 100.0).floor() / 100.0
+    } else {
+        floor_int(p)
+    }
+}
+
 impl World {
+    /// The used-up percent the sim's provider reports (`L`).
+    fn l(&self) -> f64 {
+        if self.sc.exact {
+            99.99
+        } else {
+            policy::BLOCKED_PCT
+        }
+    }
+
     fn idx(&self, key: &str) -> usize {
         self.accts
             .iter()
@@ -263,16 +295,20 @@ impl World {
             }
         }
         // Blocked time: the active account truly blocked while another has room.
-        // Room is what the policy counts as room: below `BLOCKED_PCT` (a true
-        // 99.x reads 99, which is used up and never a target).
+        // Room is what the policy counts as room: below the used-up percent
+        // (a true 99.x reads 99, which still has room).
+        let l = self.l();
         let act = &self.accts[self.idx(&self.active)];
         let act_blocked =
             (act.w >= 100.0 || (act.has_session && act.s >= 100.0)) && act.credits.is_none();
         let other_room = self.accts.iter().any(|a| {
-            !a.key.eq_ignore_ascii_case(&self.active)
-                && a.w < policy::BLOCKED_PCT
-                && !(a.has_session && a.s >= policy::BLOCKED_PCT)
+            !a.key.eq_ignore_ascii_case(&self.active) && a.w < l && !(a.has_session && a.s >= l)
         });
+        // A refusal: the active account runs out while active.
+        if act_blocked && !self.active_out && !self.asleep(t) {
+            self.trace.refusals += 1;
+        }
+        self.active_out = act_blocked;
         if act_blocked && other_room && !self.asleep(t) {
             self.trace.blocked_secs += STEP_S;
         }
@@ -281,9 +317,9 @@ impl World {
     fn reading(&self, i: usize, t: DateTime<Utc>) -> Cached {
         let a = &self.accts[i];
         Cached {
-            s: a.has_session.then(|| floor_int(a.s)),
+            s: a.has_session.then(|| quant(a.s, self.sc.exact)),
             s_reset: a.s_reset,
-            w: floor_int(a.w),
+            w: quant(a.w, self.sc.exact),
             w_reset: a.w_reset,
             fetched_at: t.timestamp(),
             credits: a.credits,
@@ -315,7 +351,7 @@ impl World {
             out.fetched_at = Some(c.fetched_at);
             out.credits = c.credits.and_then(|m| Money::new(m, 2, "USD"));
         }
-        out.rate = rates_from_points(&self.history[i], now);
+        out.rate = rates_from_points(&self.history[i], now, !self.sc.exact);
         out
     }
 
@@ -338,6 +374,8 @@ impl World {
             .note_active_change(Some(from), to, now.timestamp(), kind);
         self.active = to.to_string();
         self.last_active_attempt = None;
+        self.active_check_at = None;
+        self.active_out = false;
     }
 
     fn cycle(&mut self, now: DateTime<Utc>, just_switched: bool) -> (Decision, bool, bool) {
@@ -359,9 +397,9 @@ impl World {
             None => true,
             Some(c) => {
                 let pending = c.s_reset <= now || c.w_reset <= now;
-                let lb_blocked = (c.w >= policy::BLOCKED_PCT && c.w_reset > now)
-                    || c.s
-                        .is_some_and(|s| s >= policy::BLOCKED_PCT && c.s_reset > now);
+                let l = self.l();
+                let lb_blocked =
+                    (c.w >= l && c.w_reset > now) || c.s.is_some_and(|s| s >= l && c.s_reset > now);
                 let age = now_ts - c.fetched_at;
                 if just_switched {
                     true
@@ -375,7 +413,11 @@ impl World {
                     let backoff = self
                         .last_active_attempt
                         .is_some_and(|(t, failed)| failed && now_ts - t < self.cur as i64);
-                    age >= floor && !backoff
+                    // The engine's runway check may ask for a reading
+                    // before the tier floor (never faster than the fast one).
+                    let runway_due = self.active_check_at.is_some_and(|at| now_ts >= at)
+                        && age >= policy::ACTIVE_DRAIN_FLOOR_S as i64;
+                    (age >= floor || runway_due) && !backoff
                 }
             }
         };
@@ -454,9 +496,9 @@ impl World {
                 Some(c) => {
                     let crossed = (c.s_reset <= now && c.fetched_at < c.s_reset.timestamp())
                         || (c.w_reset <= now && c.fetched_at < c.w_reset.timestamp());
-                    let locked = (c.w >= policy::BLOCKED_PCT && c.w_reset > now)
-                        || c.s
-                            .is_some_and(|s| s >= policy::BLOCKED_PCT && c.s_reset > now);
+                    let l = self.l();
+                    let locked = (c.w >= l && c.w_reset > now)
+                        || c.s.is_some_and(|s| s >= l && c.s_reset > now);
                     crossed || (!locked && now_ts - c.fetched_at >= INACTIVE_FLOOR_S)
                 }
             };
@@ -488,6 +530,8 @@ impl World {
             policy: {
                 let mut p = Policy::new(trigger, trigger);
                 p.use_credits = self.sc.use_credits;
+                p.blocked = self.l();
+                p.whole_percent = !self.sc.exact;
                 p
             },
             sleep: self
@@ -505,6 +549,7 @@ impl World {
         }
         let mut reads: Vec<(String, Cached, bool)> = Vec::new();
         let accts = self.accts.clone();
+        let exact = self.sc.exact;
         let verify_fail = &self.sc.verify_fail;
         let mask = &self.sc.mask_429;
         let active_key = self.active.clone();
@@ -526,9 +571,9 @@ impl World {
                 }
                 let a = &accts[i];
                 let c = Cached {
-                    s: a.has_session.then(|| floor_int(a.s)),
+                    s: a.has_session.then(|| quant(a.s, exact)),
                     s_reset: a.s_reset,
-                    w: floor_int(a.w),
+                    w: quant(a.w, exact),
                     w_reset: a.w_reset,
                     fetched_at: now.timestamp(),
                     credits: a.credits,
@@ -586,6 +631,10 @@ impl World {
                 .cloned()
                 .unwrap();
             let from = self.active.clone();
+            let from_true = {
+                let a = &self.accts[self.idx(&from)];
+                (if a.has_session { a.s } else { 0.0 }, a.w)
+            };
             self.trace.switches.push(SimSwitch {
                 t: now,
                 from: from.clone(),
@@ -596,6 +645,7 @@ impl World {
                 target: tgt,
                 source: src.clone(),
                 servable_existed: assessed.iter().any(|a| !a.is_active && a.servable),
+                from_true,
             });
             if let Some(l) = src.latch(now) {
                 match kind {
@@ -620,6 +670,9 @@ impl World {
             self.trace.violations.push(format!(
                 "{now}: I1 — stayed on a blocked active with a servable account"
             ));
+        }
+        if !swapped {
+            self.active_check_at = d.active_check_at.map(|t| t.timestamp());
         }
         self.trace.decisions.push((now, d.clone()));
         (d, swapped, rate_limited)
@@ -670,9 +723,9 @@ pub(crate) fn run(sc: Scenario) -> Trace {
     let mut cache = Vec::new();
     for a in &accts {
         cache.push(a.read_at.map(|t| Cached {
-            s: a.has_session.then(|| floor_int(a.s)),
+            s: a.has_session.then(|| quant(a.s, sc.exact)),
             s_reset: a.s_reset,
-            w: floor_int(a.w),
+            w: quant(a.w, sc.exact),
             w_reset: a.w_reset,
             fetched_at: t.timestamp(),
             credits: a.credits,
@@ -697,6 +750,8 @@ pub(crate) fn run(sc: Scenario) -> Trace {
         first_after_wake: false,
         sc,
         trace: Trace::default(),
+        active_check_at: None,
+        active_out: false,
     };
     let mut t = start;
     let mut next_poll = start;
@@ -1641,4 +1696,173 @@ fn random_fleets_hold_i1_i2_i4_and_never_nan() {
             tr.budget_overrun
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Runway model (1.2.8): leave just before the account would run out
+// ---------------------------------------------------------------------------
+
+/// One modeled run of the runway rule: the active `act` burns at
+/// `workload`; `b` is the only other account (fresh, or used up when
+/// `target` is false). No explicit cap: the limit is the used-up percent.
+fn runway_model(
+    exact: bool,
+    (s0, w0): (f64, f64),
+    workload: Vec<(i64, f64, f64)>,
+    minutes: i64,
+    target: bool,
+) -> Trace {
+    let start = ymd(11, 2, 10, 0, 0);
+    let b_w = if target { 10.0 } else { 100.0 };
+    let accts = vec![
+        SimAccount::new(
+            "act",
+            s0,
+            w0,
+            start + Duration::hours(4),
+            start + Duration::days(3),
+        )
+        .read(start),
+        SimAccount::new(
+            "b",
+            0.0,
+            b_w,
+            start + Duration::hours(4),
+            start + Duration::days(5),
+        )
+        .read(start),
+    ];
+    let mut sc = Scenario::new(start, start + Duration::minutes(minutes), "act", accts);
+    sc.trigger = policy::NO_CAP_PCT;
+    sc.exact = exact;
+    sc.workload = workload
+        .into_iter()
+        .map(|(m, s, w)| (start + Duration::minutes(m), s, w))
+        .collect();
+    run(sc)
+}
+
+/// The left account's true usage in the window that ran out first.
+fn swap_pct(tr: &Trace) -> Option<f64> {
+    tr.switches
+        .first()
+        .map(|s| s.from_true.0.max(s.from_true.1))
+}
+
+/// The modeled scenarios: (name, trace).
+fn runway_scenarios() -> Vec<(&'static str, Trace)> {
+    vec![
+        (
+            "claude weekly trickle 0.01/min",
+            runway_model(false, (0.0, 97.5), vec![(0, 0.0, 0.01)], 300, true),
+        ),
+        (
+            "agy weekly trickle 0.01/min",
+            runway_model(true, (0.0, 97.5), vec![(0, 0.0, 0.01)], 300, true),
+        ),
+        (
+            "claude session steady 0.5/min",
+            runway_model(false, (80.0, 30.0), vec![(0, 0.5, 0.1)], 60, true),
+        ),
+        (
+            "claude session heavy 2/min",
+            runway_model(false, (70.0, 30.0), vec![(0, 2.0, 0.4)], 30, true),
+        ),
+        (
+            "agy session heavy 2/min",
+            runway_model(true, (70.0, 30.0), vec![(0, 2.0, 0.4)], 30, true),
+        ),
+        (
+            "claude burst from idle 3/min",
+            runway_model(
+                false,
+                (97.0, 30.0),
+                vec![(0, 0.0, 0.0), (30, 3.0, 0.3)],
+                45,
+                true,
+            ),
+        ),
+        (
+            "claude no target, 0.5/min",
+            runway_model(false, (80.0, 30.0), vec![(0, 0.5, 0.1)], 60, false),
+        ),
+    ]
+}
+
+#[test]
+fn runway_slow_weekly_trickle_uses_the_last_point() {
+    for exact in [false, true] {
+        let tr = runway_model(exact, (0.0, 97.5), vec![(0, 0.0, 0.01)], 300, true);
+        let at = swap_pct(&tr).expect("left before running out");
+        assert_eq!(tr.switches.len(), 1, "exact={exact}");
+        assert_eq!(tr.switches[0].kind, Kind::Trigger, "exact={exact}");
+        assert!(at >= 99.9, "exact={exact}: left at {at:.3}");
+        assert_eq!(tr.refusals, 0, "exact={exact}");
+    }
+}
+
+#[test]
+fn runway_steady_and_heavy_burns_leave_late_without_a_refusal() {
+    // (exact, start, rate, minutes, lowest acceptable % at the swap)
+    for (exact, s0, rate, mins, floor) in [
+        (false, 80.0, 0.5, 60, 98.5),
+        (false, 70.0, 2.0, 30, 96.0),
+        (true, 70.0, 2.0, 30, 97.0),
+    ] {
+        let tr = runway_model(exact, (s0, 30.0), vec![(0, rate, rate / 5.0)], mins, true);
+        let at = swap_pct(&tr).expect("left before running out");
+        assert_eq!(tr.refusals, 0, "rate {rate} exact={exact}: refused");
+        assert!(at >= floor, "rate {rate} exact={exact}: left at {at:.2}");
+        assert!(at < 100.0, "rate {rate} exact={exact}: left at {at:.2}");
+        assert_eq!(
+            tr.switches.len(),
+            1,
+            "rate {rate} exact={exact}: no flapping"
+        );
+        assert_eq!(tr.switches[0].kind, Kind::Trigger);
+        assert!(tr.budget_overrun.is_none(), "{:?}", tr.budget_overrun);
+    }
+}
+
+/// An idle account that suddenly burns has no rate to project with: it can
+/// be refused once, and then the Serve move leaves at once.
+#[test]
+fn runway_burst_from_idle_is_refused_at_most_once_then_served() {
+    let tr = runway_model(
+        false,
+        (97.0, 30.0),
+        vec![(0, 0.0, 0.0), (30, 3.0, 0.3)],
+        45,
+        true,
+    );
+    assert!(tr.refusals <= 1, "refusals {}", tr.refusals);
+    assert_eq!(tr.switches.len(), 1);
+    assert!(matches!(tr.switches[0].kind, Kind::Trigger | Kind::Serve));
+    assert!(tr.blocked_minutes() <= 1.0, "{}", tr.blocked_minutes());
+}
+
+/// With nowhere to go the account is used to the end: one refusal, no move.
+#[test]
+fn runway_no_target_rides_to_the_end() {
+    let tr = runway_model(false, (80.0, 30.0), vec![(0, 0.5, 0.1)], 60, false);
+    assert!(tr.switches.is_empty(), "{:?}", tr.switches.len());
+    assert_eq!(tr.refusals, 1);
+}
+
+/// The modeled table (scenario → % used at the swap, refusals, switches),
+/// printed for the release notes with `--nocapture`.
+#[test]
+fn runway_model_table() {
+    let mut out = String::from("scenario | % at swap | refusals | switches\n");
+    for (name, tr) in runway_scenarios() {
+        let at = swap_pct(&tr).map_or("—".to_string(), |p| format!("{p:.2}"));
+        let kinds: Vec<&str> = tr.switches.iter().map(|s| s.kind.as_str()).collect();
+        out.push_str(&format!(
+            "{name} | {at} | {} | {}\n",
+            tr.refusals,
+            kinds.join(",")
+        ));
+    }
+    println!("{out}");
+    panic!("RUNWAY TABLE (temporary)\n{out}");
 }

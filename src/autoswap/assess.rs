@@ -46,17 +46,33 @@ pub(crate) struct WinAssess {
     pub(crate) pending: bool,
     /// `lb ≥ Policy::blocked` and not pending.
     pub(crate) blocked: bool,
-    /// `lb ≥ DRAIN_EXIT_PCT` and not pending.
-    drain_eligible: bool,
-    /// Drift estimate (room claims only).
+    /// Active: the true-now estimate (the value at the reading plus the lead
+    /// rate since, no SAFETY). Others: the reading (B10 drift for left ones).
     pub(crate) est: f64,
     /// Blind projection (active, blind in band only).
     pub(crate) proj: Option<f64>,
+    /// Where the engine leaves: `min(cap, ceiling, L)`.
     pub(crate) limit: f64,
+    /// The provider's used-up percent `L`.
+    blocked_pct: f64,
     /// Whether the window can block before it resets.
     pub(crate) binds: bool,
     /// Floored rate (`max(rate, DEFAULT)`).
     pub(crate) floored: f64,
+    /// Active only: the rate the leave rule projects with
+    /// (`AccountRate::lead`, or the blind rate when blind).
+    pub(crate) lead: f64,
+    /// Active only: the runway rule says leave now (the value expected at
+    /// the next check plus the swap reaches `limit`, or `lb ≥ limit`).
+    pub(crate) leave: bool,
+    /// Active only: the same rule against `L`, on the estimate from the
+    /// reading (never the blind projection): the account is about to run
+    /// out, so a Drain move may take a near-limit target.
+    leave_hard: bool,
+    /// Active only: within one more check of `leave` (poll fast, pre-verify).
+    pub(crate) approaching: bool,
+    /// Active only: the estimated true value when the reading was taken.
+    at_read: f64,
 }
 
 impl WinAssess {
@@ -81,8 +97,11 @@ pub(crate) struct Assessed {
     pub(crate) blocked_until: Option<DateTime<Utc>>,
     /// Minutes until the binding windows reach their limit (floored rate).
     pub(crate) soft_runway: f64,
-    /// Minutes until the binding windows reach `DRAIN_EXIT_PCT` (floored).
+    /// Minutes until the binding windows reach `L` (floored).
     pub(crate) hard_runway: f64,
+    /// Active only: minutes until it should be checked again (half its
+    /// runway to the limit, at least the fast floor); infinite with no rate.
+    pub(crate) check_in_min: f64,
     pub(crate) evidence: Evidence,
     /// Never left, or read at least `POST_LEAVE_SETTLE_S` after we left it.
     pub(crate) post_leave_ok: bool,
@@ -134,9 +153,15 @@ impl Assessed {
             .fold(None, |a, p| Some(a.map_or(p, |m: f64| m.max(p))))
     }
 
-    /// Some binding window has a lower bound at or above the drain exit.
-    pub(crate) fn lb_drain_eligible(&self) -> bool {
-        self.windows.iter().any(|w| w.binds && w.drain_eligible)
+    /// Some binding window is about to run out on its reading (the hard
+    /// leave): a Drain move may go.
+    pub(crate) fn leave_hard_on_reading(&self) -> bool {
+        self.windows.iter().any(|w| w.binds && w.leave_hard)
+    }
+
+    /// Some binding window is within one more check of leaving.
+    pub(crate) fn approaching(&self) -> bool {
+        self.windows.iter().any(|w| w.binds && w.approaching)
     }
 
     /// The window that drove the account to its limit (for latches): the
@@ -236,6 +261,10 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
         (raw - sleep_overlap(ctx.sleep, f, now_ts)).max(0) as f64 / 60.0
     });
 
+    // The leave rule's horizon (minutes): the next active check plus the
+    // swap itself, and one more check for "approaching".
+    let horizon = (ACTIVE_DRAIN_FLOOR_S + SWAP_LATENCY_S) as f64 / 60.0;
+    let horizon2 = (2 * ACTIVE_DRAIN_FLOOR_S + SWAP_LATENCY_S) as f64 / 60.0;
     let mut windows = Vec::new();
     for (id, w) in [
         (WindowId::Session, a.session.as_ref()),
@@ -248,12 +277,29 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
         let limit = ctx.limit(id);
         let own = a.rate.effective(id);
         let floored = a.rate.floored(id);
+        let lead = if is_active { a.rate.lead(id) } else { 0.0 };
+        // The true value at the reading: exact for exact-fraction providers;
+        // for whole percents somewhere in `[p, p + 1)`, estimated from when
+        // the reading first showed `p` (the last lower reading), else the
+        // middle of the step.
+        let at_read = if is_active && !pending && ctx.policy.whole_percent {
+            let top = pct + 1.0 - STEP_TOP_GAP;
+            match (a.rate.step(id).plateau, fetched_at) {
+                (Some(p), Some(f)) if (p.pct - pct).abs() < 1e-6 && p.below_at <= f => {
+                    (pct + lead * (f - p.below_at) as f64 / 60.0).clamp(pct, top)
+                }
+                _ => pct + 0.5,
+            }
+        } else {
+            pct
+        };
         let est = if pending {
             pct
         } else if is_active {
-            // Awake age: no usage accrues while the machine sleeps.
+            // True-now estimate. Awake age: no usage accrues while the
+            // machine sleeps.
             let awake = blind_age_min.unwrap_or(age_min);
-            est_window(pct, own, awake.min(EST_MAX_AGE_S as f64 / 60.0), SAFETY)
+            est_window(at_read, lead, awake.min(EST_MAX_AGE_S as f64 / 60.0), 1.0)
         } else if let (Some(l), Some(f)) = (left_at, fetched_at) {
             // Carry the drift forward to when we left it (B10).
             est_window(pct, own, ((l - f).max(0)) as f64 / 60.0, 1.0)
@@ -266,12 +312,17 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
             resets_at,
             pending,
             blocked: pct >= ctx.policy.blocked && !pending,
-            drain_eligible: pct >= DRAIN_EXIT_PCT && !pending,
             est,
             proj: None,
             limit,
+            blocked_pct: ctx.policy.blocked,
             binds: true,
             floored,
+            lead,
+            leave: false,
+            leave_hard: false,
+            approaching: false,
+            at_read,
         });
     }
 
@@ -292,8 +343,10 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
                 WindowId::Session => BLIND_RATE_SESSION,
                 WindowId::Weekly => BLIND_RATE_WEEKLY,
             };
-            let r = a.rate.peak(w.id).max(blind_rate).max(w.floored);
-            w.proj = Some(est_window(w.lb, r, bm, SAFETY));
+            let r = w.lead.max(blind_rate).max(w.floored);
+            w.proj = Some(est_window(w.at_read, r, bm, SAFETY));
+            // Blind, the forward projection uses the blind rate too.
+            w.lead = r;
         }
     }
 
@@ -304,10 +357,24 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
             continue;
         }
         if let Some(r) = w.resets_at {
-            let t = time_to(w.current(), DRAIN_EXIT_PCT, w.floored);
+            let t = time_to(w.current(), w.blocked_pct, w.floored);
             if t.is_finite() && minutes(r - now) < t {
                 w.binds = false;
             }
+        }
+    }
+
+    // The runway rule (active only): leave once the value expected at the
+    // next check, plus the swap, reaches the limit; "approaching" one check
+    // earlier. The hard leave (drain) is judged on the estimate from the
+    // reading, never on the blind projection (R3-M1).
+    if is_active {
+        for w in windows.iter_mut().filter(|w| !w.pending && !w.blocked) {
+            let lead = w.lead;
+            let fwd = |h: f64| lead * SAFETY * h;
+            w.leave = w.lb >= w.limit || w.current() + fwd(horizon) >= w.limit;
+            w.leave_hard = w.est + fwd(horizon) >= w.blocked_pct;
+            w.approaching = w.current() + fwd(horizon2) >= w.limit;
         }
     }
 
@@ -329,8 +396,23 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
     let hard_runway = windows
         .iter()
         .filter(|w| w.binds)
-        .map(|w| time_to(w.current(), DRAIN_EXIT_PCT, w.floored))
+        .map(|w| time_to(w.current(), w.blocked_pct, w.floored))
         .fold(f64::INFINITY, f64::min);
+    // When the active account should be checked again: half its runway to
+    // the limit at the projected rate (with SAFETY), never sooner than the
+    // fast active floor (minutes; infinite with no rate).
+    let check_in_min = if is_active && !blocked {
+        windows
+            .iter()
+            .filter(|w| w.binds && w.lead > RATE_EPSILON)
+            .map(|w| {
+                let rs = time_to(w.current(), w.limit, w.lead * SAFETY);
+                (rs / 2.0).max(ACTIVE_DRAIN_FLOOR_S as f64 / 60.0)
+            })
+            .fold(f64::INFINITY, f64::min)
+    } else {
+        f64::INFINITY
+    };
     let any_pending = windows.iter().any(|w| w.pending);
     let pending_would_block = windows
         .iter()
@@ -358,7 +440,7 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
             && windows
                 .iter()
                 .filter(|w| !w.pending)
-                .all(|w| w.lb <= ctx.policy.trigger - LATCH_CLEAR_PTS));
+                .all(|w| w.lb <= w.limit - LATCH_CLEAR_PTS));
     let drained_latched = !is_active
         && ctx
             .memory
@@ -380,9 +462,9 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
         } else if all_pending {
             (Tier::Unknown, false)
         } else {
-            let over = windows.iter().filter(|w| w.binds).any(|w| {
-                w.lb >= w.limit || w.est >= w.limit || w.proj.is_some_and(|p| p >= w.limit)
-            });
+            // The runway rule (I3): leave before the next check could be
+            // too late.
+            let over = windows.iter().filter(|w| w.binds).any(|w| w.leave);
             // Re-entry to Ready from Draining needs a Real reading under
             // `limit − 1` (B8).
             let was_draining = ctx
@@ -437,6 +519,7 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
         blocked_until,
         soft_runway,
         hard_runway,
+        check_in_min,
         evidence,
         post_leave_ok,
         any_pending,

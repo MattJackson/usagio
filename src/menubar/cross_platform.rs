@@ -296,14 +296,14 @@ pub(super) fn menu_tree_from_snapshot(snap: &Snapshot) -> MenuTree {
         ),
     ];
 
-    // One mode: use every account to the end (leave at the first 99%
-    // reading, the trigger). No percent choices: near-limit reads are fast
-    // enough that a buffer only leaves usage unused.
+    // One mode: use every account to the end. The engine leaves an account
+    // by its runway (just before it would run out at its current pace), so
+    // there is no percent to choose.
     let mut autoswap_items = vec![
         checkbox("autoswap:off", "Off", true, !snap.autoswap),
         checkbox(
             "autoswap:on",
-            format!("On (switch at {}%)", snap.threshold.round() as i32),
+            "On (switch just before an account runs out)",
             true,
             snap.autoswap,
         ),
