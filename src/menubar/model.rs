@@ -22,6 +22,8 @@ pub(super) struct WindowView {
     pub(super) pct: Option<f64>,
     /// Human "resets in X" text, or empty when unknown.
     pub(super) reset: String,
+    /// The provider's used-up percent (`autoswap::policy::blocked_pct_for`).
+    pub(super) blocked: f64,
 }
 
 /// One account as shown in the menu. Windows are ordered by
@@ -194,6 +196,7 @@ pub(super) fn account_usage_for(a: &AcctView) -> AccountUsage {
         weekly_pct: wp,
         weekly_reset: a.weekly_reset_at,
         fetched_at: a.fetched_at,
+        locked_pct: crate::autoswap::policy::blocked_pct_for(a.provider_id),
     }
 }
 
@@ -343,12 +346,14 @@ fn acctview_from_row(
         label: "5h".into(),
         pct: r.session.pct,
         reset: r.session.resets_in(),
+        blocked: crate::autoswap::policy::blocked_pct_for(provider_id),
     });
     pool.push(WindowView {
         id: "weekly".into(),
         label: "7d".into(),
         pct: r.weekly.pct,
         reset: r.weekly.resets_in(),
+        blocked: crate::autoswap::policy::blocked_pct_for(provider_id),
     });
     // Present them in the provider's declared order; unknown IDs (a
     // provider added in later phases) fall through to their pool order.

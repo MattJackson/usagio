@@ -441,7 +441,7 @@ fn lapsed_weekly_reset(a: &AcctView, now: DateTime<Utc>) -> Option<DateTime<Utc>
 fn weekly_maxed(a: &AcctView) -> bool {
     a.windows
         .iter()
-        .any(|w| w.id == "weekly" && w.pct.is_some_and(|p| p >= countdown::LOCKED_THRESHOLD_PCT))
+        .any(|w| w.id == "weekly" && w.pct.is_some_and(|p| p >= w.blocked))
 }
 
 /// A lapsed account's submenu body under its plan row: the weekly window and
@@ -586,7 +586,7 @@ fn window_status_row_at(w: &WindowView, stale: bool) -> Option<(String, bool)> {
     if stale {
         return Some((format!("{label} reset · awaiting fresh usage"), false));
     }
-    let locked = w.pct.is_some_and(|p| p >= countdown::LOCKED_THRESHOLD_PCT);
+    let locked = w.pct.is_some_and(|p| p >= w.blocked);
     match (locked, w.reset.is_empty()) {
         (true, false) => Some((format!("{label} locked · unlocks in {}", w.reset), true)),
         (true, true) => Some((format!("{label} locked"), true)),
@@ -824,9 +824,7 @@ pub(super) fn submenu_info_items(sec: &ProviderSection, a: &AcctView) -> Vec<(St
             // A window whose reset passed before the next refresh is not
             // locked, whatever its stale cached pct says.
             let stale = |w: &WindowView| window_is_stale_after_reset(a, &w.id, now);
-            let locked_now = |w: &WindowView| {
-                w.pct.is_some_and(|p| p >= countdown::LOCKED_THRESHOLD_PCT) && !stale(w)
-            };
+            let locked_now = |w: &WindowView| w.pct.is_some_and(|p| p >= w.blocked) && !stale(w);
             let mut ordered: Vec<&WindowView> = a.windows.iter().collect();
             ordered.sort_by_key(|w| u8::from(!locked_now(w)));
             // When the WEEKLY window is locked, the account is fully blocked
@@ -878,9 +876,10 @@ pub(super) fn account_extra_info_rows(sec: &ProviderSection, a: &AcctView) -> Ve
         // N% · ~X"). Once the weekly window is already locked (100%),
         // that reads as a redundant "· 100% · ~0m" — skip it; the
         // "Weekly locked · unlocks in X" status row already conveys the lock.
-        let weekly_locked = a.windows.iter().any(|w| {
-            w.id == "weekly" && w.pct.is_some_and(|p| p >= countdown::LOCKED_THRESHOLD_PCT)
-        });
+        let weekly_locked = a
+            .windows
+            .iter()
+            .any(|w| w.id == "weekly" && w.pct.is_some_and(|p| p >= w.blocked));
         // A lapsed account burns nothing: no forecast, just how old its
         // last reading is.
         if !weekly_locked && !a.no_subscription {
@@ -1130,7 +1129,8 @@ pub(super) fn recovery_status(
         }
     }
     if matches!(state, DisplayState::Usage { .. })
-        && !blocking_pct(active).is_some_and(|p| p >= countdown::LOCKED_THRESHOLD_PCT)
+        && !blocking_pct(active)
+            .is_some_and(|p| p >= crate::autoswap::policy::blocked_pct_for(active.provider_id))
     {
         return None;
     }
@@ -1161,7 +1161,9 @@ pub(super) fn recovery_status(
             }
             DisplayState::StaleAfterReset { .. } => pending = Some(account),
             DisplayState::Usage { .. } => {
-                if blocking_pct(account).is_some_and(|p| p < countdown::LOCKED_THRESHOLD_PCT) {
+                if blocking_pct(account).is_some_and(|p| {
+                    p < crate::autoswap::policy::blocked_pct_for(account.provider_id)
+                }) {
                     return Some((
                         "Switch".into(),
                         format!("{} · Usage available", account.display),
@@ -1242,8 +1244,19 @@ pub(crate) fn render_menu_png_for_theme(theme_name: &str, scale: f32) -> Vec<u8>
     muri::render_menu_to_png(&native, &opts, scale)
 }
 
+/// A percent as menu text: whole numbers, except a fractional reading just
+/// under 100 (only exact-fraction providers report those) keeps one decimal,
+/// rounded down, so an account with room left never reads "100%".
+pub(super) fn pct_num(v: f64) -> String {
+    if v > 99.0 && v < 100.0 && v.fract() != 0.0 {
+        format!("{:.1}", (v * 10.0).floor() / 10.0)
+    } else {
+        format!("{v:.0}")
+    }
+}
+
 pub(super) fn pct(p: Option<f64>) -> String {
-    p.map(|v| format!("{v:.0}%"))
+    p.map(|v| format!("{}%", pct_num(v)))
         .unwrap_or_else(|| "—".to_string())
 }
 

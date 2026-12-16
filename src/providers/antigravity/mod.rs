@@ -310,9 +310,9 @@ impl Provider for AntigravityProvider {
     }
 
     /// Google reports exact remaining fractions (99.38% still serves), so
-    /// only a window within a tenth of a point of the limit is used up.
+    /// only a window within a hundredth of a point of the limit is used up.
     fn blocked_pct(&self) -> f64 {
-        99.9
+        99.99
     }
 
     /// A running agy CLI keeps its login in memory: it never re-reads the
