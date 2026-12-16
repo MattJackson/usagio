@@ -3,15 +3,6 @@
 //! Every tunable number the engine uses lives here, named once, so a test or
 //! a review can find the whole policy in one place.
 
-/// The used-up percent `L` of whole-percent providers (Claude, Codex): a
-/// reading of 100 means requests are already refused, so it is blocked (never
-/// a target). A reading of 99 is a true value anywhere in `[99, 100)` and
-/// still has real room: it is neither blocked nor a reason to leave by itself.
-/// When to leave is the runway rule (`assess`): leave once the true-now
-/// estimate plus `rate × SAFETY × (next check + SWAP_LATENCY_S)` reaches `L`.
-/// Providers that report exact fractions override `L`
-/// (`Provider::blocked_pct`).
-pub(crate) const BLOCKED_PCT: f64 = 100.0;
 /// No explicit leave cap (`usagio watch --trigger` sets one): the engine
 /// leaves each account by its runway to the provider's used-up percent.
 pub(crate) const NO_CAP_PCT: f64 = 100.0;
@@ -123,11 +114,8 @@ pub(crate) struct Policy {
     pub(crate) enabled: bool,
     /// The provider's env override is set (a switch would be ignored).
     pub(crate) env_override: bool,
-    /// This provider's used-up percent `L` ([`blocked_pct_for`]).
-    pub(crate) blocked: f64,
-    /// The provider reports whole percents ([`whole_percent_for`]): a
-    /// reading `p` is a true value in `[p, p + 1)`.
-    pub(crate) whole_percent: bool,
+    /// How this provider's readings map to room (`L`, whole percents).
+    pub(crate) model: super::availability::UsageModel,
 }
 
 impl Policy {
@@ -138,34 +126,19 @@ impl Policy {
             use_credits: false,
             enabled: trigger <= 100.0,
             env_override: false,
-            blocked: BLOCKED_PCT,
-            whole_percent: true,
+            model: super::availability::UsageModel::WHOLE_PERCENT,
         }
     }
 
     /// `limit_session = min(cap, ceiling, L)`.
     pub(crate) fn limit_session(&self) -> f64 {
-        self.trigger.min(self.session_ceiling).min(self.blocked)
+        self.trigger
+            .min(self.session_ceiling)
+            .min(self.model.used_up)
     }
 
     /// `limit_weekly = min(cap, L)`.
     pub(crate) fn limit_weekly(&self) -> f64 {
-        self.trigger.min(self.blocked)
+        self.trigger.min(self.model.used_up)
     }
-}
-
-/// The percent at which `slug`'s windows count as blocked: [`BLOCKED_PCT`]
-/// unless the provider reports exact fractions (`Provider::blocked_pct`).
-pub(crate) fn blocked_pct_for(slug: &str) -> f64 {
-    crate::providers::get(slug).map_or(BLOCKED_PCT, |p| p.blocked_pct())
-}
-
-/// Whether `slug` reports whole percents (`Provider::whole_percent`).
-pub(crate) fn whole_percent_for(slug: &str) -> bool {
-    crate::providers::get(slug).is_none_or(|p| p.whole_percent())
-}
-
-/// The percent at or above which a manual pick of a `slug` account holds.
-pub(crate) fn pick_hold_pct_for(slug: &str) -> f64 {
-    blocked_pct_for(slug) - PICK_HOLD_PTS
 }

@@ -12,6 +12,7 @@
 //! that say a window *has room* go out of date.
 
 pub(crate) mod assess;
+pub(crate) mod availability;
 pub(crate) mod memory;
 pub(crate) mod policy;
 pub(crate) mod rates;
@@ -456,7 +457,14 @@ impl<'a> Decider<'a> {
                 return Out::Switch(t.key.clone(), kind);
             }
             let mut pending = self.reset_pending_unread();
-            for c in self.sorted(|c| !c.blocked && !c.servable && !c.any_pending && !c.attempted) {
+            // Accounts a read could make servable (a pre-leave reading); never
+            // ones without the room to land on.
+            for c in self.sorted(|c| {
+                availability::worth_landing(c.blocked, c.hard_runway)
+                    && !c.servable
+                    && !c.any_pending
+                    && !c.attempted
+            }) {
                 pending.push(c.key.clone());
             }
             if !pending.is_empty() {

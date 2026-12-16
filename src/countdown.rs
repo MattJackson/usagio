@@ -11,6 +11,8 @@
 
 use chrono::{DateTime, Duration, Utc};
 
+use crate::autoswap::availability::UsageModel;
+
 #[derive(Clone, Debug)]
 pub(crate) struct AccountUsage {
     pub(crate) session_pct: Option<f64>,
@@ -20,9 +22,9 @@ pub(crate) struct AccountUsage {
     /// When the cached usage values were fetched. Used to detect a stale
     /// cache that predates a reset boundary (see `DisplayState::StaleAfterReset`).
     pub(crate) fetched_at: Option<DateTime<Utc>>,
-    /// The percent at which a window shows as used up for this account's
-    /// provider (`autoswap::policy::blocked_pct_for`).
-    pub(crate) locked_pct: f64,
+    /// How the provider's readings map to room: a window is locked when
+    /// [`UsageModel::is_used_up`] says so.
+    pub(crate) model: UsageModel,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,13 +60,8 @@ pub(crate) fn compute_display(usage: &AccountUsage, now: DateTime<Utc>) -> Displ
     // A window is "blocking" only if it's over the threshold AND its reset is
     // still in the future. Stale reset times (past) are treated as unlocked
     // since data is presumed stale — the next refresh will correct it.
-    let session_blocking = is_blocking(
-        usage.session_pct,
-        usage.session_reset,
-        now,
-        usage.locked_pct,
-    );
-    let weekly_blocking = is_blocking(usage.weekly_pct, usage.weekly_reset, now, usage.locked_pct);
+    let session_blocking = is_blocking(usage.session_pct, usage.session_reset, now, usage.model);
+    let weekly_blocking = is_blocking(usage.weekly_pct, usage.weekly_reset, now, usage.model);
 
     match (session_blocking, weekly_blocking) {
         (Some(s), Some(w)) => {
@@ -103,14 +100,14 @@ pub(crate) fn compute_display(usage: &AccountUsage, now: DateTime<Utc>) -> Displ
                 usage.session_reset,
                 usage.fetched_at,
                 now,
-                usage.locked_pct,
+                usage.model,
             );
             let weekly_stale = is_stale_after_reset(
                 usage.weekly_pct,
                 usage.weekly_reset,
                 usage.fetched_at,
                 now,
-                usage.locked_pct,
+                usage.model,
             );
 
             match (session_stale, weekly_stale) {
@@ -136,7 +133,7 @@ pub(crate) fn compute_display(usage: &AccountUsage, now: DateTime<Utc>) -> Displ
 /// is usable again, so callers must not present one as a countdown.
 pub(crate) fn has_indefinite_block(u: &AccountUsage) -> bool {
     let unknown = |pct: Option<f64>, reset: Option<DateTime<Utc>>| {
-        pct.is_some_and(|p| p >= u.locked_pct) && reset.is_none()
+        pct.is_some_and(|p| u.model.is_used_up(p)) && reset.is_none()
     };
     unknown(u.session_pct, u.session_reset) || unknown(u.weekly_pct, u.weekly_reset)
 }
@@ -145,11 +142,11 @@ fn is_blocking(
     pct: Option<f64>,
     reset: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
-    locked: f64,
+    model: UsageModel,
 ) -> Option<DateTime<Utc>> {
     let pct = pct?;
     let reset = reset?;
-    if pct >= locked && reset > now {
+    if model.is_used_up(pct) && reset > now {
         Some(reset)
     } else {
         None
@@ -175,8 +172,8 @@ fn is_blocking(
 /// never skip the ACTIVE account — its adopt/CAS keeps the vendor slot in sync
 /// regardless of lock state.
 pub(crate) fn is_locked_until_reset(u: &AccountUsage, now: DateTime<Utc>) -> bool {
-    is_blocking(u.session_pct, u.session_reset, now, u.locked_pct).is_some()
-        || is_blocking(u.weekly_pct, u.weekly_reset, now, u.locked_pct).is_some()
+    is_blocking(u.session_pct, u.session_reset, now, u.model).is_some()
+        || is_blocking(u.weekly_pct, u.weekly_reset, now, u.model).is_some()
 }
 
 /// Mirrors `is_blocking`, but for the *already-reset* case: the reset time
@@ -187,12 +184,12 @@ fn is_stale_after_reset(
     reset: Option<DateTime<Utc>>,
     fetched_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
-    locked: f64,
+    model: UsageModel,
 ) -> Option<DateTime<Utc>> {
     let pct = pct?;
     let reset = reset?;
     let fetched_at = fetched_at?;
-    if pct >= locked && reset <= now && fetched_at < reset {
+    if model.is_used_up(pct) && reset <= now && fetched_at < reset {
         Some(reset)
     } else {
         None
@@ -350,7 +347,7 @@ mod tests {
             weekly_pct: wp,
             weekly_reset: wr.map(t),
             fetched_at: None,
-            locked_pct: crate::autoswap::policy::BLOCKED_PCT,
+            model: UsageModel::WHOLE_PERCENT,
         }
     }
 
@@ -368,7 +365,7 @@ mod tests {
             weekly_pct: wp,
             weekly_reset: wr.map(t),
             fetched_at: Some(t(fetched_at)),
-            locked_pct: crate::autoswap::policy::BLOCKED_PCT,
+            model: UsageModel::WHOLE_PERCENT,
         }
     }
 
@@ -519,7 +516,7 @@ mod tests {
     #[test]
     fn provider_used_up_percent_decides_the_lock() {
         let mut u = usage(Some(99.71), Some(2000), None, None);
-        u.locked_pct = 99.99;
+        u.model = UsageModel::EXACT;
         assert!(!is_locked_until_reset(&u, t(1000)));
         assert!(matches!(
             compute_display(&u, t(1000)),
@@ -691,7 +688,7 @@ mod tests {
                 past,
                 before_reset,
                 now,
-                crate::autoswap::policy::BLOCKED_PCT
+                UsageModel::WHOLE_PERCENT
             ),
             past
         );
@@ -702,7 +699,7 @@ mod tests {
                 past,
                 before_reset,
                 now,
-                crate::autoswap::policy::BLOCKED_PCT
+                UsageModel::WHOLE_PERCENT
             ),
             None
         );
@@ -714,7 +711,7 @@ mod tests {
                 future,
                 before_reset,
                 now,
-                crate::autoswap::policy::BLOCKED_PCT
+                UsageModel::WHOLE_PERCENT
             ),
             None
         );
@@ -725,7 +722,7 @@ mod tests {
                 future,
                 before_reset,
                 now,
-                crate::autoswap::policy::BLOCKED_PCT
+                UsageModel::WHOLE_PERCENT
             ),
             None
         );
@@ -736,7 +733,7 @@ mod tests {
                 past,
                 Some(t(9_500)),
                 now,
-                crate::autoswap::policy::BLOCKED_PCT
+                UsageModel::WHOLE_PERCENT
             ),
             None
         );
@@ -747,13 +744,7 @@ mod tests {
         let now = t(10_000);
         let reset = Some(t(9_000));
         assert_eq!(
-            is_stale_after_reset(
-                Some(100.0),
-                reset,
-                reset,
-                now,
-                crate::autoswap::policy::BLOCKED_PCT
-            ),
+            is_stale_after_reset(Some(100.0), reset, reset, now, UsageModel::WHOLE_PERCENT),
             None
         );
     }

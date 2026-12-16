@@ -295,7 +295,7 @@ fn parse_usage_windows(body: &serde_json::Value) -> Vec<UsageWindow> {
 }
 
 /// Codex says outright whether the account is limited (`limit_reached`, or
-/// `allowed: false`), so that replaces usagio's own "≥99.5% means locked"
+/// `allowed: false`), so that replaces usagio's own "used up means locked"
 /// guess. Locked: the window it names in `rate_limit_reached_type` (else the
 /// fullest one) reads 100%. Not locked: no window reads as locked, even at
 /// 99.5–100% (it shows 99%). Neither field present: the percentages stand.

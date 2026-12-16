@@ -308,6 +308,6 @@ fn rates_from_samples(
 /// Rates for one account from the on-disk usage log (last day of rows).
 pub(crate) fn rates_for(provider: &str, key: &str, now: DateTime<Utc>) -> AccountRate {
     let rows = crate::usage_log::last_n_days(&crate::usage_log::AccountKey::new(provider, key), 1);
-    let whole = super::policy::whole_percent_for(provider);
+    let whole = super::availability::UsageModel::of(provider).whole_percent;
     rates_from_samples(&rows, key, now, whole)
 }

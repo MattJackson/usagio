@@ -282,7 +282,7 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
         // for whole percents somewhere in `[p, p + 1)`, estimated from when
         // the reading first showed `p` (the last lower reading), else the
         // middle of the step.
-        let at_read = if is_active && !pending && ctx.policy.whole_percent {
+        let at_read = if is_active && !pending && ctx.policy.model.whole_percent {
             let top = pct + 1.0 - STEP_TOP_GAP;
             match (a.rate.step(id).plateau, fetched_at) {
                 (Some(p), Some(f)) if (p.pct - pct).abs() < 1e-6 && p.below_at <= f => {
@@ -311,11 +311,11 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
             lb: pct,
             resets_at,
             pending,
-            blocked: pct >= ctx.policy.blocked && !pending,
+            blocked: ctx.policy.model.is_used_up(pct) && !pending,
             est,
             proj: None,
             limit,
-            blocked_pct: ctx.policy.blocked,
+            blocked_pct: ctx.policy.model.used_up,
             binds: true,
             floored,
             lead,
@@ -417,7 +417,7 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
     let any_pending = windows.iter().any(|w| w.pending);
     let pending_would_block = windows
         .iter()
-        .any(|w| w.pending && w.lb >= ctx.policy.blocked);
+        .any(|w| w.pending && ctx.policy.model.is_used_up(w.lb));
 
     let evidence = match age_s {
         _ if !post_leave_ok => Evidence::Stale,
@@ -430,7 +430,10 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
         && !any_pending
         && !a.unverified
         && age_s.is_some_and(|s| s <= TARGET_VERIFY_MAX_AGE_S);
-    let servable = !blocked && has_reading && post_leave_ok && !any_pending;
+    let servable = super::availability::worth_landing(blocked, hard_runway)
+        && has_reading
+        && post_leave_ok
+        && !any_pending;
 
     let trigger_latched = !is_active
         && ctx

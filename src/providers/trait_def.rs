@@ -719,18 +719,12 @@ pub(crate) trait Provider: Send + Sync + 'static {
         &[]
     }
 
-    /// The percent at which a window counts as used up (blocked, never a swap
-    /// target). Whole-percent providers keep the default 100: a reading of 99
-    /// is a true value in [99, 100) with room left. A provider reporting exact
-    /// fractions overrides it.
-    fn blocked_pct(&self) -> f64 {
-        crate::autoswap::policy::BLOCKED_PCT
-    }
-
-    /// Whether usage readings are whole percents (a reading `p` is a true
-    /// value in `[p, p + 1)`). Exact-fraction providers return `false`.
-    fn whole_percent(&self) -> bool {
-        true
+    /// How this provider's readings map to room: the used-up percent `L`
+    /// and whether readings are whole percents (design §14). Whole-percent
+    /// providers keep the default (used up at 100: a reading of 99 is a true
+    /// value in [99, 100) with room left). Exact-fraction providers override.
+    fn usage_model(&self) -> crate::autoswap::availability::UsageModel {
+        crate::autoswap::availability::UsageModel::WHOLE_PERCENT
     }
 
     /// After a switch to `key`: the notice to show when a running client keeps
