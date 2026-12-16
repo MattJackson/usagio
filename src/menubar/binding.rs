@@ -1,7 +1,7 @@
 //! The binding-window indicator (which window will run out first) and its hysteresis.
 
 use super::model::{summary_pcts, weekly_only, AcctView, ProviderSection};
-use super::render::{pct, u16len};
+use super::render::{pct, pct_num, u16len};
 use chrono::{DateTime, Utc};
 
 /// The engine's view of an account row (display only).
@@ -102,7 +102,7 @@ pub(super) fn binding_title(a: &AcctView, shown: Option<crate::autoswap::WindowI
     let pct_of = |id: &str| a.windows.iter().find(|w| w.id == id).and_then(|w| w.pct);
     match shown {
         Some(crate::autoswap::WindowId::Weekly) => match pct_of("weekly") {
-            Some(p) => format!("{p:.0}%w"),
+            Some(p) => format!("{}%w", pct_num(p)),
             None => pct(pct_of("session")),
         },
         Some(crate::autoswap::WindowId::Session) => pct(pct_of("session").or(pct_of("weekly"))),
@@ -162,7 +162,7 @@ pub(super) fn binding_tooltip(a: &AcctView, now: DateTime<Utc>, trigger: f64) ->
         }
     };
     let weekly_txt = |p: Option<f64>| match p {
-        Some(v) => format!("{v:.0}%w"),
+        Some(v) => format!("{}%w", pct_num(v)),
         None => pct(None),
     };
     let first = ids.first().copied().unwrap_or("session");
