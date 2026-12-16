@@ -1,6 +1,6 @@
 //! Countdown-when-locked helper for the usagio menu redesign.
 //!
-//! When an account is fully consumed (session or weekly at ≥99.5%), the menu
+//! When an account is fully consumed (session or weekly at or above its provider's used-up percent), the menu
 //! row swaps its percentage display for a countdown to when the account is
 //! usable again. See `compute_display` for the picking logic.
 //!
@@ -408,10 +408,10 @@ mod tests {
     }
 
     #[test]
-    fn boundary_99_5_locked_is_skippable_99_4_is_not() {
-        let at = usage(Some(99.5), Some(2000), None, None);
+    fn boundary_99_locked_is_skippable_98_9_is_not() {
+        let at = usage(Some(99.0), Some(2000), None, None);
         assert!(is_locked_until_reset(&at, t(1000)));
-        let below = usage(Some(99.4), Some(2000), None, None);
+        let below = usage(Some(98.9), Some(2000), None, None);
         assert!(!is_locked_until_reset(&below, t(1000)));
     }
 
@@ -502,8 +502,8 @@ mod tests {
     }
 
     #[test]
-    fn boundary_exactly_99_5_is_locked() {
-        let u = usage(Some(99.5), Some(2000), None, None);
+    fn boundary_exactly_99_is_locked() {
+        let u = usage(Some(99.0), Some(2000), None, None);
         assert_eq!(
             compute_display(&u, t(1000)),
             DisplayState::Locked {
@@ -513,13 +513,28 @@ mod tests {
         );
     }
 
+    /// An exact-fraction provider (Antigravity, 99.99) is not used up at
+    /// 99.71%: the menu must agree with the swap engine.
     #[test]
-    fn boundary_99_4_is_not_locked() {
-        let u = usage(Some(99.4), Some(2000), None, None);
+    fn provider_used_up_percent_decides_the_lock() {
+        let mut u = usage(Some(99.71), Some(2000), None, None);
+        u.locked_pct = 99.99;
+        assert!(!is_locked_until_reset(&u, t(1000)));
+        assert!(matches!(
+            compute_display(&u, t(1000)),
+            DisplayState::Usage { .. }
+        ));
+        u.session_pct = Some(100.0);
+        assert!(is_locked_until_reset(&u, t(1000)));
+    }
+
+    #[test]
+    fn boundary_98_9_is_not_locked() {
+        let u = usage(Some(98.9), Some(2000), None, None);
         assert_eq!(
             compute_display(&u, t(1000)),
             DisplayState::Usage {
-                session_pct: Some(99.4),
+                session_pct: Some(98.9),
                 weekly_pct: None
             }
         );
