@@ -218,12 +218,16 @@ fn run_cycle_reports_the_trigger_it_dispatched_on() {
             run_cycle(&mut guards, false, opts).1
         };
         let mut st = State::default();
-        assert_eq!(trigger(&st, &LoopOpts::default()), 99.0, "default trigger");
+        assert_eq!(
+            trigger(&st, &LoopOpts::default()),
+            100.0,
+            "no cap by default"
+        );
 
         st.trigger_pct = Some(80.0);
         assert_eq!(
             trigger(&st, &LoopOpts::default()),
-            99.0,
+            100.0,
             "a saved trigger from older versions is ignored"
         );
         let watch = LoopOpts {

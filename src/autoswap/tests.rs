@@ -103,9 +103,10 @@ fn snap(now: DateTime<Utc>, active: &str, accounts: Vec<AccountIn>) -> Snapshot 
         memory: SwapMemory::default(),
         // The arm tables read percents as exact: whole-percent stepping has
         // its own tests (and the simulator reads whole percents).
-        policy: Policy {
-            whole_percent: false,
-            ..Policy::new(95.0, 95.0)
+        policy: {
+            let mut p = Policy::new(95.0, 95.0);
+            p.whole_percent = false;
+            p
         },
         sleep: Vec::new(),
     }
@@ -399,16 +400,18 @@ fn t24_drain_gain_rule_supersedes_5pt() {
             now,
             "act",
             vec![
-                acct("act", 10.0, 98.0, now - Duration::seconds(20)),
+                // About to run out: 99.9 + 20 s at 0.25/min, plus the next
+                // check and the swap, reaches 100.
+                acct("act", 10.0, 99.9, now - Duration::seconds(20)),
                 acct("cand", 10.0, cand_w, now - Duration::seconds(20)),
             ],
         )
     };
-    let d = decide(&mk(97.0));
-    assert!(switched(&d).is_none(), "97: 4 min of hard runway < 5");
+    let d = decide(&mk(99.0));
+    assert!(switched(&d).is_none(), "99: 4 min of hard runway < 5");
     assert_eq!(d.reason, Reason::Draining);
-    let d = decide(&mk(94.0));
-    assert_eq!(switched(&d), Some(("cand", Kind::Drain)), "94: 16 min ≥ 5");
+    let d = decide(&mk(97.0));
+    assert_eq!(switched(&d), Some(("cand", Kind::Drain)), "97: 12 min ≥ 5");
     let d = decide(&mk(90.0));
     assert_eq!(switched(&d), Some(("cand", Kind::Trigger)), "90: Ready");
 }
@@ -646,7 +649,7 @@ fn t14_b9_pick_leaves_only_on_real_reading() {
 }
 
 #[test]
-fn t15_b9_held_pick_leaves_at_real_99() {
+fn t15_b9_held_pick_leaves_at_real_100() {
     let now = at(12, 0, 0);
     let mut s = snap(
         now,
@@ -658,9 +661,12 @@ fn t15_b9_held_pick_leaves_at_real_99() {
     );
     s.manual = pick("dev4", now - Duration::hours(1), Tier::Draining);
     let d = decide(&s);
-    assert!(assessed(&s, "dev4").max_est() > 99.0);
-    assert_eq!(d.reason, Reason::ManualHold, "est 99.2: {d:?}");
+    assert!(assessed(&s, "dev4").max_est() > 98.5);
+    assert_eq!(d.reason, Reason::ManualHold, "est 98.8: {d:?}");
+    // 99 still has room (whole percents): the hold rides on.
     s.accounts[0] = acct("dev4", 20.0, 99.0, now);
+    assert_eq!(decide(&s).reason, Reason::ManualHold);
+    s.accounts[0] = acct("dev4", 20.0, 100.0, now);
     let d = decide(&s);
     assert_eq!(switched(&d), Some(("dev8", Kind::Serve)), "{d:?}");
 }
@@ -1252,13 +1258,13 @@ fn a_429_near_the_trigger_moves_nobody() {
 fn banded_account_that_resets_soonest_is_used_in_drain_mode() {
     // Flip of `reactive_swap_drains_a_banded_account_that_resets_soonest`: a
     // banded account (too close to the trigger to be Ready) is used by the
-    // drain exit once the active account reads 98.
+    // drain exit once the active account is about to run out.
     let now = at(12, 0, 0);
     let s = snap(
         now,
         "act",
         vec![
-            acct("act", 20.0, 98.0, now - Duration::seconds(30)),
+            acct("act", 20.0, 99.8, now - Duration::seconds(30)),
             acct("banded", 20.0, 93.0, now - Duration::seconds(30))
                 .wreset(Some(now + Duration::hours(3))),
         ],
@@ -1321,7 +1327,7 @@ fn a_post_leave_reading_allows_returning() {
 }
 
 #[test]
-fn hold_lets_go_exactly_at_99_on_a_real_reading() {
+fn hold_lets_go_exactly_at_100_on_a_real_reading() {
     let now = at(12, 0, 0);
     let mk = |w: f64| {
         let mut s = snap(
@@ -1336,8 +1342,9 @@ fn hold_lets_go_exactly_at_99_on_a_real_reading() {
         s
     };
     assert_eq!(decide(&mk(98.0)).reason, Reason::ManualHold);
-    assert_eq!(decide(&mk(98.9)).reason, Reason::ManualHold);
-    assert_eq!(switched(&decide(&mk(99.0))), Some(("tgt", Kind::Serve)));
+    assert_eq!(decide(&mk(99.0)).reason, Reason::ManualHold);
+    assert_eq!(decide(&mk(99.9)).reason, Reason::ManualHold);
+    assert_eq!(switched(&decide(&mk(100.0))), Some(("tgt", Kind::Serve)));
 }
 
 #[test]
@@ -2337,8 +2344,15 @@ fn exact_fraction_provider_keeps_an_account_with_room_left() {
             acct("soon", 0.0, 100.0, now).wreset(Some(now + Duration::hours(13))),
         ]
     };
-    // Whole-percent default: 99.38 counts as blocked and Prepare moves.
-    let d = decide(&snap(now, "act", accounts()));
+    // Whole-percent default (used up at 100): a reading of 99 still has
+    // room, so it stays too.
+    let mut s = snap(now, "act", accounts());
+    s.accounts[0].weekly.as_mut().unwrap().pct = 99.0;
+    let d = decide(&s);
+    assert_eq!(switched(&d), None, "{d:?}");
+    assert!(!assessed(&s, "act").windows.iter().any(|w| w.blocked));
+    s.accounts[0].weekly.as_mut().unwrap().pct = 100.0;
+    let d = decide(&s);
     assert_eq!(switched(&d), Some(("soon", Kind::Prepare)), "{d:?}");
     // Exact-fraction provider: it has room, so it stays.
     let mut s = snap(now, "act", accounts());
@@ -2352,4 +2366,97 @@ fn exact_fraction_provider_keeps_an_account_with_room_left() {
     s.accounts[0].weekly.as_mut().unwrap().pct = 99.995;
     let d = decide(&s);
     assert_eq!(switched(&d), Some(("soon", Kind::Prepare)), "{d:?}");
+}
+
+// --- 1.2.8 runway rule -------------------------------------------------------
+
+/// A whole-percent trickle (0.01/min) read every minute: the 30-minute
+/// sample rate is rounding noise, the step edges measure the true pace.
+#[test]
+fn whole_percent_step_rate_is_measured_between_edges() {
+    let t0 = at(10, 0, 0);
+    let pts: Vec<Point> = (0..=200)
+        .map(|m| Point {
+            t: (t0 + Duration::minutes(m)).timestamp(),
+            session: Some(0.0),
+            weekly: Some((97.5 + 0.01 * m as f64).floor()),
+        })
+        .collect();
+    let now = t0 + Duration::minutes(200);
+    let r = rates_from_points(&pts, now, true);
+    let step = r.step(WindowId::Weekly);
+    let rate = step.rate.expect("two edges: 98 at 50 min, 99 at 150 min");
+    assert!((rate - 0.01).abs() < 1e-9, "{rate}");
+    assert_eq!(step.peak, None, "edges are 100 min apart");
+    let p = step.plateau.expect("plateau at 99");
+    assert_eq!(p.pct, 99.0);
+    assert_eq!(p.below_at, (t0 + Duration::minutes(149)).timestamp());
+    assert!((r.lead(WindowId::Weekly) - 0.01).abs() < 1e-9);
+    // Exact providers keep no step facts.
+    assert_eq!(
+        rates_from_points(&pts, now, false).step(WindowId::Weekly),
+        Default::default()
+    );
+}
+
+/// The whole-percent estimate starts from when the reading first showed its
+/// value: a fresh 99 has a point of room, a 99 held for most of a step at
+/// the measured pace is about to run out.
+#[test]
+fn whole_percent_active_leaves_near_the_end_of_the_last_step() {
+    let now = at(12, 0, 0);
+    let mk = |since_min: i64| {
+        let mut a = acct("act", 0.0, 99.0, now - Duration::seconds(30));
+        a.rate.weekly = Some(0.0);
+        a.rate.session = Some(0.0);
+        a.rate.step_weekly = super::rates::StepInfo {
+            rate: Some(0.01),
+            peak: None,
+            plateau: Some(super::rates::Plateau {
+                pct: 99.0,
+                below_at: (now - Duration::minutes(since_min)).timestamp(),
+            }),
+        };
+        let mut s = snap(
+            now,
+            "act",
+            vec![a, acct("tgt", 0.0, 10.0, now - Duration::seconds(30))],
+        );
+        s.policy = Policy::new(policy::NO_CAP_PCT, policy::NO_CAP_PCT);
+        s
+    };
+    // 50 min into the step: ~99.5, stays.
+    let d = decide(&mk(50));
+    assert!(switched(&d).is_none(), "{d:?}");
+    assert!(!assessed(&mk(50), "act").blocked, "99 is not used up");
+    // 99.6 min in: 99.996 + the next check and the swap reach 100.
+    assert_eq!(switched(&decide(&mk(100))), Some(("tgt", Kind::Trigger)));
+    // Exact readings are taken as they are: 99 has a point left.
+    let mut s = mk(100);
+    s.policy.whole_percent = false;
+    assert!(switched(&decide(&s)).is_none());
+}
+
+/// The runway check: half the runway to the limit, never sooner than 30 s.
+#[test]
+fn active_check_is_half_the_runway() {
+    let now = at(12, 0, 0);
+    let mut s = snap(
+        now,
+        "act",
+        vec![
+            acct("act", 80.0, 10.0, now).rate(1.0, 0.0),
+            acct("tgt", 0.0, 10.0, now),
+        ],
+    );
+    s.policy = Policy::new(policy::NO_CAP_PCT, policy::NO_CAP_PCT);
+    s.policy.whole_percent = false;
+    // 20 points at 1.0 × 1.25 = 16 min of runway: check in 8 min.
+    let d = decide(&s);
+    let m = (d.active_check_at.unwrap() - now).num_seconds();
+    assert!((m - 480).abs() <= 1, "{m}");
+    // Close to the end the fast floor applies.
+    s.accounts[0].session.as_mut().unwrap().pct = 99.0;
+    let d = decide(&s);
+    assert_eq!((d.active_check_at.unwrap() - now).num_seconds(), 30);
 }
