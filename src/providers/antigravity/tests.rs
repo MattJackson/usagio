@@ -883,3 +883,12 @@ fn blocked_threshold_is_near_the_exact_limit() {
     assert!((AntigravityProvider.blocked_pct() - 99.9).abs() < 1e-9);
     assert!(AntigravityProvider.blocked_pct() > crate::autoswap::policy::BLOCKED_PCT);
 }
+
+/// A running agy never re-reads the keychain, so a swap tells the user to
+/// restart it with `agy -c` (which resumes the conversation).
+#[test]
+fn restart_notice_names_the_account_and_agy_c() {
+    let msg = restart_notice_text("next@example.com");
+    assert!(msg.contains("next@example.com"));
+    assert!(msg.contains("`agy -c`"));
+}

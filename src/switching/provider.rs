@@ -326,7 +326,7 @@ fn commit_provider_switch_guarded(
             .handoff_client(&identity, drain_token.as_deref())
             .map_err(|error| anyhow!("credentials saved; client handoff will retry: {error}"))?;
     }
-    with_state_lock(|_| {
+    let (key, changed) = with_state_lock(|_| {
         let mut state = State::load()?;
         let accounts = state.provider_accounts_mut(slug);
         let pending = accounts
@@ -400,11 +400,25 @@ fn commit_provider_switch_guarded(
         if manual {
             log_manual_switch(slug, prev.as_deref(), &acct.key);
         }
+        let changed = prev
+            .as_deref()
+            .is_none_or(|p| !p.eq_ignore_ascii_case(&acct.key));
         if let Some(prev) = prev.filter(|p| !p.eq_ignore_ascii_case(&acct.key)) {
             reset_usage_fetch_tracker(&fetch_tracker_key(slug, &prev));
         }
-        Ok(Some(acct.key))
-    })
+        Ok((acct.key, changed))
+    })?;
+    // A client that keeps its login in memory (agy) stays on the old account
+    // until restarted: tell the user how to pick up the new one.
+    if changed {
+        if let Some(msg) = provider.restart_notice(&key) {
+            logging::log(&format!(
+                "event=client_restart_notice provider={slug} account={key}"
+            ));
+            crate::notifications::notify(&msg);
+        }
+    }
+    Ok(Some(key))
 }
 
 /// Phase 1 of a switch (no lock): make the target's token usable and resolve

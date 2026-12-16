@@ -22,9 +22,10 @@
 //! OAuth client, which rejects usagio's refresh tokens (`unauthorized_client`).
 //! Without the flag agy loads it as a consumer token ("keyringAuth: loaded
 //! token") and refreshes it with `api::CLIENT_ID`, the client usagio uses.
-//! A running agy notices the item change and reloads its in-memory session
-//! (its log line "Stored token metadata changed externally; updating
-//! in-memory auth session"); a new `agy` simply reads the item at startup.
+//! A new `agy` reads the item at startup. A running agy CLI does not: it
+//! keeps its login in memory (the "Stored token changed externally" reload
+//! lives only in agy's IDE language server), so after a switch usagio tells
+//! the user to restart it with `agy -c` (`Provider::restart_notice`).
 //!
 //! Refresh: Google's token endpoint with agy's consumer OAuth client
 //! (`api::CLIENT_ID`). Its installed-app client secret is not in this source:
@@ -312,6 +313,13 @@ impl Provider for AntigravityProvider {
     /// only a window within a tenth of a point of the limit is used up.
     fn blocked_pct(&self) -> f64 {
         99.9
+    }
+
+    /// A running agy CLI keeps its login in memory: it never re-reads the
+    /// keychain mid-session (only agy's IDE language server does), so it stays
+    /// on the old account until restarted.
+    fn restart_notice(&self, key: &str) -> Option<String> {
+        agy_running().then(|| restart_notice_text(key))
     }
 
     fn window_order(&self) -> &'static [&'static str] {
@@ -630,4 +638,23 @@ impl ContextSource for AntigravityProvider {
     fn context_aliases(&self) -> &'static [&'static str] {
         &["agy"]
     }
+}
+
+/// The notice for a running agy after a switch to `key`.
+fn restart_notice_text(key: &str) -> String {
+    format!(
+        "Antigravity switched to {key}. Running agy sessions stay on the old \
+         account: quit agy and run `agy -c` to continue on {key}."
+    )
+}
+
+/// Whether an `agy` process is running (exact process-name match).
+fn agy_running() -> bool {
+    if !slot_supported() {
+        return false;
+    }
+    std::process::Command::new("pgrep")
+        .args(["-x", "agy"])
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
