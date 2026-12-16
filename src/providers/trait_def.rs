@@ -734,6 +734,15 @@ pub(crate) trait Provider: Send + Sync + 'static {
         None
     }
 
+    /// Whether a window's usage can only rise until its reset. When `true`, a
+    /// reading lower than the cached one for the same window and the same
+    /// reset time is a stale answer and the cached value is kept
+    /// (`rows::keep_higher_same_window`). `false` (the default) takes every
+    /// reading as it comes.
+    fn usage_only_rises(&self) -> bool {
+        false
+    }
+
     /// The bundled 16px PNG shown beside this provider's rows, if any.
     fn icon_png16(&self) -> Option<&'static [u8]> {
         None
