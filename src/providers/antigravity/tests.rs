@@ -120,6 +120,8 @@ fn patch_keeps_encoding_and_metadata_and_refresh_token() {
     assert_eq!(d.json["token"]["token_type"], "Bearer");
     assert_eq!(d.json["token"]["expires_in"], 3599);
     assert_eq!(d.json["auth_method"], "consumer");
+    // Unflagged: agy refreshes it with the consumer client usagio uses.
+    assert!(d.json.get("unified").is_none());
     assert_eq!(d.json["id_token_email"], "user@example.com");
     // Expiry is a Go-parseable RFC 3339 timestamp about an hour out.
     let exp = expires_at(&d).unwrap();
@@ -817,4 +819,58 @@ fn skill_lines_match_agys_prompt() {
     assert_eq!(pairs[1], ("description".to_string(), "one two".to_string()));
     assert_eq!(body, "B");
     assert!(frontmatter("---\nunterminated").is_none());
+}
+
+/// Current agy reads only `gemini`/`antigravity-unified`; a switch that wrote
+/// only the legacy item left agy signed in to the old account.
+#[test]
+fn switch_targets_the_item_current_agy_reads() {
+    assert_eq!(KEYRING_SERVICE, "gemini");
+    assert_eq!(KEYRING_ACCOUNT_UNIFIED, "antigravity-unified");
+    assert_eq!(KEYRING_ACCOUNT_LEGACY, "antigravity");
+}
+
+#[test]
+fn unified_item_wins_and_legacy_is_the_fallback() {
+    let u = agy_blob("new@example.com", "ya29.u", "1//u", &far_future());
+    let l = agy_blob("old@example.com", "ya29.l", "1//l", &far_future());
+    let got = pick_slot(Some(u.clone()), || {
+        panic!("legacy read when unified exists")
+    })
+    .unwrap();
+    assert_eq!(got.as_deref(), Some(u.as_str()));
+    assert_eq!(
+        pick_slot(None, || Ok(Some(l.clone()))).unwrap(),
+        Some(l.clone())
+    );
+    assert_eq!(
+        pick_slot(Some("  ".into()), || Ok(Some(l.clone()))).unwrap(),
+        Some(l)
+    );
+    assert_eq!(pick_slot(None, || Ok(None)).unwrap(), None);
+}
+
+/// agy's unified sign-in mints tokens for a second OAuth client; the consumer
+/// client answers them with `unauthorized_client`. That must move refresh on
+/// to the next client, not flag the account for re-login.
+#[test]
+fn refresh_rejections_pick_the_next_secret_client_or_give_up() {
+    use api::{classify_rejection, Attempt};
+    assert!(matches!(
+        classify_rejection(r#"{"error":"invalid_client"}"#),
+        Attempt::WrongSecret
+    ));
+    assert!(matches!(
+        classify_rejection(r#"{"error":"unauthorized_client","error_description":"Unauthorized"}"#),
+        Attempt::WrongClient
+    ));
+    assert!(matches!(
+        classify_rejection(r#"{"error":"invalid_grant"}"#),
+        Attempt::Done(Err(ProviderError::Auth))
+    ));
+    assert!(matches!(
+        classify_rejection("{}"),
+        Attempt::Done(Err(ProviderError::Other(_)))
+    ));
+    assert_ne!(api::CLIENT_ID, api::UNIFIED_CLIENT_ID);
 }
