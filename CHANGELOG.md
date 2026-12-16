@@ -5,6 +5,12 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.8] - 2026-12-15
+
+### Fixed
+
+- Antigravity percentages kept jumping (99.4% → 100% → 99.4%) and usagio swapped onto accounts that were really used up, then straight back off. Google's quota API answers from copies that lag: seconds apart the same account reads "used up" and then an older 99.x%. A window's usage only rises until its reset, so for Antigravity usagio now keeps the higher reading for the same reset time; a real reset (new reset time) still shows at once.
+
 ## [1.2.7] - 2026-12-15
 
 ### Fixed
