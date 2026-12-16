@@ -18,8 +18,28 @@ env:
   BIN: usagio
 
 jobs:
+  # Release order is dev -> qa -> main, each PR gated on green CI (repo
+  # ruleset). A tag may only release a commit that is already on main, so
+  # nothing reaches a release (or the Homebrew tap) without passing qa and main.
+  gate:
+    name: Tag is on main
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse tags whose commit is not on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...main" -q .status)"
+          case "$status" in
+            identical|ahead) echo "v-tag commit ${GITHUB_SHA} is on main" ;;
+            *) echo "::error::tag ${GITHUB_REF_NAME} points at ${GITHUB_SHA}, which is not on main (compare: $status). Promote dev -> qa -> main first."; exit 1 ;;
+          esac
+
   build-macos:
     name: Build universal macOS binary and publish release
+    needs: gate
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -293,6 +313,7 @@ jobs:
 
   build-linux:
     name: Build Linux binary and publish release asset
+    needs: gate
     # Pinned to 22.04 (glibc 2.35), NOT ubuntu-latest (24.04 = glibc 2.39):
     # the release binary dynamically links glibc, so building on the newest
     # runner raises the required GLIBC version and the binary then refuses to
@@ -392,6 +413,7 @@ jobs:
 
   build-windows:
     name: Build Windows binary and publish release asset
+    needs: gate
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
