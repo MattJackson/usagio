@@ -11,7 +11,11 @@
 
 use chrono::{DateTime, Duration, Utc};
 
-pub(crate) const LOCKED_THRESHOLD_PCT: f64 = 99.5;
+/// The default used-up percent (whole-percent providers). Every provider's
+/// real value comes from one place, `Provider::blocked_pct` via
+/// [`crate::autoswap::policy::blocked_pct_for`], shared by the swap engine,
+/// the menu and the poll.
+pub(crate) const LOCKED_THRESHOLD_PCT: f64 = crate::autoswap::policy::BLOCKED_PCT;
 
 #[derive(Clone, Debug)]
 pub(crate) struct AccountUsage {
@@ -22,6 +26,9 @@ pub(crate) struct AccountUsage {
     /// When the cached usage values were fetched. Used to detect a stale
     /// cache that predates a reset boundary (see `DisplayState::StaleAfterReset`).
     pub(crate) fetched_at: Option<DateTime<Utc>>,
+    /// The percent at which a window shows as used up for this account's
+    /// provider (`autoswap::policy::blocked_pct_for`).
+    pub(crate) locked_pct: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,8 +64,13 @@ pub(crate) fn compute_display(usage: &AccountUsage, now: DateTime<Utc>) -> Displ
     // A window is "blocking" only if it's over the threshold AND its reset is
     // still in the future. Stale reset times (past) are treated as unlocked
     // since data is presumed stale — the next refresh will correct it.
-    let session_blocking = is_blocking(usage.session_pct, usage.session_reset, now);
-    let weekly_blocking = is_blocking(usage.weekly_pct, usage.weekly_reset, now);
+    let session_blocking = is_blocking(
+        usage.session_pct,
+        usage.session_reset,
+        now,
+        usage.locked_pct,
+    );
+    let weekly_blocking = is_blocking(usage.weekly_pct, usage.weekly_reset, now, usage.locked_pct);
 
     match (session_blocking, weekly_blocking) {
         (Some(s), Some(w)) => {
@@ -97,9 +109,15 @@ pub(crate) fn compute_display(usage: &AccountUsage, now: DateTime<Utc>) -> Displ
                 usage.session_reset,
                 usage.fetched_at,
                 now,
+                usage.locked_pct,
             );
-            let weekly_stale =
-                is_stale_after_reset(usage.weekly_pct, usage.weekly_reset, usage.fetched_at, now);
+            let weekly_stale = is_stale_after_reset(
+                usage.weekly_pct,
+                usage.weekly_reset,
+                usage.fetched_at,
+                now,
+                usage.locked_pct,
+            );
 
             match (session_stale, weekly_stale) {
                 (Some(reset), _) => DisplayState::StaleAfterReset {
@@ -124,7 +142,7 @@ pub(crate) fn compute_display(usage: &AccountUsage, now: DateTime<Utc>) -> Displ
 /// is usable again, so callers must not present one as a countdown.
 pub(crate) fn has_indefinite_block(u: &AccountUsage) -> bool {
     let unknown = |pct: Option<f64>, reset: Option<DateTime<Utc>>| {
-        pct.is_some_and(|p| p >= LOCKED_THRESHOLD_PCT) && reset.is_none()
+        pct.is_some_and(|p| p >= u.locked_pct) && reset.is_none()
     };
     unknown(u.session_pct, u.session_reset) || unknown(u.weekly_pct, u.weekly_reset)
 }
@@ -133,10 +151,11 @@ fn is_blocking(
     pct: Option<f64>,
     reset: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
+    locked: f64,
 ) -> Option<DateTime<Utc>> {
     let pct = pct?;
     let reset = reset?;
-    if pct >= LOCKED_THRESHOLD_PCT && reset > now {
+    if pct >= locked && reset > now {
         Some(reset)
     } else {
         None
@@ -162,8 +181,8 @@ fn is_blocking(
 /// never skip the ACTIVE account — its adopt/CAS keeps the vendor slot in sync
 /// regardless of lock state.
 pub(crate) fn is_locked_until_reset(u: &AccountUsage, now: DateTime<Utc>) -> bool {
-    is_blocking(u.session_pct, u.session_reset, now).is_some()
-        || is_blocking(u.weekly_pct, u.weekly_reset, now).is_some()
+    is_blocking(u.session_pct, u.session_reset, now, u.locked_pct).is_some()
+        || is_blocking(u.weekly_pct, u.weekly_reset, now, u.locked_pct).is_some()
 }
 
 /// Mirrors `is_blocking`, but for the *already-reset* case: the reset time
@@ -174,11 +193,12 @@ fn is_stale_after_reset(
     reset: Option<DateTime<Utc>>,
     fetched_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
+    locked: f64,
 ) -> Option<DateTime<Utc>> {
     let pct = pct?;
     let reset = reset?;
     let fetched_at = fetched_at?;
-    if pct >= LOCKED_THRESHOLD_PCT && reset <= now && fetched_at < reset {
+    if pct >= locked && reset <= now && fetched_at < reset {
         Some(reset)
     } else {
         None
@@ -336,6 +356,7 @@ mod tests {
             weekly_pct: wp,
             weekly_reset: wr.map(t),
             fetched_at: None,
+            locked_pct: LOCKED_THRESHOLD_PCT,
         }
     }
 
@@ -353,6 +374,7 @@ mod tests {
             weekly_pct: wp,
             weekly_reset: wr.map(t),
             fetched_at: Some(t(fetched_at)),
+            locked_pct: LOCKED_THRESHOLD_PCT,
         }
     }
 
@@ -654,28 +676,28 @@ mod tests {
         let before_reset = Some(t(8_000));
         // All true: locked pct, reset passed, fetched before reset.
         assert_eq!(
-            is_stale_after_reset(Some(100.0), past, before_reset, now),
+            is_stale_after_reset(Some(100.0), past, before_reset, now, LOCKED_THRESHOLD_PCT),
             past
         );
         // pct below threshold -> not stale even though reset passed and fetch predates it.
         assert_eq!(
-            is_stale_after_reset(Some(50.0), past, before_reset, now),
+            is_stale_after_reset(Some(50.0), past, before_reset, now, LOCKED_THRESHOLD_PCT),
             None
         );
         // Reset still in the future -> still locked, not stale.
         let future = Some(t(20_000));
         assert_eq!(
-            is_stale_after_reset(Some(100.0), future, before_reset, now),
+            is_stale_after_reset(Some(100.0), future, before_reset, now, LOCKED_THRESHOLD_PCT),
             None
         );
         // Low pct AND future reset, fetch predates reset -> not stale.
         assert_eq!(
-            is_stale_after_reset(Some(50.0), future, before_reset, now),
+            is_stale_after_reset(Some(50.0), future, before_reset, now, LOCKED_THRESHOLD_PCT),
             None
         );
         // Fetched after the reset -> reading is fresh, not stale.
         assert_eq!(
-            is_stale_after_reset(Some(100.0), past, Some(t(9_500)), now),
+            is_stale_after_reset(Some(100.0), past, Some(t(9_500)), now, LOCKED_THRESHOLD_PCT),
             None
         );
     }
@@ -684,6 +706,9 @@ mod tests {
     fn stale_after_reset_fetch_exactly_at_reset_is_fresh() {
         let now = t(10_000);
         let reset = Some(t(9_000));
-        assert_eq!(is_stale_after_reset(Some(100.0), reset, reset, now), None);
+        assert_eq!(
+            is_stale_after_reset(Some(100.0), reset, reset, now, LOCKED_THRESHOLD_PCT),
+            None
+        );
     }
 }

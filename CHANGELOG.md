@@ -5,6 +5,13 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.7] - 2026-12-15
+
+### Fixed
+
+- The menu still showed an Antigravity account with room left (e.g. 99.71% weekly) as used up and rounded it to "100%", and usagio stopped re-reading such inactive accounts until their reset: the menu and the poll used their own 99.5% cutoff, separate from the swap engine's. Each provider's used-up percent now comes from one place (`Provider::blocked_pct`), shared by the swap engine, the menu and the poll. Antigravity's is now 99.99%, since Google only refuses at 100%.
+- A fractional reading just under 100% shows one decimal, rounded down (99.7%), instead of rounding up to "100%".
+
 ## [1.2.6] - 2026-12-15
 
 ### Fixed

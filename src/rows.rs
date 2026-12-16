@@ -176,6 +176,7 @@ pub(crate) fn row_to_account_usage(r: &Row) -> countdown::AccountUsage {
         weekly_pct: r.weekly.pct,
         weekly_reset: r.weekly.resets_at,
         fetched_at: r.fetched_at.and_then(|t| DateTime::from_timestamp(t, 0)),
+        locked_pct: crate::autoswap::policy::blocked_pct_for(&r.provider_id),
     }
 }
 
@@ -184,7 +185,7 @@ pub(crate) fn row_to_account_usage(r: &Row) -> countdown::AccountUsage {
 /// seconds → `DateTime`). Used by the usage poll to decide, per
 /// account, whether the account is locked-until-reset and can skip its network
 /// refresh this cycle.
-pub(crate) fn cached_to_account_usage(cu: &CachedUsage) -> countdown::AccountUsage {
+pub(crate) fn cached_to_account_usage(cu: &CachedUsage, slug: &str) -> countdown::AccountUsage {
     let parse = |s: &Option<String>| {
         s.as_deref()
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -196,6 +197,7 @@ pub(crate) fn cached_to_account_usage(cu: &CachedUsage) -> countdown::AccountUsa
         weekly_pct: cu.weekly_pct,
         weekly_reset: parse(&cu.weekly_reset),
         fetched_at: DateTime::from_timestamp(cu.fetched_at, 0),
+        locked_pct: crate::autoswap::policy::blocked_pct_for(slug),
     }
 }
 
