@@ -1694,7 +1694,7 @@ fn random_fleets_hold_i1_i2_i4_and_never_nan() {
 }
 
 // ---------------------------------------------------------------------------
-// Runway model (1.2.8): leave just before the account would run out
+// Runway model (1.2.9): leave just before the account would run out
 // ---------------------------------------------------------------------------
 
 /// One modeled run of the runway rule: the active `act` burns at

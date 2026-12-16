@@ -2368,7 +2368,7 @@ fn exact_fraction_provider_keeps_an_account_with_room_left() {
     assert_eq!(switched(&d), Some(("soon", Kind::Prepare)), "{d:?}");
 }
 
-// --- 1.2.8 runway rule -------------------------------------------------------
+// --- 1.2.9 runway rule -------------------------------------------------------
 
 /// A whole-percent trickle (0.01/min) read every minute: the 30-minute
 /// sample rate is rounding noise, the step edges measure the true pace.
