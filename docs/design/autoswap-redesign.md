@@ -974,3 +974,48 @@ hundredths): see the PR for the table. Gates: a 0.01/min weekly trickle leaves a
 0.5/min and 2/min session burns leave late (≥ 98.5% and ≥ 96–97%) with no refusal and one switch; a burst from
 idle is refused at most once and then served; with no target the account is used to the end (one refusal, no
 move).
+
+---
+
+## 14. 1.2.9: one availability model, consumed by every reader
+
+**Problem.** "Is this account used up / worth switching to?" was answered in many places, each with its own
+threshold: the engine (`Policy.blocked`), the countdown (`AccountUsage.locked_pct`), the menu rows
+(`WindowView.blocked`), the tray title (`blocking_pct(a) < blocked_pct_for(..)` → "Switch"), manual-pick tiers
+(`tier_for(pct, trigger, blocked)`), the poll (`active_cache_lb_blocked(.., blocked)`) and the old fixed trigger
+(`State::trigger` / `TRIGGER_PCT`). They drifted: with an Antigravity account at 99.9696% weekly (0.03% left) the
+engine rightly never switched there, while the tray said "Switch" forever.
+
+**Model.** Two layers, both in `autoswap::availability`; every reader asks them and none compares a percent to a
+number of its own.
+
+1. **`UsageModel`** — how a provider's readings map to room (`Provider::usage_model()`, replacing
+   `blocked_pct()` and `whole_percent()`):
+   - `used_up` = `L` (100 for whole-percent providers, 99.99 for Antigravity) and `whole_percent`.
+   - `is_used_up(pct)` ⇔ `pct ≥ L` — the only "blocked / locked" test in the code base (engine lower bound,
+     countdown lock, menu row lock, poll skip of an lb-blocked account, recovery title).
+   - `pick_tier(pct)` — a manual pick is Blocked when used up, held (Draining) within `PICK_HOLD_PTS` of `L`,
+     else Ready.
+   - `UsageModel::of(slug)` looks it up; tests use the `WHOLE_PERCENT` / `EXACT` constants.
+2. **Account availability** — the engine's assessment (`assess`, §3.3 and §13) of one account: the true-now
+   estimate, runway at its rate, "leave now" (active) and **"worth switching to"**:
+   `worth_landing = !used_up && runway to L at the floored rate ≥ MIN_DRAIN_LANDING_MIN`. The engine's Serve
+   targets (`servable`) require it, and `availability::worth_switching_to(&AccountIn, model, now)` exposes the
+   same assessment to the menu. Ready targets keep the stricter `MIN_LANDING_MIN`.
+
+**Readers.**
+
+| Reader | Asks |
+|---|---|
+| Engine (`assess`, `Policy.model`) | `UsageModel` for `L` and whole percents; computes the availability |
+| Countdown (`AccountUsage.model`) | `is_used_up` for Locked / StaleAfterReset / indefinite blocks |
+| Menu rows (`WindowView.model`) and binding display (`AcctView.model`) | `is_used_up`; the binding window's limit is `L` |
+| Tray title (`recovery_status`) | "Switch" only when `worth_switching_to`; an account with room too small to land on counts toward the 🔒 countdown with its fullest window's reset |
+| Manual pick (`pick_tier`, settle, release) | `UsageModel::pick_tier` |
+| Poll (active fetch skip) | `is_used_up` via the countdown's lock |
+| Cadence / poll floor | the engine's `active_check_at` (§13) |
+
+Deleted: `policy::BLOCKED_PCT`, `blocked_pct_for`, `whole_percent_for`, `pick_hold_pct_for`,
+`Provider::blocked_pct`, `Provider::whole_percent`, `AccountUsage.locked_pct`, `WindowView.blocked`,
+`AcctView.trigger`, `manual_pick::tier_for`, `poll::active_cache_lb_blocked`'s threshold parameter,
+`State::trigger`, `TRIGGER_PCT`.
