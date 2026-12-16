@@ -727,6 +727,13 @@ pub(crate) trait Provider: Send + Sync + 'static {
         crate::autoswap::policy::BLOCKED_PCT
     }
 
+    /// After a switch to `key`: the notice to show when a running client keeps
+    /// its old login in memory and must be restarted to use the new one.
+    /// `None` (the default) when clients pick up the swap on their own.
+    fn restart_notice(&self, _key: &str) -> Option<String> {
+        None
+    }
+
     /// The bundled 16px PNG shown beside this provider's rows, if any.
     fn icon_png16(&self) -> Option<&'static [u8]> {
         None
