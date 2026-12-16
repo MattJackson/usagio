@@ -12,6 +12,7 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use rand::{Rng, SeedableRng};
 
 use super::assess::Assessed;
+use super::availability::UsageModel;
 use super::memory::{ChangeKind, SwapMemory};
 use super::rates::{rates_from_points, Point};
 use super::shell::{decide_with_reads, Budget, ReadResult};
@@ -227,13 +228,18 @@ fn quant(p: f64, exact: bool) -> f64 {
 }
 
 impl World {
+    /// The sim provider's availability model.
+    fn model(&self) -> UsageModel {
+        if self.sc.exact {
+            UsageModel::EXACT
+        } else {
+            UsageModel::WHOLE_PERCENT
+        }
+    }
+
     /// The used-up percent the sim's provider reports (`L`).
     fn l(&self) -> f64 {
-        if self.sc.exact {
-            99.99
-        } else {
-            policy::BLOCKED_PCT
-        }
+        self.model().used_up
     }
 
     fn idx(&self, key: &str) -> usize {
@@ -461,21 +467,16 @@ impl World {
                 self.trace
                     .fetches
                     .push((now, self.active.clone(), "ok".into(), "active"));
+                let model = self.model();
                 // Settle a manual pick on its first fresh reading.
                 if let Some(p) = self.manual.as_mut() {
                     if !p.settled_by_fresh && now_ts <= p.at + policy::MANUAL_PICK_SETTLE_S {
                         let c = self.cache[ai].as_ref().unwrap();
-                        p.pick.settled = crate::switching::manual_pick::tier_for_pct(
-                            c.s.unwrap_or(0.0).max(c.w),
-                            trigger,
-                        );
+                        p.pick.settled = model.pick_tier(c.s.unwrap_or(0.0).max(c.w), trigger);
                         p.settled_by_fresh = true;
                     } else if let Some(c) = self.cache[ai].as_ref() {
                         // The hold ends once the pick's tier improves (0.12.1).
-                        let t = crate::switching::manual_pick::tier_for_pct(
-                            c.s.unwrap_or(0.0).max(c.w),
-                            trigger,
-                        );
+                        let t = model.pick_tier(c.s.unwrap_or(0.0).max(c.w), trigger);
                         if t < p.pick.settled {
                             p.pick.settled = t;
                         }
@@ -530,8 +531,7 @@ impl World {
             policy: {
                 let mut p = Policy::new(trigger, trigger);
                 p.use_credits = self.sc.use_credits;
-                p.blocked = self.l();
-                p.whole_percent = !self.sc.exact;
+                p.model = self.model();
                 p
             },
             sleep: self
@@ -771,10 +771,8 @@ pub(crate) fn run(sc: Scenario) -> Trace {
             let settled = w.cache[i]
                 .as_ref()
                 .map(|c| {
-                    crate::switching::manual_pick::tier_for_pct(
-                        c.s.unwrap_or(0.0).max(c.w),
-                        w.sc.trigger,
-                    )
+                    w.model()
+                        .pick_tier(c.s.unwrap_or(0.0).max(c.w), w.sc.trigger)
                 })
                 .unwrap_or(Tier::Ready);
             w.note_switch(&from, &key, t, ChangeKind::Manual);

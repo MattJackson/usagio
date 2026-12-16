@@ -46,7 +46,13 @@ fn manual_pick_hold_settles_on_the_first_reading_after_the_switch() {
         .unwrap();
     cached.cached_usage.as_mut().unwrap().fetched_at = at - 300;
     let rows = provider_rows(&state, CLAUDE_SLUG);
-    assert!(!settle_manual_pick(&mut state, CLAUDE_SLUG, &rows, 95.0));
+    assert!(!settle_manual_pick(
+        &mut state,
+        CLAUDE_SLUG,
+        &rows,
+        UsageModel::WHOLE_PERCENT,
+        95.0
+    ));
     assert_eq!(state.manual_hold(CLAUDE_SLUG), None);
     // First reading after the switch: at the trigger, so it holds.
     state
@@ -54,12 +60,24 @@ fn manual_pick_hold_settles_on_the_first_reading_after_the_switch() {
         .unwrap()
         .cached_usage = Some(usage_at(96.0));
     let rows = provider_rows(&state, CLAUDE_SLUG);
-    assert!(settle_manual_pick(&mut state, CLAUDE_SLUG, &rows, 95.0));
+    assert!(settle_manual_pick(
+        &mut state,
+        CLAUDE_SLUG,
+        &rows,
+        UsageModel::WHOLE_PERCENT,
+        95.0
+    ));
     assert_eq!(state.manual_hold(CLAUDE_SLUG), Some("pick@e.com"));
     assert!(state.manual_pick_at.is_empty());
     // Settled once: later readings don't re-decide it.
     let rows = provider_rows(&state, CLAUDE_SLUG);
-    assert!(!settle_manual_pick(&mut state, CLAUDE_SLUG, &rows, 95.0));
+    assert!(!settle_manual_pick(
+        &mut state,
+        CLAUDE_SLUG,
+        &rows,
+        UsageModel::WHOLE_PERCENT,
+        95.0
+    ));
 }
 
 #[test]
@@ -82,7 +100,13 @@ fn a_stale_hold_drops_when_the_first_fresh_reading_is_under_the_trigger() {
         .unwrap()
         .cached_usage = Some(usage_at(10.0));
     let rows = provider_rows(&state, CLAUDE_SLUG);
-    assert!(settle_manual_pick(&mut state, CLAUDE_SLUG, &rows, 95.0));
+    assert!(settle_manual_pick(
+        &mut state,
+        CLAUDE_SLUG,
+        &rows,
+        UsageModel::WHOLE_PERCENT,
+        95.0
+    ));
     assert_eq!(state.manual_hold(CLAUDE_SLUG), None);
     assert_eq!(state.manual_pick(CLAUDE_SLUG), Some("pick@e.com"));
 }
@@ -102,10 +126,22 @@ fn a_hold_ends_once_the_held_account_resets() {
     state.set_manual_hold(CLAUDE_SLUG, Some("pick@e.com"));
     // Still settling the first reading: leave it to settle_manual_pick.
     let rows = provider_rows(&state, CLAUDE_SLUG);
-    assert!(!release_reset_hold(&mut state, CLAUDE_SLUG, &rows, 95.0));
+    assert!(!release_reset_hold(
+        &mut state,
+        CLAUDE_SLUG,
+        &rows,
+        UsageModel::WHOLE_PERCENT,
+        95.0
+    ));
     state.manual_pick_at.clear();
     // Still over the trigger: the hold stands.
-    assert!(!release_reset_hold(&mut state, CLAUDE_SLUG, &rows, 95.0));
+    assert!(!release_reset_hold(
+        &mut state,
+        CLAUDE_SLUG,
+        &rows,
+        UsageModel::WHOLE_PERCENT,
+        95.0
+    ));
     assert_eq!(state.manual_hold(CLAUDE_SLUG), Some("pick@e.com"));
     // Window reset: the hold ends, the pick stays.
     state
@@ -113,7 +149,13 @@ fn a_hold_ends_once_the_held_account_resets() {
         .unwrap()
         .cached_usage = Some(usage_at(3.0));
     let rows = provider_rows(&state, CLAUDE_SLUG);
-    assert!(release_reset_hold(&mut state, CLAUDE_SLUG, &rows, 95.0));
+    assert!(release_reset_hold(
+        &mut state,
+        CLAUDE_SLUG,
+        &rows,
+        UsageModel::WHOLE_PERCENT,
+        95.0
+    ));
     assert_eq!(state.manual_hold(CLAUDE_SLUG), None);
     assert_eq!(state.manual_pick(CLAUDE_SLUG), Some("pick@e.com"));
 }
@@ -133,7 +175,13 @@ fn a_late_first_reading_keeps_the_switch_time_decision() {
         .manual_pick_at
         .insert(CLAUDE_SLUG.to_string(), Utc::now().timestamp() - 600);
     let rows = provider_rows(&state, CLAUDE_SLUG);
-    assert!(settle_manual_pick(&mut state, CLAUDE_SLUG, &rows, 95.0));
+    assert!(settle_manual_pick(
+        &mut state,
+        CLAUDE_SLUG,
+        &rows,
+        UsageModel::WHOLE_PERCENT,
+        95.0
+    ));
     assert_eq!(state.manual_hold(CLAUDE_SLUG), None);
     assert!(state.manual_pick_at.is_empty());
 }

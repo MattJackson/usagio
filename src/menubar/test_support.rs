@@ -56,14 +56,14 @@ pub(super) fn acct(
                 label: "5h".into(),
                 pct: session,
                 reset: "3h".into(),
-                blocked: crate::autoswap::policy::BLOCKED_PCT,
+                model: crate::autoswap::availability::UsageModel::WHOLE_PERCENT,
             },
             WindowView {
                 id: "weekly".into(),
                 label: "7d".into(),
                 pct: weekly,
                 reset: "2d".into(),
-                blocked: crate::autoswap::policy::BLOCKED_PCT,
+                model: crate::autoswap::availability::UsageModel::WHOLE_PERCENT,
             },
         ],
         updated: "1m ago".into(),
@@ -90,7 +90,7 @@ pub(super) fn acct(
         renew_failed: None,
         account_page: false,
         rate: Default::default(),
-        trigger: crate::autoswap::policy::BLOCKED_PCT,
+        model: crate::autoswap::availability::UsageModel::WHOLE_PERCENT,
     }
 }
 

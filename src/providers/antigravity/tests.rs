@@ -879,10 +879,11 @@ fn refresh_rejections_pick_the_next_secret_client_or_give_up() {
 /// hundredth of a point of the limit counts as blocked (whole-percent providers
 /// use 100), and its readings are exact, not whole percents.
 #[test]
-fn blocked_threshold_is_near_the_exact_limit() {
-    assert!((AntigravityProvider.blocked_pct() - 99.99).abs() < 1e-9);
-    assert!(AntigravityProvider.blocked_pct() < crate::autoswap::policy::BLOCKED_PCT);
-    assert!(!AntigravityProvider.whole_percent());
+fn usage_model_is_exact() {
+    let m = AntigravityProvider.usage_model();
+    assert_eq!(m, crate::autoswap::availability::UsageModel::EXACT);
+    assert!((m.used_up - 99.99).abs() < 1e-9);
+    assert!(!m.whole_percent);
 }
 
 /// A running agy never re-reads the keychain, so a swap tells the user to

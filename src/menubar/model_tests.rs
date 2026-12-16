@@ -1,8 +1,9 @@
 use super::*;
 use crate::menubar::render::{menu_signature, submenu_info_rows, title_for};
 use crate::menubar::test_support::{
-    acct, acct_with_resets, bands, codex_state_acct, next_mtime_tag, one_section_snap, push_claude,
-    recovery_with, restore_test_acct, save_state_with_mtime, two_section_snap, SNAPSHOT_LOCK,
+    acct, acct_with_resets, bands, claude_section, codex_state_acct, next_mtime_tag,
+    one_section_snap, push_claude, recovery_with, restore_test_acct, save_state_with_mtime,
+    two_section_snap, SNAPSHOT_LOCK,
 };
 use crate::menubar::tray::tray_target;
 use crate::providers;
@@ -835,7 +836,11 @@ fn at_risk_tray_falls_back_to_locked_active_when_nothing_else_is_active() {
 #[test]
 fn recovery_offers_a_healthy_alternative_and_skips_unusable_ones() {
     let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
-    let healthy = || acct("alt@x.com", Some(0.0), Some(0.0), false);
+    let healthy = || {
+        let mut a = acct("alt@x.com", Some(0.0), Some(0.0), false);
+        a.fetched_at = Some(now);
+        a
+    };
     let (title, detail) = recovery_with(now, healthy()).expect("recovery info");
     assert_eq!(title, "Switch");
     assert_eq!(detail, "alt@x.com · Usage available");
@@ -860,13 +865,46 @@ fn recovery_offers_a_healthy_alternative_and_skips_unusable_ones() {
 #[test]
 fn recovery_does_not_offer_an_account_sitting_exactly_at_the_lock_threshold() {
     let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
-    // 100% with a reset that already passed and a fresh reading after it:
-    // not stale, not locked, but still effectively exhausted.
+    // 100% with a reset that already passed: not locked, but the window is
+    // reset-pending, so (like the engine) the tray waits for a fresh reading
+    // instead of offering it.
     let mut edge = acct("edge@x.com", Some(100.0), Some(0.0), false);
     edge.session_reset_at = Some(now - chrono::Duration::minutes(10));
     edge.fetched_at = Some(now);
     let (title, _) = recovery_with(now, edge).expect("recovery info");
-    assert_eq!(title, "🔒 1h 0m");
+    assert_eq!(title, "Refreshing…");
+}
+
+#[test]
+fn recovery_counts_down_past_an_account_with_too_little_room() {
+    // Live: active Antigravity used up, the other at 99.9696% weekly (0.03%
+    // left). The engine never switches there, so the tray must not say
+    // "Switch": it counts down to when that account is usable again.
+    let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
+    let agy = |email: &str, weekly: f64, reset: chrono::Duration, active: bool| {
+        let mut a = acct(email, Some(0.0), Some(weekly), active);
+        a.provider_id = "antigravity";
+        a.model = crate::autoswap::availability::UsageModel::EXACT;
+        a.weekly_reset_at = Some(now + reset);
+        a.fetched_at = Some(now);
+        a
+    };
+    let active = agy("active@x.com", 100.0, chrono::Duration::days(3), true);
+    let mut sec = claude_section();
+    sec.provider_id = "antigravity";
+    sec.accounts = vec![
+        agy("active@x.com", 100.0, chrono::Duration::days(3), true),
+        agy("thin@x.com", 99.9696, chrono::Duration::hours(5), false),
+    ];
+    let (title, detail) =
+        crate::menubar::render::recovery_status(&sec, &active, now).expect("recovery info");
+    assert_eq!(title, "🔒 5h 0m", "{detail}");
+    assert!(detail.contains("thin@x.com"), "{detail}");
+    // 2 points left is 8 minutes at the default weekly pace: worth landing.
+    sec.accounts[1].windows[1].pct = Some(98.0);
+    let (title, _) =
+        crate::menubar::render::recovery_status(&sec, &active, now).expect("recovery info");
+    assert_eq!(title, "Switch");
 }
 
 // --- cached state / snapshot pipeline ----------------------------------
@@ -981,13 +1019,13 @@ fn build_snapshot_buckets_accounts_by_provider_with_their_own_active() {
 
     let snap = build_snapshot();
     assert!(snap.autoswap);
-    // A saved trigger_pct is ignored: the menu shows the provider's own
-    // used-up percent on every account.
+    // A saved trigger_pct is ignored: every account carries its provider's
+    // availability model.
     assert!(snap
         .sections
         .iter()
         .flat_map(|s| s.accounts.iter())
-        .all(|a| a.trigger >= 99.0));
+        .all(|a| a.model == crate::autoswap::availability::UsageModel::of(a.provider_id)));
     assert_eq!(snap.tray_icon_mode.as_deref(), Some("codex"));
     let claude = snap
         .sections

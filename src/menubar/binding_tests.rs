@@ -11,7 +11,7 @@ fn title_shows_the_binding_window_with_a_w_suffix() {
         Some(0.47),
     );
     let sec = claude_section();
-    let shown = shown_binding(&sec, &a, test_now(), 95.0);
+    let shown = shown_binding(&sec, &a, test_now());
     assert_eq!(binding_title(&a, shown), "96%w");
     // 16:30 dev8 12/83 at 0.71/0.18: 124 vs 94 min → weekly `83%w`.
     let mut b = rated(
@@ -20,7 +20,7 @@ fn title_shows_the_binding_window_with_a_w_suffix() {
         Some(0.18),
     );
     b.key = "dev8-title".into();
-    let shown = shown_binding(&sec, &b, test_now(), 95.0);
+    let shown = shown_binding(&sec, &b, test_now());
     assert_eq!(binding_title(&b, shown), "83%w");
     // A session that blocks first shows plain `47%`.
     let mut c = rated(
@@ -29,7 +29,7 @@ fn title_shows_the_binding_window_with_a_w_suffix() {
         Some(0.1),
     );
     c.key = "busy-title".into();
-    let shown = shown_binding(&sec, &c, test_now(), 95.0);
+    let shown = shown_binding(&sec, &c, test_now());
     assert_eq!(binding_title(&c, shown), "47%");
 }
 
@@ -72,20 +72,20 @@ fn the_shown_binding_window_dwells_before_switching() {
     let t0 = test_now();
     // Weekly 125 min out: the session binds first.
     let a = binding_fixture("dwell@x", 0.4);
-    assert_eq!(binding_title(&a, shown_binding(&sec, &a, t0, 95.0)), "40%");
+    assert_eq!(binding_title(&a, shown_binding(&sec, &a, t0)), "40%");
     // Weekly now 41.7 min out (over the 20% margin), but only a minute in:
     // the shown window persists instead of flapping.
     let b = binding_fixture("dwell@x", 1.2);
     let t1 = t0 + chrono::Duration::seconds(60);
-    assert_eq!(binding_title(&b, shown_binding(&sec, &b, t1, 95.0)), "40%");
+    assert_eq!(binding_title(&b, shown_binding(&sec, &b, t1)), "40%");
     // Past the dwell it switches.
     let t2 = t0 + chrono::Duration::seconds(301);
-    assert_eq!(binding_title(&b, shown_binding(&sec, &b, t2, 95.0)), "50%w");
+    assert_eq!(binding_title(&b, shown_binding(&sec, &b, t2)), "50%w");
     // And stays switched.
     assert_eq!(
         binding_title(
             &b,
-            shown_binding(&sec, &b, t2 + chrono::Duration::seconds(1), 95.0)
+            shown_binding(&sec, &b, t2 + chrono::Duration::seconds(1))
         ),
         "50%w"
     );
@@ -100,58 +100,47 @@ fn binding_hysteresis_is_kept_per_provider_and_account() {
     let t0 = test_now();
     let t1 = t0 + chrono::Duration::seconds(60);
     let a = binding_fixture("same@x", 0.4);
-    assert_eq!(
-        binding_title(&a, shown_binding(&claude, &a, t0, 95.0)),
-        "40%"
-    );
+    assert_eq!(binding_title(&a, shown_binding(&claude, &a, t0)), "40%");
     // The same key under another provider, and another key under the same
     // provider, carry no state from the first: each shows its own fresh
     // binding window at once.
     let b = binding_fixture("same@x", 1.2);
-    assert_eq!(
-        binding_title(&b, shown_binding(&other, &b, t1, 95.0)),
-        "50%w"
-    );
+    assert_eq!(binding_title(&b, shown_binding(&other, &b, t1)), "50%w");
     let c = binding_fixture("other@x", 1.2);
-    assert_eq!(
-        binding_title(&c, shown_binding(&claude, &c, t1, 95.0)),
-        "50%w"
-    );
+    assert_eq!(binding_title(&c, shown_binding(&claude, &c, t1)), "50%w");
     // The first still dwells on its own state.
-    assert_eq!(
-        binding_title(&b, shown_binding(&claude, &b, t1, 95.0)),
-        "40%"
-    );
+    assert_eq!(binding_title(&b, shown_binding(&claude, &b, t1)), "40%");
 }
 
 #[test]
-fn a_window_reaching_the_trigger_overrides_the_dwell() {
+fn a_used_up_window_overrides_the_dwell() {
     let _real = RealBindingHysteresis::new();
     let sec = claude_section();
     let t0 = test_now();
     let a = binding_fixture("trigger@x", 0.4);
-    assert_eq!(binding_title(&a, shown_binding(&sec, &a, t0, 95.0)), "40%");
-    // Weekly crosses the trigger a minute later: shown at once.
+    assert_eq!(binding_title(&a, shown_binding(&sec, &a, t0)), "40%");
+    // Weekly is used up a minute later: shown at once.
     let mut b = binding_fixture("trigger@x", 0.4);
+    b.model = used_up_at(95.0);
     b.windows[1].pct = Some(96.0);
     let t1 = t0 + chrono::Duration::seconds(60);
-    assert_eq!(binding_title(&b, shown_binding(&sec, &b, t1, 95.0)), "96%w");
-    // The trigger is the caller's. Session 96% at 0.01/min (400 min to
-    // block) against weekly 10% at 5/min (18 min): over a 95 trigger the
-    // session shows; under a 97 one the weekly binds first by rate.
-    let hot = |key: &str| {
+    assert_eq!(binding_title(&b, shown_binding(&sec, &b, t1)), "96%w");
+    // Session 96% at 0.01/min against weekly 10% at 5/min (18 min): used up
+    // at 95 the session shows; at 97 the weekly binds first by rate.
+    let hot = |key: &str, used_up: f64| {
         let mut d = rated(
             acct(key, Some(96.0), Some(10.0), true),
             Some(0.01),
             Some(5.0),
         );
         d.key = key.into();
+        d.model = used_up_at(used_up);
         d
     };
-    let d = hot("trigger-95@x");
-    assert_eq!(binding_title(&d, shown_binding(&sec, &d, t1, 95.0)), "96%");
-    let e = hot("trigger-97@x");
-    assert_eq!(binding_title(&e, shown_binding(&sec, &e, t1, 97.0)), "10%w");
+    let d = hot("trigger-95@x", 95.0);
+    assert_eq!(binding_title(&d, shown_binding(&sec, &d, t1)), "96%");
+    let e = hot("trigger-97@x", 97.0);
+    assert_eq!(binding_title(&e, shown_binding(&sec, &e, t1)), "10%w");
 }
 
 #[test]
@@ -161,17 +150,24 @@ fn tooltip_names_the_binding_window_at_current_pace() {
         Some(1.8),
         Some(0.47),
     );
-    let t = binding_tooltip(&a, test_now(), 95.0);
+    let t = binding_tooltip(&a, test_now());
     assert!(
         t.starts_with("dev4 — session 29%, weekly 96%w ← binds, blocks in ~9m at current pace"),
         "{t}"
     );
     // The engine's floored verdict, shown when stricter than the pace.
     let idle = rated(
-        acct("idle", Some(5.0), Some(93.0), true),
+        acct("idle", Some(5.0), Some(97.0), true),
         Some(0.0),
         Some(0.01),
     );
-    let t = binding_tooltip(&idle, test_now(), 95.0);
+    let t = binding_tooltip(&idle, test_now());
     assert!(t.ends_with("auto-swap treats it as near limit"), "{t}");
+}
+
+fn used_up_at(pct: f64) -> crate::autoswap::availability::UsageModel {
+    crate::autoswap::availability::UsageModel {
+        used_up: pct,
+        whole_percent: true,
+    }
 }
