@@ -102,9 +102,7 @@ pub(crate) fn v2_active_fetch_skip(
 ) -> Option<&'static str> {
     let now = Utc::now();
     let age = now_ts - cu.fetched_at;
-    if active_cache_lb_blocked(cu, now, autoswap::policy::blocked_pct_for(slug))
-        && age < MAX_LOCKED_STALENESS_SECS
-    {
+    if active_cache_lb_blocked(cu, slug, now) && age < MAX_LOCKED_STALENESS_SECS {
         return Some("lb_blocked");
     }
     if cache_crossed_reset(cu, now) {
@@ -151,20 +149,12 @@ fn active_check_due(slug: &str, now_ts: i64) -> bool {
         .is_some_and(|t| now_ts >= *t)
 }
 
-/// The cached reading has a window at the limit that hasn't reset yet (a
-/// lower bound, valid at any age): an lb-blocked account.
-fn active_cache_lb_blocked(cu: &CachedUsage, now: DateTime<Utc>, blocked: f64) -> bool {
-    let parse = |s: &Option<String>| {
-        s.as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc))
-    };
-    [
-        (cu.session_pct, parse(&cu.session_reset)),
-        (cu.weekly_pct, parse(&cu.weekly_reset)),
-    ]
-    .into_iter()
-    .any(|(p, r)| p.is_some_and(|p| p >= blocked) && r.is_none_or(|r| r > now))
+/// The cached reading has a used-up window that hasn't reset yet (a lower
+/// bound, valid at any age): an lb-blocked account. The countdown's lock, by
+/// the provider's availability model.
+fn active_cache_lb_blocked(cu: &CachedUsage, slug: &str, now: DateTime<Utc>) -> bool {
+    let u = crate::rows::cached_to_account_usage(cu, slug);
+    crate::countdown::is_locked_until_reset(&u, now) || crate::countdown::has_indefinite_block(&u)
 }
 
 /// v2's active fetch floor: 30 s at or over the trigger (Draining: the move

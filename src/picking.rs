@@ -75,8 +75,7 @@ fn auto_pick_v2(rows: &[Row], ceiling: f64, trigger: f64, now: DateTime<Utc>) ->
     }
     let mut policy = autoswap::Policy::new(trigger, ceiling);
     if let Some(r) = rows.first() {
-        policy.blocked = autoswap::policy::blocked_pct_for(&r.provider_id);
-        policy.whole_percent = autoswap::policy::whole_percent_for(&r.provider_id);
+        policy.model = autoswap::availability::UsageModel::of(&r.provider_id);
     }
     let memory = autoswap::SwapMemory::default();
     let ctx = autoswap::assess::Ctx {

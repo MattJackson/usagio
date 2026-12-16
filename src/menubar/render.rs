@@ -1,16 +1,16 @@
 //! Turning a snapshot into menu rows: titles, trailing usage, submenu info rows.
 
-use super::binding::{binding_span, binding_title, shown_binding};
+use super::binding::{account_in_for, binding_span, binding_title, shown_binding};
 use super::cross_platform;
 use super::model::{
-    account_usage_for, blocking_pct, build_snapshot, locked_countdown_for, now_utc, severity_with,
-    summary_pcts, weekly_only, window_is_stale_after_reset, AcctView, ProviderSection, Severity,
-    Snapshot, WindowView,
+    account_usage_for, any_window_used_up, build_snapshot, locked_countdown_for, now_utc,
+    severity_with, summary_pcts, weekly_only, window_is_stale_after_reset, AcctView,
+    ProviderSection, Severity, Snapshot, WindowView,
 };
 use super::theme::{theme_from_name, tray_options};
 use super::tray::tray_target;
 use crate::countdown;
-use crate::countdown::{BlockingWindow, DisplayState};
+use crate::countdown::{AccountUsage, BlockingWindow, DisplayState};
 use crate::providers::trait_def::{Credits, ReportedUsage, ResetGrant, UsageShare, UsageWindow};
 use crate::providers::SeverityBands;
 use chrono::{DateTime, Utc};
@@ -439,9 +439,7 @@ fn lapsed_weekly_reset(a: &AcctView, now: DateTime<Utc>) -> Option<DateTime<Utc>
 
 /// The cached weekly window is at its limit.
 fn weekly_maxed(a: &AcctView) -> bool {
-    a.windows
-        .iter()
-        .any(|w| w.id == "weekly" && w.pct.is_some_and(|p| p >= w.blocked))
+    a.windows.iter().any(|w| w.id == "weekly" && w.used_up())
 }
 
 /// A lapsed account's submenu body under its plan row: the weekly window and
@@ -586,7 +584,7 @@ fn window_status_row_at(w: &WindowView, stale: bool) -> Option<(String, bool)> {
     if stale {
         return Some((format!("{label} reset · awaiting fresh usage"), false));
     }
-    let locked = w.pct.is_some_and(|p| p >= w.blocked);
+    let locked = w.used_up();
     match (locked, w.reset.is_empty()) {
         (true, false) => Some((format!("{label} locked · unlocks in {}", w.reset), true)),
         (true, true) => Some((format!("{label} locked"), true)),
@@ -824,7 +822,7 @@ pub(super) fn submenu_info_items(sec: &ProviderSection, a: &AcctView) -> Vec<(St
             // A window whose reset passed before the next refresh is not
             // locked, whatever its stale cached pct says.
             let stale = |w: &WindowView| window_is_stale_after_reset(a, &w.id, now);
-            let locked_now = |w: &WindowView| w.pct.is_some_and(|p| p >= w.blocked) && !stale(w);
+            let locked_now = |w: &WindowView| w.used_up() && !stale(w);
             let mut ordered: Vec<&WindowView> = a.windows.iter().collect();
             ordered.sort_by_key(|w| u8::from(!locked_now(w)));
             // When the WEEKLY window is locked, the account is fully blocked
@@ -876,10 +874,7 @@ pub(super) fn account_extra_info_rows(sec: &ProviderSection, a: &AcctView) -> Ve
         // N% · ~X"). Once the weekly window is already locked (100%),
         // that reads as a redundant "· 100% · ~0m" — skip it; the
         // "Weekly locked · unlocks in X" status row already conveys the lock.
-        let weekly_locked = a
-            .windows
-            .iter()
-            .any(|w| w.id == "weekly" && w.pct.is_some_and(|p| p >= w.blocked));
+        let weekly_locked = a.windows.iter().any(|w| w.id == "weekly" && w.used_up());
         // A lapsed account burns nothing: no forecast, just how old its
         // last reading is.
         if !weekly_locked && !a.no_subscription {
@@ -1127,10 +1122,7 @@ pub(super) fn recovery_status(
             ));
         }
     }
-    if matches!(state, DisplayState::Usage { .. })
-        && !blocking_pct(active)
-            .is_some_and(|p| p >= crate::autoswap::policy::blocked_pct_for(active.provider_id))
-    {
+    if matches!(state, DisplayState::Usage { .. }) && !any_window_used_up(active) {
         return None;
     }
     let mut earliest: Option<(&AcctView, DateTime<Utc>)> = None;
@@ -1160,13 +1152,26 @@ pub(super) fn recovery_status(
             }
             DisplayState::StaleAfterReset { .. } => pending = Some(account),
             DisplayState::Usage { .. } => {
-                if blocking_pct(account).is_some_and(|p| {
-                    p < crate::autoswap::policy::blocked_pct_for(account.provider_id)
-                }) {
+                if worth_switching_to(account, now) {
                     return Some((
                         "Switch".into(),
                         format!("{} · Usage available", account.display),
                     ));
+                }
+                // Not worth switching to (the engine would not land there
+                // either). A window whose reset passed waits on a fresh
+                // reading; otherwise it is usable again once its fullest
+                // window resets.
+                let reset_passed = [usage.session_reset, usage.weekly_reset]
+                    .into_iter()
+                    .flatten()
+                    .any(|r| r <= now);
+                if reset_passed {
+                    pending = Some(account);
+                } else if let Some(until) = fullest_reset(&usage) {
+                    if earliest.is_none_or(|(_, previous)| until < previous) {
+                        earliest = Some((account, until));
+                    }
                 }
             }
         }
@@ -1214,7 +1219,7 @@ fn usage_title_for(snap: &Snapshot) -> String {
             if let Some((title, _)) = recovery_status(sec, a, now) {
                 return title;
             }
-            binding_title(a, shown_binding(sec, a, now, a.trigger))
+            binding_title(a, shown_binding(sec, a, now))
         }
         None => "—".to_string(),
     }
@@ -1262,3 +1267,21 @@ pub(super) fn pct(p: Option<f64>) -> String {
 #[cfg(test)]
 #[path = "render_tests.rs"]
 mod tests;
+
+/// The tray's "Switch": the engine's own assessment of `account` as a
+/// target (`autoswap::availability::worth_switching_to`), on its cached
+/// reading.
+fn worth_switching_to(account: &AcctView, now: DateTime<Utc>) -> bool {
+    crate::autoswap::availability::worth_switching_to(&account_in_for(account), account.model, now)
+}
+
+/// The reset of the fuller window (the one that keeps the account from
+/// being worth switching to).
+fn fullest_reset(usage: &AccountUsage) -> Option<DateTime<Utc>> {
+    match (usage.session_pct, usage.weekly_pct) {
+        (Some(s), Some(w)) if s > w => usage.session_reset,
+        (_, Some(_)) => usage.weekly_reset,
+        (Some(_), None) => usage.session_reset,
+        (None, None) => None,
+    }
+}

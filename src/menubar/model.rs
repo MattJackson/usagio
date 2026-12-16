@@ -21,8 +21,15 @@ pub(super) struct WindowView {
     pub(super) pct: Option<f64>,
     /// Human "resets in X" text, or empty when unknown.
     pub(super) reset: String,
-    /// The provider's used-up percent (`autoswap::policy::blocked_pct_for`).
-    pub(super) blocked: f64,
+    /// How the provider's readings map to room (the availability model).
+    pub(super) model: crate::autoswap::availability::UsageModel,
+}
+
+impl WindowView {
+    /// The window reads used up (`UsageModel::is_used_up`).
+    pub(super) fn used_up(&self) -> bool {
+        self.pct.is_some_and(|p| self.model.is_used_up(p))
+    }
 }
 
 /// One account as shown in the menu. Windows are ordered by
@@ -41,7 +48,7 @@ pub(super) struct AcctView {
     pub(super) has_data: bool,
     /// Absolute reset instants for the first two windows, threaded through so
     /// `countdown::compute_display` can decide whether the row is "locked"
-    /// (session/weekly ≥99.5% and reset still in the future). The strings in
+    /// (session/weekly used up and reset still in the future). The strings in
     /// `WindowView.reset` are for display only — the raw `DateTime` is needed
     /// to reason about the future.
     pub(super) session_reset_at: Option<DateTime<Utc>>,
@@ -85,9 +92,8 @@ pub(super) struct AcctView {
     /// The account's own burn rates (auto-swap v2's rate model), for the
     /// binding-window display. Filled for active accounts only.
     pub(super) rate: crate::autoswap::AccountRate,
-    /// The provider's used-up percent: a window at or over it binds the
-    /// display.
-    pub(super) trigger: f64,
+    /// How the provider's readings map to room (the availability model).
+    pub(super) model: crate::autoswap::availability::UsageModel,
 }
 
 /// One provider's block in the menu. Rendered only if `accounts` is non-empty
@@ -195,11 +201,11 @@ pub(super) fn account_usage_for(a: &AcctView) -> AccountUsage {
         weekly_pct: wp,
         weekly_reset: a.weekly_reset_at,
         fetched_at: a.fetched_at,
-        locked_pct: crate::autoswap::policy::blocked_pct_for(a.provider_id),
+        model: a.model,
     }
 }
 
-/// If the account is "locked" (session or weekly at ≥99.5% with a
+/// If the account is "locked" (session or weekly used up, with a
 /// still-future reset), return the human countdown string — the piece that
 /// swaps in for `S% / W%` in the row title. `None` otherwise (including the
 /// `StaleAfterReset` case — a stale-but-past-reset cache isn't "locked", it's
@@ -250,15 +256,12 @@ pub(super) fn acct_max_pct(a: &AcctView) -> Option<f64> {
         .fold(None, |acc, p| Some(acc.map_or(p, |m: f64| m.max(p))))
 }
 
-/// Highest of the session/weekly percentages only — the windows
-/// `compute_display` locks on. Unlike [`acct_max_pct`] it ignores scoped
-/// windows (e.g. Opus), which can be maxed while the account stays usable.
-pub(super) fn blocking_pct(a: &AcctView) -> Option<f64> {
+/// Whether the session or weekly window (the ones `compute_display` locks on)
+/// is used up by the account's availability model. Scoped windows (e.g.
+/// Opus) are ignored: they can be maxed while the account stays usable.
+pub(super) fn any_window_used_up(a: &AcctView) -> bool {
     let (s, w) = summary_pcts(a);
-    match (s, w) {
-        (Some(s), Some(w)) => Some(s.max(w)),
-        (s, w) => s.or(w),
-    }
+    [s, w].into_iter().flatten().any(|p| a.model.is_used_up(p))
 }
 
 /// Whether the provider currently under an env-override that would defeat any
@@ -338,6 +341,7 @@ fn acctview_from_row(
     provider_id: &'static str,
     window_order: &'static [&'static str],
 ) -> AcctView {
+    let model = crate::autoswap::availability::UsageModel::of(provider_id);
     // The fixed pool of windows every row carries.
     let mut pool: Vec<WindowView> = Vec::new();
     pool.push(WindowView {
@@ -345,14 +349,14 @@ fn acctview_from_row(
         label: "5h".into(),
         pct: r.session.pct,
         reset: r.session.resets_in(),
-        blocked: crate::autoswap::policy::blocked_pct_for(provider_id),
+        model,
     });
     pool.push(WindowView {
         id: "weekly".into(),
         label: "7d".into(),
         pct: r.weekly.pct,
         reset: r.weekly.resets_in(),
-        blocked: crate::autoswap::policy::blocked_pct_for(provider_id),
+        model,
     });
     // Present them in the provider's declared order; unknown IDs (a
     // provider added in later phases) fall through to their pool order.
@@ -388,7 +392,7 @@ fn acctview_from_row(
         renew_failed: None,
         account_page: false,
         rate: Default::default(),
-        trigger: crate::autoswap::policy::BLOCKED_PCT,
+        model,
     }
 }
 
@@ -454,7 +458,6 @@ pub(super) fn build_snapshot() -> Snapshot {
             if a.active && a.has_data {
                 a.rate = cached_rates(slug, &a.key, now);
             }
-            a.trigger = crate::autoswap::policy::blocked_pct_for(slug);
             a.renewable = renewable;
             a.account_page = account_page;
             if renewable {

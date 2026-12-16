@@ -311,8 +311,8 @@ impl Provider for AntigravityProvider {
 
     /// Google reports exact remaining fractions (99.38% still serves), so
     /// only a window within a hundredth of a point of the limit is used up.
-    fn blocked_pct(&self) -> f64 {
-        99.99
+    fn usage_model(&self) -> crate::autoswap::availability::UsageModel {
+        crate::autoswap::availability::UsageModel::EXACT
     }
 
     /// Google answers `retrieveUserQuotaSummary` from replicas that lag:
@@ -321,11 +321,6 @@ impl Provider for AntigravityProvider {
     /// bucket only fills, so the lower reading is the stale one.
     fn usage_only_rises(&self) -> bool {
         true
-    }
-
-    /// Remaining fractions are exact, not rounded to whole percents.
-    fn whole_percent(&self) -> bool {
-        false
     }
 
     /// A running agy CLI keeps its login in memory: it never re-reads the

@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Claude and Codex report whole percents, so a reading of 99% can still have up to a point of room. An account at 99% is no longer treated as used up; it is when it reads 100%. The menu shows it as locked only at 100%.
 - Near the end of an account that is burning fast, usagio reads its usage more often (as often as every 30 seconds) and checks the account it will switch to ahead of time.
 - The Auto-swap setting now reads "On (switch just before an account runs out)". `usagio watch --trigger <pct>` still sets an explicit lower switch point.
+- One model decides whether an account is used up or worth switching to, and the swap engine, the menu rows, the menu-bar title, manual picks and the usage poll all ask it, instead of each comparing percentages to its own cutoff.
+
+### Fixed
+
+- With the active Antigravity account used up and another at 99.97% (0.03% left), the menu-bar title said "Switch" forever while auto-swap rightly never switched there. The title now says "Switch" only for an account auto-swap would switch to (one with at least 5 minutes of room at its pace); otherwise it counts down to when one is usable again. Auto-swap no longer serves onto such an account either.
 
 ### Known limits
 
