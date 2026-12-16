@@ -1396,7 +1396,7 @@ fn manual_pick_at(pct: f64) -> Trace {
 
 #[test]
 fn s10_manual_picks_at_79_96_100() {
-    // 79: leaves at a Real 95.
+    // 79: leaves by its runway, on a Real reading (never an estimate).
     let tr = manual_pick_at(79.0);
     let out = tr
         .switches
@@ -1404,13 +1404,8 @@ fn s10_manual_picks_at_79_96_100() {
         .find(|s| s.from == "pick")
         .expect("leaves");
     assert_eq!(out.kind, Kind::Trigger);
-    let real95 = tr
-        .first_real_at_trigger
-        .iter()
-        .find(|(k, _)| k == "pick")
-        .unwrap()
-        .1;
-    assert!(out.t >= real95);
+    assert_eq!(out.source.evidence, Evidence::Real);
+    assert!(out.from_true.0.max(out.from_true.1) >= 94.0);
     // 96: holds to a Real 99.
     let tr = manual_pick_at(96.0);
     let out = tr
@@ -1795,8 +1790,16 @@ fn runway_slow_weekly_trickle_uses_the_last_point() {
         let tr = runway_model(exact, (0.0, 97.5), vec![(0, 0.0, 0.01)], 300, true);
         let at = swap_pct(&tr).expect("left before running out");
         assert_eq!(tr.switches.len(), 1, "exact={exact}");
-        assert_eq!(tr.switches[0].kind, Kind::Trigger, "exact={exact}");
+        // Exact readings (hundredths) can show the used-up 99.99 between two
+        // checks: then Serve moves at once, still before 100.
+        let kinds: &[Kind] = if exact {
+            &[Kind::Trigger, Kind::Serve]
+        } else {
+            &[Kind::Trigger]
+        };
+        assert!(kinds.contains(&tr.switches[0].kind), "exact={exact}");
         assert!(at >= 99.9, "exact={exact}: left at {at:.3}");
+        assert!(at < 100.0, "exact={exact}: left at {at:.3}");
         assert_eq!(tr.refusals, 0, "exact={exact}");
     }
 }
@@ -1864,5 +1867,4 @@ fn runway_model_table() {
         ));
     }
     println!("{out}");
-    panic!("RUNWAY TABLE (temporary)\n{out}");
 }

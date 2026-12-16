@@ -1712,7 +1712,7 @@ fn rf5_stuck_notice_rearms_only_on_a_real_tier_change() {
     // Draining by drift (stuck) → a 429 streak makes it Stale under the band
     // → active_unknown → a Real reading at 95: Draining again.
     for (w, read, backoff) in [
-        (89.0, now - Duration::minutes(5), false),
+        (89.0, now - Duration::minutes(6), false),
         (89.0, now - Duration::minutes(11), true),
         (89.0, now - Duration::minutes(12), true),
         (95.0, now - Duration::seconds(20), false),
