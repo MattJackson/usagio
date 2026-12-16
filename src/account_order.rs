@@ -74,7 +74,7 @@ mod tests {
             weekly_pct: w,
             weekly_reset: wr,
             fetched_at: Some(now),
-            locked_pct: crate::countdown::LOCKED_THRESHOLD_PCT,
+            locked_pct: crate::autoswap::policy::BLOCKED_PCT,
         }
     }
 

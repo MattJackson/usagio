@@ -11,12 +11,6 @@
 
 use chrono::{DateTime, Duration, Utc};
 
-/// The default used-up percent (whole-percent providers). Every provider's
-/// real value comes from one place, `Provider::blocked_pct` via
-/// [`crate::autoswap::policy::blocked_pct_for`], shared by the swap engine,
-/// the menu and the poll.
-pub(crate) const LOCKED_THRESHOLD_PCT: f64 = crate::autoswap::policy::BLOCKED_PCT;
-
 #[derive(Clone, Debug)]
 pub(crate) struct AccountUsage {
     pub(crate) session_pct: Option<f64>,
