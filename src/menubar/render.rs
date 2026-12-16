@@ -1079,9 +1079,8 @@ pub(super) fn menu_signature(snap: &Snapshot) -> String {
     }
     let nc = &snap.notification_config;
     s.push_str(&format!(
-        "as={} th={:.0} uc={} ti={:?} nt={}{}{}",
+        "as={} uc={} ti={:?} nt={}{}{}",
         snap.autoswap,
-        snap.threshold,
         snap.use_credits,
         snap.tray_icon_mode,
         nc.threshold_enabled,
@@ -1215,7 +1214,7 @@ fn usage_title_for(snap: &Snapshot) -> String {
             if let Some((title, _)) = recovery_status(sec, a, now) {
                 return title;
             }
-            binding_title(a, shown_binding(sec, a, now, snap.threshold))
+            binding_title(a, shown_binding(sec, a, now, a.trigger))
         }
         None => "—".to_string(),
     }

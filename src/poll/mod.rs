@@ -115,13 +115,40 @@ pub(crate) fn v2_active_fetch_skip(
         (s, w) => s.or(w),
     };
     let floor = v2_active_floor_secs(max_pct, trigger, WATCH_INTERVAL_SECS) as i64;
-    if age >= 0 && age < floor {
+    // The engine's runway check (half the runway to the limit) may ask for
+    // a reading before the tier floor, never faster than the fast floor.
+    let runway_due =
+        active_check_due(slug, now_ts) && age >= autoswap::policy::ACTIVE_DRAIN_FLOOR_S as i64;
+    if age >= 0 && age < floor && !runway_due {
         return Some("fresh");
     }
     if active_fetch_in_backoff(slug, key, now_ts) {
         return Some("backoff");
     }
     None
+}
+
+/// Per provider: when the engine wants the active account read again by its
+/// runway (`Decision::active_check_at`, unix secs).
+static ACTIVE_CHECK_AT: std::sync::Mutex<Option<std::collections::HashMap<String, i64>>> =
+    std::sync::Mutex::new(None);
+
+/// Record (or clear) `slug`'s runway check time.
+pub(crate) fn set_active_check_at(slug: &str, at: Option<i64>) {
+    let mut g = ACTIVE_CHECK_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(Default::default);
+    match at {
+        Some(t) => map.insert(slug.to_string(), t),
+        None => map.remove(slug),
+    };
+}
+
+/// Whether `slug`'s runway check time has come.
+fn active_check_due(slug: &str, now_ts: i64) -> bool {
+    let g = ACTIVE_CHECK_AT.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref()
+        .and_then(|m| m.get(slug))
+        .is_some_and(|t| now_ts >= *t)
 }
 
 /// The cached reading has a window at the limit that hasn't reset yet (a

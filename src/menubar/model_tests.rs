@@ -243,7 +243,6 @@ fn active_account_looks_across_sections() {
         capture_api_key: Vec::new(),
         autoswap: false,
         use_credits: false,
-        threshold: 95.0,
         notification_config: crate::notifications::NotificationConfig::default(),
         tray_icon_mode: None,
     };
@@ -732,7 +731,6 @@ fn provider_grouped_order_partitions_and_sorts_alphabetically() {
         capture_api_key: Vec::new(),
         autoswap: false,
         use_credits: false,
-        threshold: 95.0,
         notification_config: crate::notifications::NotificationConfig::default(),
         tray_icon_mode: None,
     };
@@ -1005,7 +1003,13 @@ fn build_snapshot_buckets_accounts_by_provider_with_their_own_active() {
 
     let snap = build_snapshot();
     assert!(snap.autoswap);
-    assert_eq!(snap.threshold, 99.0, "a saved trigger_pct is ignored");
+    // A saved trigger_pct is ignored: the menu shows the provider's own
+    // used-up percent on every account.
+    assert!(snap
+        .sections
+        .iter()
+        .flat_map(|s| s.accounts.iter())
+        .all(|a| a.trigger >= 99.0));
     assert_eq!(snap.tray_icon_mode.as_deref(), Some("codex"));
     let claude = snap
         .sections

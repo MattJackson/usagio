@@ -8,7 +8,6 @@ use crate::providers::trait_def::ReportedUsage;
 use crate::providers::{CaptureMode, Provider, SeverityBands};
 use crate::rows::{row_from_provider_account, Row};
 use crate::store::State;
-use crate::watch::cadence::TRIGGER_PCT;
 use crate::{countdown, providers};
 use chrono::{DateTime, Utc};
 
@@ -86,7 +85,8 @@ pub(super) struct AcctView {
     /// The account's own burn rates (auto-swap v2's rate model), for the
     /// binding-window display. Filled for active accounts only.
     pub(super) rate: crate::autoswap::AccountRate,
-    /// The auto-swap trigger: a window at or over it binds the display.
+    /// The provider's used-up percent: a window at or over it binds the
+    /// display.
     pub(super) trigger: f64,
 }
 
@@ -142,7 +142,6 @@ pub(super) struct Snapshot {
     /// "Capture current login ▸", same as creds-on-disk ones.
     pub(super) capture_api_key: Vec<RegisteredProvider>,
     pub(super) autoswap: bool,
-    pub(super) threshold: f64,
     /// Settings ▸ Auto-swap ▸ "Use credits when every plan is used up".
     pub(super) use_credits: bool,
     /// Settings ▸ Notifications ▸ per-trigger enable checkboxes.
@@ -389,7 +388,7 @@ fn acctview_from_row(
         renew_failed: None,
         account_page: false,
         rate: Default::default(),
-        trigger: TRIGGER_PCT,
+        trigger: crate::autoswap::policy::BLOCKED_PCT,
     }
 }
 
@@ -405,7 +404,6 @@ fn acctview_from_row(
 pub(super) fn build_snapshot() -> Snapshot {
     let st = cached_state();
     let autoswap = !st.autoswap_disabled;
-    let threshold = st.trigger();
     // One `now` for every ordering decision this snapshot makes, so the
     // per-section sort and the flat `account_order` agree to the instant.
     let now = now_utc();
@@ -456,7 +454,7 @@ pub(super) fn build_snapshot() -> Snapshot {
             if a.active && a.has_data {
                 a.rate = cached_rates(slug, &a.key, now);
             }
-            a.trigger = threshold;
+            a.trigger = crate::autoswap::policy::blocked_pct_for(slug);
             a.renewable = renewable;
             a.account_page = account_page;
             if renewable {
@@ -511,7 +509,6 @@ pub(super) fn build_snapshot() -> Snapshot {
         capture_creds,
         capture_api_key,
         autoswap,
-        threshold,
         use_credits: st.use_credits_when_exhausted,
         notification_config: st.notification_config.clone(),
         tray_icon_mode: st.tray_icon_mode.clone(),

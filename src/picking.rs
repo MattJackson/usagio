@@ -38,7 +38,7 @@ pub(crate) fn optimize_now(slug: &str) -> Result<Option<String>> {
     let state = State::load()?;
     let active = state.active_key(slug).map(String::from);
     let rows: Vec<Row> = provider_rows(&state, slug);
-    let trigger = state.trigger();
+    let trigger = crate::autoswap::policy::NO_CAP_PCT;
     let best = auto_pick_for(&state, &rows, trigger, trigger)?;
     if active.as_deref() == Some(best.as_str()) {
         return Ok(None);
@@ -76,6 +76,7 @@ fn auto_pick_v2(rows: &[Row], ceiling: f64, trigger: f64, now: DateTime<Utc>) ->
     let mut policy = autoswap::Policy::new(trigger, ceiling);
     if let Some(r) = rows.first() {
         policy.blocked = autoswap::policy::blocked_pct_for(&r.provider_id);
+        policy.whole_percent = autoswap::policy::whole_percent_for(&r.provider_id);
     }
     let memory = autoswap::SwapMemory::default();
     let ctx = autoswap::assess::Ctx {
@@ -116,7 +117,7 @@ fn auto_pick_v2(rows: &[Row], ceiling: f64, trigger: f64, now: DateTime<Utc>) ->
     };
     let runway = if pick.soft_runway.is_finite() {
         format!(
-            "{:.0} min to the trigger at the floored rate",
+            "{:.0} min to the limit at the floored rate",
             pick.soft_runway
         )
     } else {
@@ -125,7 +126,7 @@ fn auto_pick_v2(rows: &[Row], ceiling: f64, trigger: f64, now: DateTime<Utc>) ->
     let note = if pick.tier == autoswap::Tier::Ready {
         ""
     } else {
-        " (all accounts near the trigger — this one lasts longest)"
+        " (all accounts near their limit — this one lasts longest)"
     };
     println!("Auto-picked {} — {runway}.{note}", pick.key);
     Ok(pick.key.clone())

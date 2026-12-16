@@ -137,7 +137,7 @@ pub(super) fn tooltip_for(snap: &Snapshot) -> String {
             if let Some((_, detail)) = recovery_status(sec, a, now_utc()) {
                 return detail;
             }
-            binding_tooltip(a, now_utc(), snap.threshold)
+            binding_tooltip(a, now_utc(), a.trigger)
         }
         None => "usagio: no active account".to_string(),
     }
