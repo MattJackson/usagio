@@ -34,6 +34,7 @@ pub(crate) fn pick_tier(state: &State, slug: &str, key: &str) -> autoswap::Tier 
         .unwrap_or(autoswap::Tier::Ready)
 }
 
+#[cfg(test)]
 pub(crate) fn tier_for_pct(pct: f64, trigger: f64) -> autoswap::Tier {
     tier_for(pct, trigger, autoswap::policy::BLOCKED_PCT)
 }
