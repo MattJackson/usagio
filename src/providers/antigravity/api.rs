@@ -61,6 +61,16 @@ pub(super) const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub(super) const CLIENT_ID: &str =
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 
+/// The client behind agy's newer "unified" Google sign-in (blobs it writes
+/// with `"unified": true`). Its refresh tokens are rejected by `CLIENT_ID`
+/// with `unauthorized_client`, and vice versa, so refresh tries both. Its
+/// secret is read from the agy binary like `CLIENT_ID`'s.
+pub(super) const UNIFIED_CLIENT_ID: &str =
+    "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com";
+
+/// Every client a stored agy refresh token may belong to, consumer first.
+const REFRESH_CLIENTS: &[&str] = &[CLIENT_ID, UNIFIED_CLIENT_ID];
+
 /// Google's OpenID userinfo endpoint (email fallback when a blob lacks
 /// `id_token_email`).
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
@@ -352,15 +362,17 @@ fn client_secret_candidates() -> &'static [String] {
     })
 }
 
-enum Attempt {
+pub(super) enum Attempt {
     Done(PResult<Refreshed>),
     /// `invalid_client`: this secret isn't the client's; try the next one.
     WrongSecret,
+    /// `unauthorized_client`: the token was issued to another client.
+    WrongClient,
 }
 
-fn refresh_with(refresh_token: &str, secret: &str) -> Attempt {
+fn refresh_with(client_id: &str, refresh_token: &str, secret: &str) -> Attempt {
     let resp = http_agent().post(TOKEN_URL).send_form(&[
-        ("client_id", CLIENT_ID),
+        ("client_id", client_id),
         ("client_secret", secret),
         ("refresh_token", refresh_token),
         ("grant_type", "refresh_token"),
@@ -372,19 +384,11 @@ fn refresh_with(refresh_token: &str, secret: &str) -> Attempt {
             .and_then(|v| parse_refresh_response(&v)),
         // RFC 6749 §5.2: invalid_grant (revoked / expired refresh token) is
         // terminal; Google answers it with 400. A wrong secret is 401
-        // invalid_client.
+        // invalid_client; a token issued to another client is
+        // unauthorized_client.
         Err(ureq::Error::Status(400 | 401, r)) => {
             let body = r.into_string().unwrap_or_default();
-            if body.contains("invalid_client") {
-                return Attempt::WrongSecret;
-            }
-            if body.contains("invalid_grant") || body.contains("unauthorized_client") {
-                Err(ProviderError::Auth)
-            } else {
-                Err(ProviderError::Other(
-                    "Google token endpoint rejected the refresh".into(),
-                ))
-            }
+            return classify_rejection(&body);
         }
         Err(ureq::Error::Status(429, _)) => Err(ProviderError::RateLimited {
             retry_after_secs: None,
@@ -396,31 +400,63 @@ fn refresh_with(refresh_token: &str, secret: &str) -> Attempt {
     })
 }
 
-/// POST a refresh-token grant to Google's token endpoint with agy's client,
-/// using the client secret read from the installed agy.
+/// What a 400/401 from the token endpoint means for the next attempt.
+pub(super) fn classify_rejection(body: &str) -> Attempt {
+    if body.contains("invalid_client") {
+        Attempt::WrongSecret
+    } else if body.contains("unauthorized_client") {
+        Attempt::WrongClient
+    } else if body.contains("invalid_grant") {
+        Attempt::Done(Err(ProviderError::Auth))
+    } else {
+        Attempt::Done(Err(ProviderError::Other(
+            "Google token endpoint rejected the refresh".into(),
+        )))
+    }
+}
+
+/// POST a refresh-token grant to Google's token endpoint with each of agy's
+/// clients a stored login may belong to (consumer, then unified sign-in),
+/// using the client secrets read from the installed agy.
 pub(super) fn refresh(refresh_token: &str) -> PResult<Refreshed> {
     if refresh_token.trim().is_empty() {
         return Err(ProviderError::Auth);
     }
     // The secret that worked last time first, then the rest from agy.
     let candidates = client_secrets();
-    for secret in &candidates {
-        match refresh_with(refresh_token, secret) {
-            Attempt::WrongSecret => continue,
-            Attempt::Done(result) => {
-                if result.is_ok() {
-                    *WORKING_SECRET.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(secret.clone());
+    if candidates.is_empty() {
+        return Err(ProviderError::Other(
+            "cannot refresh Antigravity login: agy is not installed (its OAuth client secret is read from the agy binary)".into(),
+        ));
+    }
+    let mut wrong_client = false;
+    'clients: for &client_id in REFRESH_CLIENTS {
+        for secret in &candidates {
+            match refresh_with(client_id, refresh_token, secret) {
+                Attempt::WrongSecret => continue,
+                Attempt::WrongClient => {
+                    wrong_client = true;
+                    continue 'clients;
                 }
-                return result;
+                Attempt::Done(result) => {
+                    // Remembered for the consumer client only: the login
+                    // flow uses it too.
+                    if result.is_ok() && client_id == CLIENT_ID {
+                        *WORKING_SECRET.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(secret.clone());
+                    }
+                    return result;
+                }
             }
         }
     }
-    Err(ProviderError::Other(if candidates.is_empty() {
-        "cannot refresh Antigravity login: agy is not installed (its OAuth client secret is read from the agy binary)".into()
-    } else {
-        "cannot refresh Antigravity login: no client secret in the installed agy matched".into()
-    }))
+    if wrong_client {
+        // No client of agy's accepts this token: it can't be refreshed.
+        return Err(ProviderError::Auth);
+    }
+    Err(ProviderError::Other(
+        "cannot refresh Antigravity login: no client secret in the installed agy matched".into(),
+    ))
 }
 
 // ---------------------------------------------------------------------------

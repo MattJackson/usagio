@@ -5,6 +5,13 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.5] - 2026-12-15
+
+### Fixed
+
+- Antigravity account swaps never reached agy. agy (since about 12-13) keeps its login in the keychain item `gemini` / `antigravity-unified`; usagio still wrote only the old `gemini` / `antigravity` item, which agy ignores, so agy stayed signed in to the exhausted account and kept renewing it. usagio now writes the chosen login to both items, verbatim, and reads the unified item first. A new `agy` starts on the swapped-in account; a running agy is expected to pick it up on its next request.
+- Antigravity logins made with agy's newer unified Google sign-in (stored with `"unified": true`) belong to a second OAuth client that rejects usagio's refreshes with `unauthorized_client`. usagio now tries both of agy's clients before flagging a login for re-login.
+
 ## [1.2.4] - 2026-12-10
 
 ### Fixed
