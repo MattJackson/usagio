@@ -73,7 +73,10 @@ fn auto_pick_v2(rows: &[Row], ceiling: f64, trigger: f64, now: DateTime<Utc>) ->
              populate it, or pass an explicit account email"
         );
     }
-    let policy = autoswap::Policy::new(trigger, ceiling);
+    let mut policy = autoswap::Policy::new(trigger, ceiling);
+    if let Some(r) = rows.first() {
+        policy.blocked = autoswap::policy::blocked_pct_for(&r.provider_id);
+    }
     let memory = autoswap::SwapMemory::default();
     let ctx = autoswap::assess::Ctx {
         now,

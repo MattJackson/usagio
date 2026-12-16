@@ -719,6 +719,14 @@ pub(crate) trait Provider: Send + Sync + 'static {
         &[]
     }
 
+    /// The percent at which a window counts as used up (never a swap target,
+    /// a reason to leave). Whole-percent providers keep the default: their 99
+    /// can be 99.9. A provider reporting exact fractions overrides it so an
+    /// account with real room left isn't treated as blocked.
+    fn blocked_pct(&self) -> f64 {
+        crate::autoswap::policy::BLOCKED_PCT
+    }
+
     /// The bundled 16px PNG shown beside this provider's rows, if any.
     fn icon_png16(&self) -> Option<&'static [u8]> {
         None
