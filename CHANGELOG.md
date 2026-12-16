@@ -5,6 +5,13 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.6] - 2026-12-15
+
+### Fixed
+
+- Antigravity kept swapping away from an account with room left (99.38% weekly, session 23%) to one that was really at 100%, every few minutes, even after a manual pick. usagio treats 99% as used up because most providers report whole percents (99 can mean 99.9), but Google reports exact fractions and 99.38% still serves requests. A provider can now set its own "used up" percent; Antigravity's is 99.9. The same threshold now also decides a manual pick's tier and whether the active account's usage is re-read.
+- After an Antigravity swap, agy sessions that are already running stay on the old account: agy's CLI keeps its login in memory and never re-reads the keychain mid-session (checked against agy's binary and live). usagio now posts a notification when it swaps while agy is running: quit agy and run `agy -c` to continue the conversation on the new account.
+
 ## [1.2.5] - 2026-12-15
 
 ### Fixed

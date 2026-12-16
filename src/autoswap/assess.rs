@@ -44,7 +44,7 @@ pub(crate) struct WinAssess {
     /// The reading predates the window's reset (`resets_at ≤ now`): its pct
     /// is an upper bound only.
     pub(crate) pending: bool,
-    /// `lb ≥ BLOCKED_PCT` and not pending.
+    /// `lb ≥ Policy::blocked` and not pending.
     pub(crate) blocked: bool,
     /// `lb ≥ DRAIN_EXIT_PCT` and not pending.
     drain_eligible: bool,
@@ -265,7 +265,7 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
             lb: pct,
             resets_at,
             pending,
-            blocked: pct >= BLOCKED_PCT && !pending,
+            blocked: pct >= ctx.policy.blocked && !pending,
             drain_eligible: pct >= DRAIN_EXIT_PCT && !pending,
             est,
             proj: None,
@@ -332,7 +332,9 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
         .map(|w| time_to(w.current(), DRAIN_EXIT_PCT, w.floored))
         .fold(f64::INFINITY, f64::min);
     let any_pending = windows.iter().any(|w| w.pending);
-    let pending_would_block = windows.iter().any(|w| w.pending && w.lb >= BLOCKED_PCT);
+    let pending_would_block = windows
+        .iter()
+        .any(|w| w.pending && w.lb >= ctx.policy.blocked);
 
     let evidence = match age_s {
         _ if !post_leave_ok => Evidence::Stale,
