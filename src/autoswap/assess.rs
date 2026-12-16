@@ -366,14 +366,15 @@ pub(crate) fn assess(a: &AccountIn, is_active: bool, ctx: &Ctx) -> Assessed {
 
     // The runway rule (active only): leave once the value expected at the
     // next check, plus the swap, reaches the limit; "approaching" one check
-    // earlier. The hard leave (drain) is judged on the estimate from the
-    // reading, never on the blind projection (R3-M1).
+    // earlier. The hard leave (drain) is judged on a Real reading's
+    // estimate, never on an old one or the blind projection (R3-M1).
     if is_active {
+        let real = age_s.is_some_and(|s| s <= REAL_MAX_AGE_S);
         for w in windows.iter_mut().filter(|w| !w.pending && !w.blocked) {
             let lead = w.lead;
             let fwd = |h: f64| lead * SAFETY * h;
             w.leave = w.lb >= w.limit || w.current() + fwd(horizon) >= w.limit;
-            w.leave_hard = w.est + fwd(horizon) >= w.blocked_pct;
+            w.leave_hard = real && w.est + fwd(horizon) >= w.blocked_pct;
             w.approaching = w.current() + fwd(horizon2) >= w.limit;
         }
     }

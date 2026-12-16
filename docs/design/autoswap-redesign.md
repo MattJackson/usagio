@@ -4,6 +4,12 @@ Status: **design v3.1, final spec** (round-3 fixes R3-B1–B3, R3-M1 and build n
 authoritative and §9/§11 are history). Earlier: design v3. It revises v2 after the round-2 review (R2-B1–B3, R2-M1–M4, R2-m1–m5, 9 open decisions).
 The resolutions are in §11. v3 changes are marked **[v3]**. No code changed.
 
+**1.2.8: the runway leave rule (§13) supersedes the fixed trigger.** There is no 99% trigger and no 98% drain
+exit any more: the active account leaves once its runway to the provider's used-up percent `L` is shorter than
+the next check plus the swap. Where §2–§8 say "trigger", read "limit" (`min(cap, ceiling, L)`, with no cap by
+default); where they say "drain exit at ≥ 98/99", read "the hard leave" of §13. Whole-percent providers are used
+up at 100.
+
 **[v3] Model principle: usage only goes up within a window until that window resets.**
 
 - A reading that says a window is full (≥ X%) is a *lower bound*. It stays true until that window's `resets_at`,
@@ -367,8 +373,8 @@ be a Trigger or Rebalance target. Its room is logged as `latched_pts` in the str
 
 | Name | Value | Note |
 |---|---|---|
-| `BLOCKED_PCT` | 99.5 | the single definition of blocked |
-| `DRAIN_EXIT_PCT` | 99 | drain exit needs a reading with `lb ≥ 99` (never a projection) |
+| `BLOCKED_PCT` | 100 (1.2.8) | the used-up percent `L` of whole-percent providers; exact-fraction providers override it (Antigravity 99.99) |
+| `NO_CAP_PCT`, `SWAP_LATENCY_S`, `STEP_TOP_GAP`, `STEP_LOOKBACK_MIN`, `PICK_HOLD_PTS` | 100, 5, 0.001, 360, 1 | 1.2.8 runway rule (§13). `DRAIN_EXIT_PCT` and `TRIGGER_PCT` are deleted |
 | `MIN_LANDING_MIN` | 15 | Ready entry (owner Q2) |
 | `MIN_DRAIN_LANDING_MIN`, `DRAIN_GAIN_MIN` | 5, 5 | the real-gain rule. It supersedes 0.8.8's 5-point gain: 1 weekly point at the default rate is 4 min, which is under the gain |
 | `REAL_MAX_AGE_S`, `EST_MAX_AGE_S` | 180, 600 | evidence classes |
@@ -903,3 +909,68 @@ is no 10-minute cutoff. This is T27 / S14.
 - The only **projection** use is arm 3P Trigger.
 - Every **fetch rule** is in §5.7.
 - Tests T18, T26, T32, T35 and T36 were rewritten to match. T37–T39 and S8b were added. The gate list is updated.
+
+---
+
+## 13. 1.2.8: leave by runway, not at a fixed percent
+
+**Why.** A fixed trigger is wrong at both ends. At a slow weekly trickle, 99% still has a lot of quota left; at a
+fast session burn, the percent was always past the trigger by the time a check ran, and a refused request stalls
+Claude Code (it does not retry). The goal: use every account to the end and never hit the wall.
+
+**Used-up percent `L`** (`Provider::blocked_pct`, read via `blocked_pct_for`): 100 for whole-percent providers
+(Claude, Codex), 99.99 for Antigravity (exact fractions). Blocked ⇔ `lb ≥ L` (unchanged rule, new value). A
+whole-percent reading `p` is a true value in `[p, p + 1)`, so a reading of 99 has up to a point of room: it is
+not blocked and not a reason to leave by itself. A reading of 100 means requests are refused.
+
+**Limit.** `limit_w = min(cap, ceiling (session only), L)`. The cap (`usagio watch --trigger`) defaults to
+`NO_CAP_PCT` (100), so the limit is `L`.
+
+**Lead rate `r`** (`AccountRate::lead`): `max(30-min rate, 5-min peak)`, not floored (an idle account is not
+pushed off early). For whole-percent providers the short-window rates are mostly rounding noise (one step in
+5 min reads as 0.2/min when the true pace is a point an hour), so `r` is measured between **step edges** (the
+first reading of each new value): the rate between the latest edge and the latest edge ≥ 30 min before it
+(within 6 h), and the peak over edge pairs ≥ 5 min apart in the last hour. A drop or a sampling gap > 15 min
+breaks the edge chain. With fewer than two edges it falls back to the sample rates.
+
+**True-now estimate** (active account):
+
+- exact providers: `now% = p + r·(now − t_read)`;
+- whole percents: at the reading, `e = clamp(p + r·(t_read − t_below), p, p + 1 − 0.001)`, where `t_below` is
+  the last reading that showed a lower value (the step crossed after it; conservative by up to one poll).
+  Unknown `t_below` (no lower reading in the log, or the reading is newer than the log): `e = p + 0.5`.
+  Then `now% = e + r·(now − t_read)` (awake age, capped at `EST_MAX_AGE_S`).
+
+**Leave rule** (per binding window): leave iff `lb ≥ limit` or
+`now% + r·SAFETY·(Δcheck + Δswap) ≥ limit`, with `Δcheck = ACTIVE_DRAIN_FLOOR_S` (30 s) and
+`Δswap = SWAP_LATENCY_S` (5 s). Blind (§3.3), `now%` is the projection and `r` the blind rate. The account is
+then Draining and the Draining arm runs as before (Trigger onto a verified Ready target; a manual pick leaves
+only on a Real reading).
+
+**Hard leave** (replaces the drain exit at 98): the same rule against `L`, on the estimate of a Real reading
+(≤ 180 s old), never the blind projection or an older estimate (R3-M1). It gates Drain moves; without a cap it
+coincides with the leave rule.
+
+**Cadence.** The next active check is due at `now + max(30 s, Rs/2)`, where
+`Rs = (limit − now%) / (r·SAFETY)` (`Decision::active_check_at`, part of `next_check_at`). The poller fetches the
+active account when that time has come even inside its tier floor (never sooner than 30 s after the last
+reading). With checks at most `max(30 s, Rs/2)` apart, the rule above fires at the last check with
+`Rs ≤ 35 s`, so the move lands before `L` while the rate holds. "Approaching" (one more check from leaving)
+sets urgency Band and pre-verifies the best Ready target (arm 3P), so the move needs no read.
+
+**Targets** are unchanged: Ready needs `MIN_LANDING_MIN` of runway to its limit at the floored rate, earliest
+weekly reset first. With none, the active stays and Serve moves the moment it is refused. Runway to `L` replaces
+runway to 98 for `hard_runway`, `binds` and Drain targets.
+
+**Manual picks** hold within `PICK_HOLD_PTS` (1) of `L` (`pick_hold_pct_for`): at 99 for whole percents.
+
+**Accepted risk.** An account with no measured pace (idle, then a large burst) has `r ≈ 0`: nothing projects the
+burst, so it can be refused once, after which Serve leaves at once. A whole-percent account idle after a burn
+keeps its last step rate (there is no way to tell idle from a slow trickle within one step), so it leaves once the
+estimate reaches the top of the step.
+
+**Modeled** (`autoswap::sim`, `runway_*` tests; whole percents floor the true value, Antigravity reads exact
+hundredths): see the PR for the table. Gates: a 0.01/min weekly trickle leaves at ≥ 99.9% for both kinds;
+0.5/min and 2/min session burns leave late (≥ 98.5% and ≥ 96–97%) with no refusal and one switch; a burst from
+idle is refused at most once and then served; with no target the account is used to the end (one refusal, no
+move).

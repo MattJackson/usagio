@@ -967,12 +967,18 @@ fn window_status_row_locks_at_the_countdown_threshold() {
     let w = WindowView {
         id: "weekly".into(),
         label: "7d".into(),
-        pct: Some(99.7),
+        pct: Some(100.0),
         reset: "3d".into(),
         blocked: crate::autoswap::policy::BLOCKED_PCT,
     };
     let (text, locked) = window_status_row_at(&w, false).unwrap();
-    assert!(locked, "99.7% is locked per countdown threshold: {text}");
+    assert!(locked, "100% is locked per countdown threshold: {text}");
+    // A whole-percent 99.7 still has room.
+    let room = WindowView {
+        pct: Some(99.7),
+        ..w.clone()
+    };
+    assert!(!window_status_row_at(&room, false).unwrap().1);
     assert!(text.contains("unlocks in"), "{text}");
 }
 
