@@ -300,15 +300,22 @@ impl World {
                 }
             }
         }
-        // Blocked time: the active account truly blocked while another has room.
-        // Room is what the policy counts as room: below the used-up percent
-        // (a true 99.x reads 99, which still has room).
+        // Blocked time: the active account truly blocked while another has room
+        // worth landing on, by the availability model: at least
+        // `MIN_SERVE_LANDING_MIN` of true runway to `L` at the workload's pace
+        // (floored like the engine's). A true 99.6 at 1%/min is 24 s of work:
+        // not room.
         let l = self.l();
+        let room_min = |pct: f64, rate: f64, floor: f64| (l - pct) / rate.max(floor);
         let act = &self.accts[self.idx(&self.active)];
         let act_blocked =
             (act.w >= 100.0 || (act.has_session && act.s >= 100.0)) && act.credits.is_none();
         let other_room = self.accts.iter().any(|a| {
-            !a.key.eq_ignore_ascii_case(&self.active) && a.w < l && !(a.has_session && a.s >= l)
+            !a.key.eq_ignore_ascii_case(&self.active)
+                && room_min(a.w, rw, policy::DEFAULT_RATE_WEEKLY) >= policy::MIN_SERVE_LANDING_MIN
+                && !(a.has_session
+                    && room_min(a.s, rs, policy::DEFAULT_RATE_SESSION)
+                        < policy::MIN_SERVE_LANDING_MIN)
         });
         // A refusal: the active account runs out while active.
         if act_blocked && !self.active_out && !self.asleep(t) {
