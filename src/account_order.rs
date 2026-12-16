@@ -21,6 +21,20 @@ impl Priority {
             DisplayState::Locked { until, .. } => Some(until),
             _ => None,
         };
+        // A lapsed plan's last week keeps running until its reset and the menu
+        // counts down to it, so lapsed accounts order by that reset (still
+        // running first); past or unknown resets tie and fall back to key.
+        if lapsed {
+            return Self {
+                lapsed,
+                locked: false,
+                reset: usage
+                    .weekly_reset
+                    .filter(|r| *r > now)
+                    .unwrap_or(DateTime::<Utc>::MAX_UTC),
+                headroom: 0.0,
+            };
+        }
         // Blocked with no known unlock: locked, ranked after every account
         // that has a real unlock time.
         let indefinite = countdown::has_indefinite_block(usage);
@@ -41,7 +55,7 @@ impl Priority {
     pub(crate) fn cmp(&self, other: &Self) -> Ordering {
         self.lapsed.cmp(&other.lapsed).then_with(|| {
             if self.lapsed {
-                return Ordering::Equal;
+                return self.reset.cmp(&other.reset);
             }
             self.locked
                 .cmp(&other.locked)
@@ -115,5 +129,28 @@ mod tests {
         );
         assert_eq!(known.cmp(&indefinite), Ordering::Less);
         assert_eq!(usable.cmp(&indefinite), Ordering::Less);
+    }
+
+    #[test]
+    fn lapsed_accounts_order_by_running_week_then_tie() {
+        let now = DateTime::from_timestamp(1_000_000, 0).unwrap();
+        let lapsed = |wr: Option<DateTime<Utc>>| {
+            Priority::new(true, &usage(Some(0.0), None, Some(0.0), wr, now), 0.0, now)
+        };
+        let soon = lapsed(Some(now + Duration::days(1)));
+        let later = lapsed(Some(now + Duration::days(4)));
+        let past = lapsed(Some(now - Duration::hours(1)));
+        let unknown = lapsed(None);
+        let live = Priority::new(
+            false,
+            &usage(Some(100.0), None, Some(100.0), None, now),
+            0.0,
+            now,
+        );
+        assert_eq!(soon.cmp(&later), Ordering::Less);
+        assert_eq!(later.cmp(&past), Ordering::Less);
+        assert_eq!(later.cmp(&unknown), Ordering::Less);
+        assert_eq!(past.cmp(&unknown), Ordering::Equal);
+        assert_eq!(live.cmp(&soon), Ordering::Less);
     }
 }
