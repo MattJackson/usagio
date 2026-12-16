@@ -82,6 +82,28 @@ fn priority_order_sinks_lapsed_accounts_alphabetically() {
 }
 
 #[test]
+fn priority_order_puts_lapsed_running_week_above_free() {
+    // dev7 still counts down its last paid week; dev3's is over ("Free").
+    // The countdown row must not sit below the "Free" one.
+    let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
+    let mut free = acct_with_resets("dev3@x.com", Some(0.0), Some(0.0), false, None, None);
+    free.no_subscription = true;
+    let mut running = acct_with_resets(
+        "dev7@x.com",
+        Some(0.0),
+        Some(30.0),
+        false,
+        None,
+        Some(now + chrono::Duration::days(4)),
+    );
+    running.no_subscription = true;
+    let mut v = [free, running];
+    v.sort_by(|a, b| account_priority_cmp(a, b, now));
+    let keys: Vec<&str> = v.iter().map(|a| a.key.as_str()).collect();
+    assert_eq!(keys, ["dev7@x.com", "dev3@x.com"]);
+}
+
+#[test]
 fn weekly_locked_drops_session_reset_row() {
     // Image #13: when the WEEKLY window is locked (100%), the account is fully
     // blocked, so the "5h resets in X" session row is meaningless noise — the
