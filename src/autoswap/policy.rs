@@ -22,8 +22,9 @@ pub(crate) const PICK_HOLD_PTS: f64 = 1.0;
 pub(crate) const MIN_LANDING_MIN: f64 = 15.0;
 /// A Serve target (the active account is already used up) needs at least
 /// this many minutes of hard runway (floored rate) to be worth landing on:
-/// an account at 99.97% would be refused again within seconds.
-pub(crate) const MIN_SERVE_LANDING_MIN: f64 = 1.0;
+/// enough to outlast the switch and the next (fast) check. An account at
+/// 99.97% would be refused again within seconds.
+pub(crate) const MIN_SERVE_LANDING_MIN: f64 = (ACTIVE_DRAIN_FLOOR_S + SWAP_LATENCY_S) as f64 / 60.0;
 /// Drain targets need at least this much hard runway…
 pub(crate) const MIN_DRAIN_LANDING_MIN: f64 = 5.0;
 /// …and this many minutes more than the active account (the real-gain rule).
