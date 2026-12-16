@@ -2,8 +2,10 @@
 //!
 //! ## Where agy keeps its login
 //!
-//! One OS keychain item, written by go-keyring: service `gemini`, account
-//! `antigravity`. On macOS go-keyring stores `go-keyring-base64:` +
+//! An OS keychain item written by go-keyring under service `gemini`. Current
+//! agy reads and writes account `antigravity-unified` (log line "keyringAuth:
+//! loaded unified token"); older builds used account `antigravity`, which
+//! current agy ignores. On macOS go-keyring stores `go-keyring-base64:` +
 //! base64(JSON); other backends may store the JSON as-is. The JSON is a Go
 //! `oauth2.Token` plus identity:
 //!
@@ -14,7 +16,12 @@
 //! ```
 //!
 //! usagio stores that keychain value verbatim as the account's secret blob
-//! and writes it back verbatim to switch, so agy reads exactly what it wrote.
+//! and writes it back verbatim to switch, to both items, so either agy
+//! generation reads the chosen login. Never add `"unified": true` to a blob
+//! usagio minted: agy then refreshes it with its separate unified-sign-in
+//! OAuth client, which rejects usagio's refresh tokens (`unauthorized_client`).
+//! Without the flag agy loads it as a consumer token ("keyringAuth: loaded
+//! token") and refreshes it with `api::CLIENT_ID`, the client usagio uses.
 //! A running agy notices the item change and reloads its in-memory session
 //! (its log line "Stored token metadata changed externally; updating
 //! in-memory auth session"); a new `agy` simply reads the item at startup.
@@ -48,9 +55,12 @@ use crate::providers::trait_def::{
     TokenGrant, TokenLifecycle, TokenRequestStyle, UsageSnapshot, UsageSource,
 };
 
-/// go-keyring's (service, account) for agy's login.
+/// go-keyring's service for agy's login.
 const KEYRING_SERVICE: &str = "gemini";
-const KEYRING_ACCOUNT: &str = "antigravity";
+/// The item current agy reads and writes.
+const KEYRING_ACCOUNT_UNIFIED: &str = "antigravity-unified";
+/// The item older agy builds used; current agy ignores it.
+const KEYRING_ACCOUNT_LEGACY: &str = "antigravity";
 
 /// go-keyring's marker for a base64-encoded value (macOS backend).
 const B64_PREFIX: &str = "go-keyring-base64:";
@@ -220,24 +230,47 @@ fn slot_supported() -> bool {
     crate::platform::current().os_display_name() != "Windows"
 }
 
+/// The login agy reads: the unified item, else (older agy) the legacy one.
 fn slot_read() -> PResult<Option<String>> {
     if !slot_supported() {
         return Ok(None);
     }
-    crate::platform::current()
-        .secrets()
-        .get(KEYRING_SERVICE, KEYRING_ACCOUNT)
-        .map_err(|e| ProviderError::Other(format!("reading agy keychain item: {e:#}")))
+    let secrets = crate::platform::current().secrets();
+    let get = |account: &str| {
+        secrets
+            .get(KEYRING_SERVICE, account)
+            .map_err(|e| ProviderError::Other(format!("reading agy keychain item: {e:#}")))
+    };
+    pick_slot(get(KEYRING_ACCOUNT_UNIFIED)?, || {
+        get(KEYRING_ACCOUNT_LEGACY)
+    })
 }
 
+/// Prefer the unified item; fall back to the legacy one only when it's absent.
+fn pick_slot(
+    unified: Option<String>,
+    legacy: impl FnOnce() -> PResult<Option<String>>,
+) -> PResult<Option<String>> {
+    match unified.filter(|b| !b.trim().is_empty()) {
+        Some(b) => Ok(Some(b)),
+        None => legacy(),
+    }
+}
+
+/// Write the login to both items: current agy reads only the unified one,
+/// older agy only the legacy one.
 fn slot_write(blob: &str) -> PResult<()> {
     if !slot_supported() {
         return Err(ProviderError::Unsupported);
     }
-    crate::platform::current()
-        .secrets()
-        .set(KEYRING_SERVICE, KEYRING_ACCOUNT, blob.trim())
-        .map_err(|e| ProviderError::Other(format!("writing agy keychain item: {e:#}")))
+    let secrets = crate::platform::current().secrets();
+    let set = |account: &str, value: &str| {
+        secrets
+            .set(KEYRING_SERVICE, account, value.trim())
+            .map_err(|e| ProviderError::Other(format!("writing agy keychain item: {e:#}")))
+    };
+    set(KEYRING_ACCOUNT_UNIFIED, blob)?;
+    set(KEYRING_ACCOUNT_LEGACY, blob)
 }
 
 // ---------------------------------------------------------------------------
