@@ -4,11 +4,13 @@ name: CI
 #   PR -> dev : fast lane — fmt + clippy + debug build on all three OSes,
 #               plus the unit tests on macOS (a red test must not wait for qa).
 #   PR -> qa  : full lane — release build, tests, runtime smoke tests.
-#   PR -> main: none — main only promotes what qa signed off on; the real
-#               release build runs on the version tag (release.yml).
+#   PR -> main: full lane again, on the tree main will actually get.
+# Promotion order is enforced: a PR into qa must come from dev, a PR into
+# main must come from qa. The repo ruleset on dev/qa/main requires the
+# "CI result" check, so nothing merges past a red or skipped stage.
 on:
   pull_request:
-    branches: [dev, qa]
+    branches: [dev, qa, main]
   workflow_dispatch:
 
 permissions:
@@ -20,14 +22,51 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Full lane on PRs into qa and on manual runs; fast lane otherwise.
-  FULL: ${{ github.base_ref == 'qa' || github.event_name == 'workflow_dispatch' }}
+  # Full lane on PRs into qa or main and on manual runs; fast lane otherwise.
+  FULL: ${{ github.base_ref == 'qa' || github.base_ref == 'main' || github.event_name == 'workflow_dispatch' }}
 
 jobs:
+  # dev -> qa -> main, no skipping: qa only takes dev, main only takes qa.
+  promotion:
+    name: Promotion order
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check source branch
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+        run: |
+          case "$BASE" in
+            qa)   want=dev ;;
+            main) want=qa ;;
+            *)    echo "PR into ${BASE:-<none>}: any source"; exit 0 ;;
+          esac
+          if [ "$HEAD" != "$want" ]; then
+            echo "::error::PRs into $BASE must come from $want (got $HEAD). Order is dev -> qa -> main."
+            exit 1
+          fi
+          echo "$HEAD -> $BASE ok"
+
+  # The one check the ruleset requires: every matrix leg and the promotion
+  # check must pass (a skipped or cancelled leg counts as a failure).
+  result:
+    name: CI result
+    if: always()
+    needs: [promotion, check]
+    runs-on: ubuntu-latest
+    steps:
+      - name: All required jobs passed
+        env:
+          PROMOTION: ${{ needs.promotion.result }}
+          CHECK: ${{ needs.check.result }}
+        run: |
+          echo "promotion=$PROMOTION check=$CHECK"
+          [ "$PROMOTION" = success ] && [ "$CHECK" = success ]
+
   # All three platforms usagio ships on, in both lanes, so platform-specific
   # breakage is caught at dev. Steps after the build run in the full lane only.
   check:
-    name: ${{ (github.base_ref == 'qa' || github.event_name == 'workflow_dispatch') && 'full' || 'fast' }} (${{ matrix.os }})
+    name: ${{ (github.base_ref == 'qa' || github.base_ref == 'main' || github.event_name == 'workflow_dispatch') && 'full' || 'fast' }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
