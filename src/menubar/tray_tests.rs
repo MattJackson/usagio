@@ -67,6 +67,9 @@ fn tray_countdown_uses_earliest_usable_account_then_waits_for_refresh() {
     next.windows[0].pct = Some(0.0);
     next.windows[1].pct = Some(0.0);
     next.fetched_at = Some(now + chrono::Duration::hours(2));
+    // A fresh reading carries the next reset times.
+    next.session_reset_at = Some(now + chrono::Duration::hours(7));
+    next.weekly_reset_at = Some(now + chrono::Duration::days(9));
     with_now(now + chrono::Duration::hours(2), || {
         assert_eq!(title_for(&snap), "Switch")
     });

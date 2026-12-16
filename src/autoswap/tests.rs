@@ -105,7 +105,7 @@ fn snap(now: DateTime<Utc>, active: &str, accounts: Vec<AccountIn>) -> Snapshot 
         // its own tests (and the simulator reads whole percents).
         policy: {
             let mut p = Policy::new(95.0, 95.0);
-            p.whole_percent = false;
+            p.model.whole_percent = false;
             p
         },
         sleep: Vec::new(),
@@ -1551,7 +1551,12 @@ fn binding_reset_pending_window_is_skipped() {
 fn binding_hysteresis_does_not_flicker_within_the_margin() {
     let t0 = at(17, 0, 0);
     // Session 100 min vs weekly ~95–105 min, alternating.
-    let mut shown = BindingShown::update(None, &display(0.0, 0.0, Some(1.0), Some(1.0)), t0, 95.0);
+    let mut shown = BindingShown::update(
+        None,
+        &display(0.0, 0.0, Some(1.0), Some(1.0)),
+        t0,
+        used_up_at(95.0),
+    );
     let first = shown.unwrap().window;
     for i in 1..10 {
         let t = t0 + Duration::seconds(30 * i);
@@ -1563,22 +1568,24 @@ fn binding_hysteresis_does_not_flicker_within_the_margin() {
             Some(1.0),
             Some(if w < 0.0 { 0.95 } else { 1.0 }),
         );
-        shown = BindingShown::update(shown, &a, t, 95.0);
+        shown = BindingShown::update(shown, &a, t, used_up_at(95.0));
         assert_eq!(shown.unwrap().window, first, "flickered at step {i}");
     }
     // A decisive lead after the dwell switches.
     let a = display(0.0, 60.0, Some(1.0), Some(1.0));
-    let later = BindingShown::update(shown, &a, t0 + Duration::minutes(6), 95.0).unwrap();
+    let later =
+        BindingShown::update(shown, &a, t0 + Duration::minutes(6), used_up_at(95.0)).unwrap();
     assert_eq!(later.window, WindowId::Weekly);
 }
 
 #[test]
 fn binding_override_at_the_trigger_skips_the_dwell() {
     let t0 = at(17, 0, 0);
-    let shown = BindingShown::update(None, &display(70.0, 50.0, None, None), t0, 95.0);
+    let shown = BindingShown::update(None, &display(70.0, 50.0, None, None), t0, used_up_at(95.0));
     assert_eq!(shown.unwrap().window, WindowId::Session);
     let a = display(70.0, 96.0, None, None);
-    let next = BindingShown::update(shown, &a, t0 + Duration::seconds(10), 95.0).unwrap();
+    let next =
+        BindingShown::update(shown, &a, t0 + Duration::seconds(10), used_up_at(95.0)).unwrap();
     assert_eq!(next.window, WindowId::Weekly, "96%w at once");
 }
 
@@ -1636,12 +1643,12 @@ fn rf2_flat_weekly_at_the_trigger_beats_a_slow_rated_session() {
     // Session 10→12 over 30 min (0.067/min), weekly flat at 97 → `97%w`.
     let now = at(17, 16, 0);
     let a = display(12.0, 97.0, Some(2.0 / 30.0), Some(0.0)).sreset(None);
-    let b = super::runway::binding_window_at(&a, now, 95.0).unwrap();
+    let b = super::runway::binding_window_at(&a, now, used_up_at(95.0)).unwrap();
     assert_eq!(b.window, WindowId::Weekly);
     // A no-rate window with the higher pct beats a slow rated one.
     let a = display(12.0, 90.0, Some(2.0 / 30.0), None).sreset(None);
     assert_eq!(
-        super::runway::binding_window_at(&a, now, 95.0)
+        super::runway::binding_window_at(&a, now, used_up_at(95.0))
             .unwrap()
             .window,
         WindowId::Weekly
@@ -1651,15 +1658,20 @@ fn rf2_flat_weekly_at_the_trigger_beats_a_slow_rated_session() {
 #[test]
 fn rf2_spec_70_96_shows_weekly_at_once_and_keeps_it() {
     let t0 = at(17, 0, 0);
-    let shown = BindingShown::update(None, &display(70.0, 50.0, Some(1.0), Some(0.1)), t0, 95.0);
+    let shown = BindingShown::update(
+        None,
+        &display(70.0, 50.0, Some(1.0), Some(0.1)),
+        t0,
+        used_up_at(95.0),
+    );
     assert_eq!(shown.unwrap().window, WindowId::Session);
     let a = display(70.0, 96.0, Some(1.0), Some(0.1));
-    let next = BindingShown::update(shown, &a, t0 + Duration::seconds(10), 95.0);
+    let next = BindingShown::update(shown, &a, t0 + Duration::seconds(10), used_up_at(95.0));
     assert_eq!(next.unwrap().window, WindowId::Weekly, "96%w immediately");
     // Never switch away from a window at the trigger, even after the dwell
     // and with a faster session.
     let fast = display(80.0, 96.0, Some(3.0), Some(0.1));
-    let later = BindingShown::update(next, &fast, t0 + Duration::minutes(10), 95.0);
+    let later = BindingShown::update(next, &fast, t0 + Duration::minutes(10), used_up_at(95.0));
     assert_eq!(later.unwrap().window, WindowId::Weekly);
 }
 
@@ -2037,12 +2049,12 @@ fn r3_display_switches_off_an_over_trigger_window_when_the_other_is_higher() {
     });
     for w in [99.4, 100.0] {
         let a = display(96.0, w, Some(0.1), Some(0.01));
-        let next = BindingShown::update(prev, &a, now, 95.0).unwrap();
+        let next = BindingShown::update(prev, &a, now, used_up_at(95.0)).unwrap();
         assert_eq!(next.window, WindowId::Weekly, "weekly {w}");
     }
     // Both over the trigger, the shown one still higher: keep it.
     let a = display(98.0, 96.0, Some(0.1), Some(0.01));
-    let next = BindingShown::update(prev, &a, now, 95.0).unwrap();
+    let next = BindingShown::update(prev, &a, now, used_up_at(95.0)).unwrap();
     assert_eq!(next.window, WindowId::Session);
 }
 
@@ -2054,12 +2066,13 @@ fn r3_binding_time_to_block_is_none_for_a_non_binding_window() {
     let a = display(50.0, 30.0, Some(0.2), Some(0.01))
         .sreset(Some(now + Duration::minutes(60)))
         .wreset(Some(now + Duration::days(2)));
-    let b = super::runway::binding_window_at(&a, now, 95.0).unwrap();
+    let b = super::runway::binding_window_at(&a, now, used_up_at(95.0)).unwrap();
     assert_eq!(b.window, WindowId::Session);
     assert_eq!(b.time_to_block, None, "{b:?}");
-    // Over the trigger but resetting before it could block.
-    let a = display(92.0, 10.0, Some(0.05), Some(0.0)).sreset(Some(now + Duration::minutes(30)));
-    let b = super::runway::binding_window_at(&a, now, 90.0).unwrap();
+    // Near used up but resetting before it could block (0.5 pt at 0.01/min
+    // is 50 min; the reset is in 30).
+    let a = display(99.5, 10.0, Some(0.01), Some(0.0)).sreset(Some(now + Duration::minutes(30)));
+    let b = binding_window(&a, now).unwrap();
     assert_eq!(b.window, WindowId::Session);
     assert_eq!(b.time_to_block, None, "{b:?}");
 }
@@ -2142,21 +2155,26 @@ fn r3_failure_kind_ignores_the_account_key_and_flags_renewals() {
 #[test]
 fn binding_by_rate_lead_waits_for_the_dwell() {
     let t0 = at(17, 0, 0);
-    let shown = BindingShown::update(None, &display(0.0, 0.0, Some(1.0), Some(1.0)), t0, 95.0);
+    let shown = BindingShown::update(
+        None,
+        &display(0.0, 0.0, Some(1.0), Some(1.0)),
+        t0,
+        used_up_at(95.0),
+    );
     assert_eq!(shown.unwrap().window, WindowId::Session);
     // Weekly blocks in 40 min vs session 100: decisive, but not an override.
     let lead = display(0.0, 60.0, Some(1.0), Some(1.0));
-    let early = BindingShown::update(shown, &lead, t0 + Duration::seconds(30), 95.0);
+    let early = BindingShown::update(shown, &lead, t0 + Duration::seconds(30), used_up_at(95.0));
     assert_eq!(
         early.unwrap().window,
         WindowId::Session,
         "switched before the dwell"
     );
     let just_before = t0 + Duration::seconds(super::policy::BIND_MIN_DWELL_S - 1);
-    let still = BindingShown::update(early, &lead, just_before, 95.0);
+    let still = BindingShown::update(early, &lead, just_before, used_up_at(95.0));
     assert_eq!(still.unwrap().window, WindowId::Session);
     let after = t0 + Duration::seconds(super::policy::BIND_MIN_DWELL_S + 1);
-    let later = BindingShown::update(still, &lead, after, 95.0);
+    let later = BindingShown::update(still, &lead, after, used_up_at(95.0));
     assert_eq!(later.unwrap().window, WindowId::Weekly);
 }
 
@@ -2356,13 +2374,13 @@ fn exact_fraction_provider_keeps_an_account_with_room_left() {
     assert_eq!(switched(&d), Some(("soon", Kind::Prepare)), "{d:?}");
     // Exact-fraction provider: it has room, so it stays.
     let mut s = snap(now, "act", accounts());
-    s.policy.blocked = 99.99;
+    s.policy.model = super::availability::UsageModel::EXACT;
     let d = decide(&s);
     assert_eq!(switched(&d), None, "{d:?}");
     assert!(!assessed(&s, "act").windows.iter().any(|w| w.blocked));
     // At the limit it is blocked again.
     let mut s = snap(now, "act", accounts());
-    s.policy.blocked = 99.99;
+    s.policy.model = super::availability::UsageModel::EXACT;
     s.accounts[0].weekly.as_mut().unwrap().pct = 99.995;
     let d = decide(&s);
     assert_eq!(switched(&d), Some(("soon", Kind::Prepare)), "{d:?}");
@@ -2433,7 +2451,7 @@ fn whole_percent_active_leaves_near_the_end_of_the_last_step() {
     assert_eq!(switched(&decide(&mk(100))), Some(("tgt", Kind::Trigger)));
     // Exact readings are taken as they are: 99 has a point left.
     let mut s = mk(100);
-    s.policy.whole_percent = false;
+    s.policy.model.whole_percent = false;
     assert!(switched(&decide(&s)).is_none());
 }
 
@@ -2450,7 +2468,7 @@ fn active_check_is_half_the_runway() {
         ],
     );
     s.policy = Policy::new(policy::NO_CAP_PCT, policy::NO_CAP_PCT);
-    s.policy.whole_percent = false;
+    s.policy.model.whole_percent = false;
     // 20 points at 1.0 × 1.25 = 16 min of runway: check in 8 min.
     let d = decide(&s);
     let m = (d.active_check_at.unwrap() - now).num_seconds();
@@ -2459,4 +2477,13 @@ fn active_check_is_half_the_runway() {
     s.accounts[0].session.as_mut().unwrap().pct = 99.0;
     let d = decide(&s);
     assert_eq!((d.active_check_at.unwrap() - now).num_seconds(), 30);
+}
+
+/// A whole-percent availability model used up at `pct` (the binding display
+/// tests' threshold).
+fn used_up_at(pct: f64) -> super::availability::UsageModel {
+    super::availability::UsageModel {
+        used_up: pct,
+        whole_percent: true,
+    }
 }
