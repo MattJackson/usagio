@@ -277,7 +277,11 @@ pub(crate) fn refresh_provider_usage_caches_with(
                     if snap.plan.is_some() {
                         plan = snap.plan.clone();
                     }
-                    let cu = cached_from_usage_snapshot(&snap);
+                    let cu = crate::rows::keep_higher_same_window(
+                        slug,
+                        acct.cached_usage.as_ref(),
+                        cached_from_usage_snapshot(&snap),
+                    );
                     if let Some(prev) = &acct.cached_usage {
                         log_epoch_ends(slug, &key, prev, &cu);
                     }
