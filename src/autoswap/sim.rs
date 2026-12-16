@@ -1537,8 +1537,16 @@ fn s13_skipped_integer_values_98_to_100() {
             .decisions
             .iter()
             .rev()
-            .take(3)
-            .map(|(t, d)| format!("{} {:?} {:?}", t.format("%H:%M:%S"), d.reason, d.action))
+            .take(1)
+            .map(|(t, d)| {
+                format!(
+                    "{} {:?} {:?}\n{:#?}",
+                    t.format("%H:%M:%S"),
+                    d.reason,
+                    d.action,
+                    d.diag
+                )
+            })
             .collect();
         assert!(
             tr.blocked_minutes() <= 3.0,
