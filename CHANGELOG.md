@@ -5,6 +5,12 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.9] - 2026-12-16
+
+### Fixed
+
+- Accounts without a subscription were ordered by email only, so a lapsed account still counting down its last paid week (e.g. "4d 15h") could sit below one that just reads "Free". Lapsed accounts still come after every subscribed account, but now order by that last week's reset (still running first, soonest first), then by email once it's over.
+
 ## [1.2.8] - 2026-12-15
 
 ### Fixed
