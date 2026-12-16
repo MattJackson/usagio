@@ -107,6 +107,8 @@ pub(crate) struct Policy {
     pub(crate) enabled: bool,
     /// The provider's env override is set (a switch would be ignored).
     pub(crate) env_override: bool,
+    /// This provider's "blocked" percent ([`blocked_pct_for`]).
+    pub(crate) blocked: f64,
 }
 
 impl Policy {
@@ -117,6 +119,7 @@ impl Policy {
             use_credits: false,
             enabled: trigger <= 100.0,
             env_override: false,
+            blocked: BLOCKED_PCT,
         }
     }
 
@@ -129,4 +132,10 @@ impl Policy {
     pub(crate) fn limit_weekly(&self) -> f64 {
         self.trigger
     }
+}
+
+/// The percent at which `slug`'s windows count as blocked: [`BLOCKED_PCT`]
+/// unless the provider reports exact fractions (`Provider::blocked_pct`).
+pub(crate) fn blocked_pct_for(slug: &str) -> f64 {
+    crate::providers::get(slug).map_or(BLOCKED_PCT, |p| p.blocked_pct())
 }

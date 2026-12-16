@@ -874,3 +874,21 @@ fn refresh_rejections_pick_the_next_secret_client_or_give_up() {
     ));
     assert_ne!(api::CLIENT_ID, api::UNIFIED_CLIENT_ID);
 }
+
+/// Google's quota is an exact remaining fraction, so only a window within a
+/// tenth of a point of the limit counts as blocked (whole-percent providers
+/// keep 99).
+#[test]
+fn blocked_threshold_is_near_the_exact_limit() {
+    assert!((AntigravityProvider.blocked_pct() - 99.9).abs() < 1e-9);
+    assert!(AntigravityProvider.blocked_pct() > crate::autoswap::policy::BLOCKED_PCT);
+}
+
+/// A running agy never re-reads the keychain, so a swap tells the user to
+/// restart it with `agy -c` (which resumes the conversation).
+#[test]
+fn restart_notice_names_the_account_and_agy_c() {
+    let msg = restart_notice_text("next@example.com");
+    assert!(msg.contains("next@example.com"));
+    assert!(msg.contains("`agy -c`"));
+}
