@@ -5,7 +5,7 @@ use super::render::{pct, pct_num, u16len};
 use chrono::{DateTime, Utc};
 
 /// The engine's view of an account row (display only).
-fn account_in_for(a: &AcctView) -> crate::autoswap::AccountIn {
+pub(super) fn account_in_for(a: &AcctView) -> crate::autoswap::AccountIn {
     use crate::autoswap::{AccountIn, WindowIn};
     let pct_of = |id: &str| a.windows.iter().find(|w| w.id == id).and_then(|w| w.pct);
     AccountIn {
@@ -31,7 +31,7 @@ pub(super) fn binding_for(
     if !a.has_data || a.no_subscription {
         return None;
     }
-    crate::autoswap::runway::binding_window_at(&account_in_for(a), now, a.trigger)
+    crate::autoswap::runway::binding_window_at(&account_in_for(a), now, a.model)
 }
 
 /// Displayed binding window per (provider, account), with hysteresis. In
@@ -63,7 +63,6 @@ pub(super) fn shown_binding(
     sec: &ProviderSection,
     a: &AcctView,
     now: DateTime<Utc>,
-    trigger: f64,
 ) -> Option<crate::autoswap::WindowId> {
     if !a.has_data || a.no_subscription {
         return None;
@@ -72,7 +71,6 @@ pub(super) fn shown_binding(
     // by default they see the fresh binding window; a test that holds
     // `RealBindingHysteresis` exercises the real path below.
     if binding_hysteresis_bypassed() {
-        let _ = trigger;
         return binding_for(a, now).map(|b| b.window);
     }
     let key = format!("{}/{}", sec.provider_id, a.key);
@@ -82,7 +80,7 @@ pub(super) fn shown_binding(
         map.get(&key).copied(),
         &account_in_for(a),
         now,
-        trigger,
+        a.model,
     );
     match next {
         Some(n) => {
@@ -146,7 +144,7 @@ fn short_minutes(m: f64) -> String {
 
 /// Tooltip body: `email — session X, weekly Y%w ← binds, blocks in ~Nm at
 /// current pace`, plus the engine's floored-rate verdict when it differs.
-pub(super) fn binding_tooltip(a: &AcctView, now: DateTime<Utc>, trigger: f64) -> String {
+pub(super) fn binding_tooltip(a: &AcctView, now: DateTime<Utc>) -> String {
     use crate::autoswap::runway::time_to;
     let s = a.windows.first().and_then(|w| w.pct);
     let w = a.windows.get(1).and_then(|w| w.pct);
@@ -194,7 +192,7 @@ pub(super) fn binding_tooltip(a: &AcctView, now: DateTime<Utc>, trigger: f64) ->
     // The engine judges with the floored rate; say so when it is stricter
     // than the account's own pace (R2-m3).
     if let Some(b) = b {
-        let engine = time_to(b.pct, trigger, a.rate.floored(b.window));
+        let engine = time_to(b.pct, a.model.used_up, a.rate.floored(b.window));
         let own = b.time_to_block.unwrap_or(f64::INFINITY);
         if engine < crate::autoswap::policy::MIN_LANDING_MIN
             && own >= 2.0 * crate::autoswap::policy::MIN_LANDING_MIN

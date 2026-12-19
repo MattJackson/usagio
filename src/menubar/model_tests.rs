@@ -1,8 +1,9 @@
 use super::*;
 use crate::menubar::render::{menu_signature, submenu_info_rows, title_for};
 use crate::menubar::test_support::{
-    acct, acct_with_resets, bands, codex_state_acct, next_mtime_tag, one_section_snap, push_claude,
-    recovery_with, restore_test_acct, save_state_with_mtime, two_section_snap, SNAPSHOT_LOCK,
+    acct, acct_with_resets, bands, claude_section, codex_state_acct, next_mtime_tag,
+    one_section_snap, push_claude, recovery_with, restore_test_acct, save_state_with_mtime,
+    two_section_snap, SNAPSHOT_LOCK,
 };
 use crate::menubar::tray::tray_target;
 use crate::providers;
@@ -243,7 +244,6 @@ fn active_account_looks_across_sections() {
         capture_api_key: Vec::new(),
         autoswap: false,
         use_credits: false,
-        threshold: 95.0,
         notification_config: crate::notifications::NotificationConfig::default(),
         tray_icon_mode: None,
     };
@@ -732,7 +732,6 @@ fn provider_grouped_order_partitions_and_sorts_alphabetically() {
         capture_api_key: Vec::new(),
         autoswap: false,
         use_credits: false,
-        threshold: 95.0,
         notification_config: crate::notifications::NotificationConfig::default(),
         tray_icon_mode: None,
     };
@@ -857,40 +856,79 @@ fn at_risk_tray_falls_back_to_locked_active_when_nothing_else_is_active() {
 }
 
 #[test]
-fn recovery_offers_a_healthy_alternative_and_skips_unusable_ones() {
+fn recovery_shows_the_active_accounts_own_countdown_whatever_the_alternatives() {
+    // The title is the active account's own lock: another account with room
+    // is auto-swap's business (it moves there unless the user picked this
+    // one), so the tray never says "Switch".
     let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
-    let healthy = || acct("alt@x.com", Some(0.0), Some(0.0), false);
+    let healthy = || {
+        let mut a = acct("alt@x.com", Some(0.0), Some(0.0), false);
+        a.fetched_at = Some(now);
+        a
+    };
     let (title, detail) = recovery_with(now, healthy()).expect("recovery info");
-    assert_eq!(title, "Switch");
-    assert_eq!(detail, "alt@x.com · Usage available");
+    assert_eq!(title, "🔒 1h 0m");
+    assert!(
+        detail.starts_with("active@x.com · usable again "),
+        "{detail}"
+    );
 
-    // Every kind of unusable alternative is passed over → the active
-    // account's own lock countdown is what the tray shows.
     type Spoil = fn(&mut AcctView);
-    let kinds: [(&str, Spoil); 4] = [
+    let kinds: [(&str, Spoil); 5] = [
         ("needs re-login", |a| a.needs_relogin = true),
         ("refresh error", |a| a.error = Some("boom".into())),
         ("lapsed plan", |a| a.no_subscription = true),
         ("no data", |a| a.has_data = false),
+        // A reset passed on the alternative: still not the active's business.
+        ("reset pending", |a| {
+            a.windows[0].pct = Some(100.0);
+            a.session_reset_at =
+                Some(Utc.timestamp_opt(1_000_000, 0).unwrap() - chrono::Duration::minutes(10));
+        }),
     ];
     for (what, mutate) in kinds {
         let mut alt = healthy();
         mutate(&mut alt);
         let (title, _) = recovery_with(now, alt).expect("recovery info");
-        assert_eq!(title, "🔒 1h 0m", "{what} alternative must be skipped");
+        assert_eq!(title, "🔒 1h 0m", "{what}");
     }
 }
 
 #[test]
-fn recovery_does_not_offer_an_account_sitting_exactly_at_the_lock_threshold() {
+fn an_account_with_too_little_room_is_locked_everywhere() {
+    // Live: Antigravity at 99.9696% weekly (0.03% left). The engine never
+    // lands there, so it is not usable: its row and the tray both count down
+    // to its reset instead of showing 99.97% / "Switch".
     let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
-    // 99.5% with a reset that already passed and a fresh reading after it:
-    // not stale, not locked, but still effectively exhausted.
-    let mut edge = acct("edge@x.com", Some(99.5), Some(0.0), false);
-    edge.session_reset_at = Some(now - chrono::Duration::minutes(10));
-    edge.fetched_at = Some(now);
-    let (title, _) = recovery_with(now, edge).expect("recovery info");
-    assert_eq!(title, "🔒 1h 0m");
+    let agy = |weekly: f64| {
+        let mut a = acct("thin@x.com", Some(0.0), Some(weekly), true);
+        a.provider_id = "antigravity";
+        a.model = crate::autoswap::availability::UsageModel::EXACT;
+        a.weekly_reset_at = Some(now + chrono::Duration::hours(5));
+        a.fetched_at = Some(now);
+        a
+    };
+    let mut sec = claude_section();
+    sec.provider_id = "antigravity";
+    sec.accounts = vec![agy(99.9696)];
+    let (title, detail) =
+        crate::menubar::render::recovery_status(&sec, &agy(99.9696), now).expect("recovery info");
+    assert_eq!(title, "🔒 5h 0m", "{detail}");
+    assert!(detail.contains("thin@x.com"), "{detail}");
+    assert!(matches!(
+        crate::countdown::compute_display(&account_usage_for(&agy(99.9696)), now),
+        crate::countdown::DisplayState::Locked { .. }
+    ));
+    // 2 points left is 8 minutes at the default weekly pace: usable.
+    sec.accounts = vec![agy(98.0)];
+    assert_eq!(
+        crate::menubar::render::recovery_status(&sec, &agy(98.0), now),
+        None
+    );
+    assert!(matches!(
+        crate::countdown::compute_display(&account_usage_for(&agy(98.0)), now),
+        crate::countdown::DisplayState::Usage { .. }
+    ));
 }
 
 // --- cached state / snapshot pipeline ----------------------------------
@@ -1005,7 +1043,13 @@ fn build_snapshot_buckets_accounts_by_provider_with_their_own_active() {
 
     let snap = build_snapshot();
     assert!(snap.autoswap);
-    assert_eq!(snap.threshold, 99.0, "a saved trigger_pct is ignored");
+    // A saved trigger_pct is ignored: every account carries its provider's
+    // availability model.
+    assert!(snap
+        .sections
+        .iter()
+        .flat_map(|s| s.accounts.iter())
+        .all(|a| a.model == crate::autoswap::availability::UsageModel::of(a.provider_id)));
     assert_eq!(snap.tray_icon_mode.as_deref(), Some("codex"));
     let claude = snap
         .sections

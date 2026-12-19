@@ -928,7 +928,7 @@ fn menu_signature_changes_when_a_window_reset_changes() {
         label: "Opus 7d".into(),
         pct: Some(30.0),
         reset: "3h".into(),
-        blocked: crate::autoswap::policy::BLOCKED_PCT,
+        model: crate::autoswap::availability::UsageModel::WHOLE_PERCENT,
     });
     let base = one_section_snap(a);
     let sig1 = menu_signature(&base);
@@ -967,12 +967,18 @@ fn window_status_row_locks_at_the_countdown_threshold() {
     let w = WindowView {
         id: "weekly".into(),
         label: "7d".into(),
-        pct: Some(99.7),
+        pct: Some(100.0),
         reset: "3d".into(),
-        blocked: crate::autoswap::policy::BLOCKED_PCT,
+        model: crate::autoswap::availability::UsageModel::WHOLE_PERCENT,
     };
     let (text, locked) = window_status_row_at(&w, false).unwrap();
-    assert!(locked, "99.7% is locked per countdown threshold: {text}");
+    assert!(locked, "100% is locked per countdown threshold: {text}");
+    // A whole-percent 99.7 still has room.
+    let room = WindowView {
+        pct: Some(99.7),
+        ..w.clone()
+    };
+    assert!(!window_status_row_at(&room, false).unwrap().1);
     assert!(text.contains("unlocks in"), "{text}");
 }
 
@@ -1311,7 +1317,7 @@ fn stat_display_label_names_claude_windows_and_falls_back_to_the_short_label() {
         label: "short".into(),
         pct: None,
         reset: String::new(),
-        blocked: crate::autoswap::policy::BLOCKED_PCT,
+        model: crate::autoswap::availability::UsageModel::WHOLE_PERCENT,
     };
     assert_eq!(stat_display_label(&w("session")), "Session");
     assert_eq!(stat_display_label(&w("weekly")), "Weekly");
@@ -1405,7 +1411,7 @@ fn submenu_info_rows_edge_cases_for_missing_data() {
         label: "Opus".into(),
         pct: Some(100.0),
         reset: "1d".into(),
-        blocked: crate::autoswap::policy::BLOCKED_PCT,
+        model: crate::autoswap::availability::UsageModel::WHOLE_PERCENT,
     });
     assert_eq!(
         submenu_info_items(&sec, &a),
@@ -1528,7 +1534,7 @@ fn recovery_ignores_a_maxed_opus_only_window() {
             label: "Opus 7d".into(),
             pct: Some(100.0),
             reset: "2d".into(),
-            blocked: crate::autoswap::policy::BLOCKED_PCT,
+            model: crate::autoswap::availability::UsageModel::WHOLE_PERCENT,
         });
         a
     };
@@ -1599,13 +1605,13 @@ fn recovery_only_offers_alternatives_the_provider_can_switch_to() {
 }
 
 #[test]
-fn recovery_prefers_the_first_of_two_equally_early_unlocks() {
+fn recovery_detail_names_the_active_account_not_another_unlock() {
     let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
     let (_, detail) =
         recovery_with(now, locked_for("tie@x.com", now, false)).expect("recovery info");
     assert!(
-        detail.contains("Next available: active@x.com"),
-        "a tie keeps the earlier entry: {detail}"
+        detail.starts_with("active@x.com · usable again "),
+        "{detail}"
     );
 }
 
@@ -1705,7 +1711,7 @@ fn stale_after_reset_window_is_not_shown_as_locked() {
         label: "7d".into(),
         pct: Some(100.0),
         reset: "<1m".into(),
-        blocked: crate::autoswap::policy::BLOCKED_PCT,
+        model: crate::autoswap::availability::UsageModel::WHOLE_PERCENT,
     };
     let (text, locked) = window_status_row_at(&w, true).unwrap();
     assert!(!locked && !text.contains("locked"), "{text}");

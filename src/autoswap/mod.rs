@@ -12,6 +12,7 @@
 //! that say a window *has room* go out of date.
 
 pub(crate) mod assess;
+pub(crate) mod availability;
 pub(crate) mod memory;
 pub(crate) mod policy;
 pub(crate) mod rates;
@@ -281,6 +282,10 @@ struct CandDiag {
     trigger_latched: bool,
     weekly_reset: Option<DateTime<Utc>>,
     soft_runway: f64,
+    hard_runway: f64,
+    lb: f64,
+    est: f64,
+    servable: bool,
 }
 
 /// `decide`'s result.
@@ -291,6 +296,9 @@ pub(crate) struct Decision {
     /// Accounts to read before deciding again (`NeedReading`), best first.
     need_reading: Vec<String>,
     pub(crate) next_check_at: Option<DateTime<Utc>>,
+    /// When the active account's next reading is due by its runway (the
+    /// poller lets it past the tier floor then, §5).
+    pub(crate) active_check_at: Option<DateTime<Utc>>,
     pub(crate) urgency: Urgency,
     /// Draining/Blocked with any candidate that is verified, unknown or
     /// could be read (TIGHT cadence instead of BASE).
@@ -439,6 +447,14 @@ impl<'a> Decider<'a> {
         //    when it can run on credits: plan room always comes first (I7).
         let on_credits = act.tier == Tier::Credits;
         if act.tier == Tier::Blocked || on_credits || act.lapsed {
+            // The user picked this account while it was already used up: the
+            // choice is theirs, so it stays until its window resets and the
+            // hold is released, never served or prepared away. A pick made
+            // with room left (settled Ready or Draining) still leaves once it
+            // runs out; a lapsed account never resets, so it is not held.
+            if !act.lapsed && self.pick.is_some_and(|p| p.settled == Tier::Blocked) {
+                return Out::Stay(Reason::ManualHold);
+            }
             let servable = self.sorted(|c| c.servable);
             let t = servable
                 .iter()
@@ -453,7 +469,12 @@ impl<'a> Decider<'a> {
                 return Out::Switch(t.key.clone(), kind);
             }
             let mut pending = self.reset_pending_unread();
-            for c in self.sorted(|c| !c.blocked && !c.servable && !c.any_pending && !c.attempted) {
+            // Accounts a read could make servable (a stale or pre-leave
+            // reading); not one whose fresh reading already shows too little
+            // room to land on.
+            for c in self.sorted(|c| {
+                !c.blocked && !c.servable && !c.verified && !c.any_pending && !c.attempted
+            }) {
                 pending.push(c.key.clone());
             }
             if !pending.is_empty() {
@@ -482,9 +503,12 @@ impl<'a> Decider<'a> {
                 if p.settled >= Tier::Draining {
                     return Out::Stay(Reason::ManualHold);
                 }
-                // A pick leaves at the trigger only on a Real reading at it,
-                // never on an estimate or projection (0.10.4).
-                let lb_over = act.windows.iter().any(|w| w.binds && w.lb >= w.limit);
+                // A pick leaves only on a Real reading that says leave, never
+                // on the blind projection (0.10.4).
+                let lb_over = act
+                    .windows
+                    .iter()
+                    .any(|w| w.binds && (w.lb >= w.limit || (w.proj.is_none() && w.leave)));
                 if act.evidence != Evidence::Real || !lb_over {
                     if self.active_readable() && act.evidence != Evidence::Real {
                         return Out::Need(vec![act.key.clone()], Reason::ManualPick);
@@ -496,7 +520,7 @@ impl<'a> Decider<'a> {
             if let Some(o) = self.evidence_pick(&ready, Kind::Trigger) {
                 return o;
             }
-            if act.lb_drain_eligible() {
+            if act.leave_hard_on_reading() {
                 let need = MIN_DRAIN_LANDING_MIN.max(act.hard_runway + DRAIN_GAIN_MIN);
                 let drain = self.sorted(|c| {
                     c.tier == Tier::Draining && !c.drained_latched && c.hard_runway >= need
@@ -514,8 +538,9 @@ impl<'a> Decider<'a> {
             return Out::StayStuck(Reason::Draining);
         }
 
-        // 3P. Blind in band: pre-verify the best Ready target (never a pick).
-        if act.blind_in_band && self.pick.is_none() {
+        // 3P. Blind in band, or within a check of leaving: pre-verify the
+        //     best Ready target (never a pick) so the move needs no read.
+        if (act.blind_in_band || act.approaching()) && self.pick.is_none() {
             let ready = self.sorted(|c| c.ready_basis);
             if let Some(best) = ready.first() {
                 if !best.verified && !best.attempted && !best.unverified {
@@ -557,8 +582,9 @@ impl<'a> Decider<'a> {
     fn prepare(&self) -> Option<Out> {
         let act = &self.act;
         let act_until = act.blocked_until?;
-        // A confirmed block ends manual protection: prepare an earlier unlock
-        // even after a manual pick, while retaining cooldown and evidence gates.
+        // A pick made while used up never gets here (Serve stays on it); one
+        // made with room that later ran out prepares like any other account,
+        // with the cooldown and evidence gates.
         if act.lapsed || act.tier == Tier::Credits {
             return None;
         }
@@ -585,6 +611,7 @@ impl<'a> Decider<'a> {
             Tier::Draining => Urgency::Draining,
             Tier::Ready
                 if act.blind_in_band
+                    || act.approaching()
                     || act
                         .windows
                         .iter()
@@ -596,6 +623,18 @@ impl<'a> Decider<'a> {
         }
     }
 
+    /// The runway check (§5): half the active account's runway to its
+    /// limit, at least the fast active floor. `None` with no rate or blocked.
+    fn active_check_at(&self) -> Option<DateTime<Utc>> {
+        let m = self.act.check_in_min;
+        if !m.is_finite() {
+            return None;
+        }
+        // A hugely out-of-range pct must not overflow the date.
+        let secs = (m * 60.0).min(1.0e9) as i64;
+        Duration::try_seconds(secs).and_then(|d| self.s.now.checked_add_signed(d))
+    }
+
     fn next_check_at(&self, out: &Out) -> Option<DateTime<Utc>> {
         let now = self.s.now;
         let mut best: Option<DateTime<Utc>> = None;
@@ -604,27 +643,8 @@ impl<'a> Decider<'a> {
                 best = Some(best.map_or(t, |b| b.min(t)));
             }
         };
-        let act_in = self
-            .s
-            .accounts
-            .iter()
-            .find(|a| a.key.eq_ignore_ascii_case(&self.act.key));
-        if let Some(a) = act_in.filter(|_| !self.act.blocked) {
-            for w in self.act.windows.iter().filter(|w| w.binds) {
-                let r = a.rate.own(w.id).unwrap_or(0.0);
-                for limit in [w.limit, DRAIN_EXIT_PCT] {
-                    let m = runway::time_to(w.est, limit, r);
-                    if m.is_finite() && m > 0.0 {
-                        // A hugely out-of-range pct must not overflow the date.
-                        let secs = (m * 60.0).min(1.0e9) as i64;
-                        if let Some(t) =
-                            Duration::try_seconds(secs).and_then(|d| now.checked_add_signed(d))
-                        {
-                            take(t);
-                        }
-                    }
-                }
-            }
+        if let Some(t) = self.active_check_at() {
+            take(t);
         }
         for a in &self.s.accounts {
             for w in [a.session.as_ref(), a.weekly.as_ref()]
@@ -665,6 +685,7 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
         reason,
         need_reading: Vec::new(),
         next_check_at: None,
+        active_check_at: None,
         urgency: Urgency::Calm,
         actionable: false,
         active_tier: tier,
@@ -707,11 +728,16 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
     };
     let out = d.arms();
     let urgency = d.urgency();
+    // A used-up account the user picked stays until its reset: nothing to
+    // act on, so no fast backstop cadence while it waits.
+    let held_used_up = d.act.blocked && matches!(out, Out::Stay(Reason::ManualHold));
     let actionable = matches!(urgency, Urgency::Draining | Urgency::Blocked)
+        && !held_used_up
         && d.cands
             .iter()
             .any(|c| !c.blocked || c.tier == Tier::Unknown);
     let next_check_at = d.next_check_at(&out);
+    let active_check_at = d.active_check_at();
     let diag = Diag {
         lb: d.act.max_lb(),
         est: d.act.max_est(),
@@ -732,6 +758,10 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
                 trigger_latched: c.trigger_latched,
                 weekly_reset: c.weekly_reset,
                 soft_runway: c.soft_runway,
+                hard_runway: c.hard_runway,
+                lb: c.max_lb(),
+                est: c.max_est(),
+                servable: c.servable,
             })
             .collect(),
     };
@@ -761,6 +791,7 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
         reason,
         need_reading,
         next_check_at,
+        active_check_at,
         urgency,
         actionable,
         active_tier: d.act.tier,

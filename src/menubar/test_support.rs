@@ -5,7 +5,6 @@ use crate::menubar::render::recovery_status;
 use crate::providers::trait_def::{ReportedUsage, ResetGrant};
 use crate::providers::{CaptureMode, SeverityBands, CLAUDE_SLUG};
 use crate::store::State;
-use crate::watch::cadence::TRIGGER_PCT;
 use chrono::{DateTime, TimeZone, Utc};
 use std::cell::Cell as StdCell;
 use std::time::Duration;
@@ -57,14 +56,14 @@ pub(super) fn acct(
                 label: "5h".into(),
                 pct: session,
                 reset: "3h".into(),
-                blocked: crate::autoswap::policy::BLOCKED_PCT,
+                model: crate::autoswap::availability::UsageModel::WHOLE_PERCENT,
             },
             WindowView {
                 id: "weekly".into(),
                 label: "7d".into(),
                 pct: weekly,
                 reset: "2d".into(),
-                blocked: crate::autoswap::policy::BLOCKED_PCT,
+                model: crate::autoswap::availability::UsageModel::WHOLE_PERCENT,
             },
         ],
         updated: "1m ago".into(),
@@ -91,7 +90,7 @@ pub(super) fn acct(
         renew_failed: None,
         account_page: false,
         rate: Default::default(),
-        trigger: TRIGGER_PCT,
+        model: crate::autoswap::availability::UsageModel::WHOLE_PERCENT,
     }
 }
 
@@ -116,7 +115,6 @@ pub(super) fn one_section_snap(a: AcctView) -> Snapshot {
         capture_api_key: Vec::new(),
         autoswap: false,
         use_credits: false,
-        threshold: 95.0,
         notification_config: crate::notifications::NotificationConfig::default(),
         tray_icon_mode: None,
     }
@@ -152,7 +150,6 @@ pub(super) fn two_section_snap(
         capture_api_key: Vec::new(),
         autoswap: false,
         use_credits: false,
-        threshold: 95.0,
         notification_config: crate::notifications::NotificationConfig::default(),
         tray_icon_mode,
     }
