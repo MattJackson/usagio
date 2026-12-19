@@ -202,6 +202,7 @@ pub(super) fn account_usage_for(a: &AcctView) -> AccountUsage {
         weekly_reset: a.weekly_reset_at,
         fetched_at: a.fetched_at,
         model: a.model,
+        rate: a.rate,
     }
 }
 
@@ -254,14 +255,6 @@ pub(super) fn acct_max_pct(a: &AcctView) -> Option<f64> {
         .iter()
         .filter_map(|w| w.pct)
         .fold(None, |acc, p| Some(acc.map_or(p, |m: f64| m.max(p))))
-}
-
-/// Whether the session or weekly window (the ones `compute_display` locks on)
-/// is used up by the account's availability model. Scoped windows (e.g.
-/// Opus) are ignored: they can be maxed while the account stays usable.
-pub(super) fn any_window_used_up(a: &AcctView) -> bool {
-    let (s, w) = summary_pcts(a);
-    [s, w].into_iter().flatten().any(|p| a.model.is_used_up(p))
 }
 
 /// Whether the provider currently under an env-override that would defeat any

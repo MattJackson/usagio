@@ -1177,7 +1177,10 @@ fn t37_r3b3_claimed_reset_starts_new_epoch() {
 }
 
 #[test]
-fn t38_r3b2_pick_on_blocked_dev8_reset_read_moves_user() {
+fn t38_r3b2_pick_on_blocked_dev8_stays_until_its_reset() {
+    // The user picked dev8 while it was used up: a held pick. Another
+    // account reset meanwhile, but the pick is the user's choice and stays
+    // (1.3.0; before, the engine read dev6 and served the user away).
     let now = ymd(10, 26, 5, 0, 5);
     let mut s = snap(
         now,
@@ -1189,17 +1192,17 @@ fn t38_r3b2_pick_on_blocked_dev8_reset_read_moves_user() {
     );
     s.manual = pick("dev8", at(21, 0, 0), Tier::Blocked);
     let mut b = Budget::default();
-    b.note_429(now.timestamp() - 20); // a 429 on dev8 within the last 60 s
     let mut asked = Vec::new();
     let (d, _) = decide_with_reads(&mut s, &mut b, &mut |k, _| {
         asked.push(k.to_string());
-        assert_ne!(k, "dev8", "dev8 is never fetched while lb-blocked");
-        let mut fresh = acct("dev6", 0.0, 0.0, now).wreset(Some(ymd(11, 2, 5, 0, 0)));
-        fresh.key = k.to_string();
-        ReadResult::Ok(Box::new(fresh))
+        ReadResult::Ok(Box::new(acct(k, 0.0, 0.0, now)))
     });
-    assert_eq!(asked, vec!["dev6".to_string()], "despite the storm guard");
-    assert_eq!(switched(&d), Some(("dev6", Kind::Serve)), "{d:?}");
+    assert!(
+        asked.is_empty(),
+        "a held pick needs no candidate reads: {asked:?}"
+    );
+    assert!(switched(&d).is_none(), "{d:?}");
+    assert_eq!(d.reason, Reason::ManualHold, "{d:?}");
 }
 
 #[test]
@@ -1749,9 +1752,9 @@ fn rf5_stuck_notice_rearms_only_on_a_real_tier_change() {
 }
 
 #[test]
-fn blocked_manual_pick_prepares_earlier_session_reset_after_cooldown() {
+fn blocked_manual_pick_prepares_only_when_not_picked_used_up() {
     let now = at(12, 0, 0);
-    for settled in [Tier::Ready, Tier::Draining, Tier::Blocked] {
+    let mk = |settled| {
         let mut s = snap(
             now,
             "dev8",
@@ -1762,6 +1765,12 @@ fn blocked_manual_pick_prepares_earlier_session_reset_after_cooldown() {
             ],
         );
         s.manual = pick("dev8", now - Duration::hours(1), settled);
+        s
+    };
+    // Picked with room (settled Ready or Draining) and run out since:
+    // prepared like any other account, behind the cooldown.
+    for settled in [Tier::Ready, Tier::Draining] {
+        let mut s = mk(settled);
         let d = decide(&s);
         assert_eq!(switched(&d), Some(("dev4", Kind::Prepare)), "{d:?}");
         s.memory.last_switch_at = Some(now.timestamp());
@@ -1777,6 +1786,10 @@ fn blocked_manual_pick_prepares_earlier_session_reset_after_cooldown() {
             "never prepare to a later reset"
         );
     }
+    // Picked while already used up: the user's choice stays until it resets.
+    let d = decide(&mk(Tier::Blocked));
+    assert!(switched(&d).is_none(), "{d:?}");
+    assert_eq!(d.reason, Reason::ManualHold, "{d:?}");
 }
 
 #[test]
@@ -2386,7 +2399,7 @@ fn exact_fraction_provider_keeps_an_account_with_room_left() {
     assert_eq!(switched(&d), Some(("soon", Kind::Prepare)), "{d:?}");
 }
 
-// --- 1.2.9 runway rule -------------------------------------------------------
+// --- 1.3.0 runway rule -------------------------------------------------------
 
 /// A whole-percent trickle (0.01/min) read every minute: the 30-minute
 /// sample rate is rounding noise, the step edges measure the true pace.

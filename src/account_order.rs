@@ -89,6 +89,7 @@ mod tests {
             weekly_reset: wr,
             fetched_at: Some(now),
             model: crate::autoswap::availability::UsageModel::WHOLE_PERCENT,
+            rate: Default::default(),
         }
     }
 

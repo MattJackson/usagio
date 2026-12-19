@@ -42,7 +42,7 @@ fn tray_target_pinned_missing_provider_falls_back_to_at_risk() {
 }
 
 #[test]
-fn tray_countdown_uses_earliest_usable_account_then_waits_for_refresh() {
+fn tray_countdown_is_the_active_accounts_own_lock() {
     let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
     let mut active = acct("active@x.com", Some(0.0), Some(100.0), true);
     active.weekly_reset_at = Some(now + chrono::Duration::days(5));
@@ -55,24 +55,25 @@ fn tray_countdown_uses_earliest_usable_account_then_waits_for_refresh() {
     snap.sections[0].accounts.push(next);
     snap.tray_icon_mode = Some("claude".into());
     with_now(now, || {
-        assert_eq!(title_for(&snap), "🔒 2h 0m");
-        assert!(tooltip_for(&snap).contains("next@x.com"));
+        assert_eq!(title_for(&snap), "🔒 5d 0h");
+        assert!(tooltip_for(&snap).contains("active@x.com"));
     });
+    // Another account's reset passing, or it reading fresh room, never
+    // changes the title: it stays the active account's own countdown (a
+    // manual pick stays put; otherwise auto-swap moves there itself).
     with_now(now + chrono::Duration::hours(2), || {
-        assert_eq!(title_for(&snap), "Refreshing…");
+        assert_eq!(title_for(&snap), "🔒 4d 22h");
     });
-    // Once fresh usage arrives a usable alternative prompts a switch;
-    // the normal percentage returns after the switch is applied.
     let next = &mut snap.sections[0].accounts[1];
     next.windows[0].pct = Some(0.0);
     next.windows[1].pct = Some(0.0);
     next.fetched_at = Some(now + chrono::Duration::hours(2));
-    // A fresh reading carries the next reset times.
     next.session_reset_at = Some(now + chrono::Duration::hours(7));
     next.weekly_reset_at = Some(now + chrono::Duration::days(9));
     with_now(now + chrono::Duration::hours(2), || {
-        assert_eq!(title_for(&snap), "Switch")
+        assert_eq!(title_for(&snap), "🔒 4d 22h")
     });
+    // After the switch the normal percentage returns.
     snap.sections[0].accounts[0].active = false;
     snap.sections[0].accounts[1].active = true;
     with_now(now + chrono::Duration::hours(2), || {

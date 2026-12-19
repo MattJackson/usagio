@@ -1605,13 +1605,13 @@ fn recovery_only_offers_alternatives_the_provider_can_switch_to() {
 }
 
 #[test]
-fn recovery_prefers_the_first_of_two_equally_early_unlocks() {
+fn recovery_detail_names_the_active_account_not_another_unlock() {
     let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
     let (_, detail) =
         recovery_with(now, locked_for("tie@x.com", now, false)).expect("recovery info");
     assert!(
-        detail.contains("Next available: active@x.com"),
-        "a tie keeps the earlier entry: {detail}"
+        detail.starts_with("active@x.com · usable again "),
+        "{detail}"
     );
 }
 

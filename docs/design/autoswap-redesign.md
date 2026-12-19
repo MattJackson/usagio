@@ -4,7 +4,7 @@ Status: **design v3.1, final spec** (round-3 fixes R3-B1–B3, R3-M1 and build n
 authoritative and §9/§11 are history). Earlier: design v3. It revises v2 after the round-2 review (R2-B1–B3, R2-M1–M4, R2-m1–m5, 9 open decisions).
 The resolutions are in §11. v3 changes are marked **[v3]**. No code changed.
 
-**1.2.9: the runway leave rule (§13) supersedes the fixed trigger.** There is no 99% trigger and no 98% drain
+**1.3.0: the runway leave rule (§13) supersedes the fixed trigger.** There is no 99% trigger and no 98% drain
 exit any more: the active account leaves once its runway to the provider's used-up percent `L` is shorter than
 the next check plus the swap. Where §2–§8 say "trigger", read "limit" (`min(cap, ceiling, L)`, with no cap by
 default); where they say "drain exit at ≥ 98/99", read "the hard leave" of §13. Whole-percent providers are used
@@ -373,8 +373,8 @@ be a Trigger or Rebalance target. Its room is logged as `latched_pts` in the str
 
 | Name | Value | Note |
 |---|---|---|
-| `UsageModel::WHOLE_PERCENT` / `EXACT` | `L` = 100 / 99.99 (1.2.9) | the used-up percent `L` and whole-percent flag per provider (`Provider::usage_model`, §14); replaces `BLOCKED_PCT` |
-| `NO_CAP_PCT`, `SWAP_LATENCY_S`, `STEP_TOP_GAP`, `STEP_LOOKBACK_MIN`, `PICK_HOLD_PTS` | 100, 5, 0.001, 360, 1 | 1.2.9 runway rule (§13). `DRAIN_EXIT_PCT` and `TRIGGER_PCT` are deleted |
+| `UsageModel::WHOLE_PERCENT` / `EXACT` | `L` = 100 / 99.99 (1.3.0) | the used-up percent `L` and whole-percent flag per provider (`Provider::usage_model`, §14); replaces `BLOCKED_PCT` |
+| `NO_CAP_PCT`, `SWAP_LATENCY_S`, `STEP_TOP_GAP`, `STEP_LOOKBACK_MIN`, `PICK_HOLD_PTS` | 100, 5, 0.001, 360, 1 | 1.3.0 runway rule (§13). `DRAIN_EXIT_PCT` and `TRIGGER_PCT` are deleted |
 | `MIN_SERVE_LANDING_MIN` | (30 s + 5 s)/60 | minutes of hard runway a Serve target needs (`worth_landing`, §14); also the tray's "Switch" |
 | `MIN_LANDING_MIN` | 15 | Ready entry (owner Q2) |
 | `MIN_DRAIN_LANDING_MIN`, `DRAIN_GAIN_MIN` | 5, 5 | the real-gain rule. It supersedes 0.8.8's 5-point gain: 1 weekly point at the default rate is 4 min, which is under the gain |
@@ -913,7 +913,7 @@ is no 10-minute cutoff. This is T27 / S14.
 
 ---
 
-## 13. 1.2.9: leave by runway, not at a fixed percent
+## 13. 1.3.0: leave by runway, not at a fixed percent
 
 **Why.** A fixed trigger is wrong at both ends. At a slow weekly trickle, 99% still has a lot of quota left; at a
 fast session burn, the percent was always past the trigger by the time a check ran, and a refused request stalls
@@ -978,7 +978,7 @@ move).
 
 ---
 
-## 14. 1.2.9: one availability model, consumed by every reader
+## 14. 1.3.0: one availability model, consumed by every reader
 
 **Problem.** "Is this account used up / worth switching to?" was answered in many places, each with its own
 threshold: the engine (`Policy.blocked`), the countdown (`AccountUsage.locked_pct`), the menu rows
@@ -1001,18 +1001,18 @@ number of its own.
 2. **Account availability** — the engine's assessment (`assess`, §3.3 and §13) of one account: the true-now
    estimate, runway at its rate, "leave now" (active) and **"worth switching to"**:
    `worth_landing = !used_up && runway to L at the floored rate ≥ MIN_SERVE_LANDING_MIN` (the fast check plus the swap latency, 35 s). The engine's Serve
-   targets (`servable`) require it, and `availability::worth_switching_to(&AccountIn, model, now)` exposes the
-   same assessment to the menu. Ready targets keep the stricter `MIN_LANDING_MIN`.
+   targets (`servable`) require it, and `availability::usable(&AccountIn, model, now)` exposes the
+   same assessment as the one answer to "usable?" (1.3.0). Ready targets keep the stricter `MIN_LANDING_MIN`.
 
 **Readers.**
 
 | Reader | Asks |
 |---|---|
 | Engine (`assess`, `Policy.model`) | `UsageModel` for `L` and whole percents; computes the availability |
-| Countdown (`AccountUsage.model`) | `is_used_up` for Locked / StaleAfterReset / indefinite blocks |
+| Countdown (`AccountUsage.model`, `.rate`) | `is_used_up` for Locked / StaleAfterReset / indefinite blocks; a read account that is not `usable` is Locked too, until the latest reset among the windows that alone leave it unusable (`room_lock`) |
 | Menu rows (`WindowView::used_up()` from its `model`) and binding display (`AcctView.model`) | `is_used_up`; the binding window's time to block is to `L` |
-| Tray title (`recovery_status`) | "Switch" only when `worth_switching_to`; an account not worth it counts toward the 🔒 countdown with its fullest window's reset, or "Refreshing…" when a reset already passed (the engine reads it first too) |
-| Manual pick (`pick_tier`, settle, release) | `UsageModel::pick_tier` |
+| Tray title (`recovery_status`) | the active account only: its own 🔒 countdown when it is not usable (the same lock its row shows), "Refreshing…" when its reset passed. Never "Switch": moving to an account with room is auto-swap's job |
+| Manual pick (`pick_tier`, settle, release) | `UsageModel::pick_tier`; a held pick (settled Draining or Blocked) stays when used up: Serve and Prepare never move it, until its reset releases the hold (1.3.0) |
 | Poll (active fetch skip of an lb-blocked account) | the countdown's lock (`is_locked_until_reset` / `has_indefinite_block`) |
 | Cadence / poll floor | the engine's `active_check_at` (§13) |
 

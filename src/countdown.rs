@@ -25,6 +25,9 @@ pub(crate) struct AccountUsage {
     /// How the provider's readings map to room: a window is locked when
     /// [`UsageModel::is_used_up`] says so.
     pub(crate) model: UsageModel,
+    /// The account's measured burn rates: with `model` they decide whether
+    /// what's left is enough to be usable (see `room_lock`).
+    pub(crate) rate: crate::autoswap::AccountRate,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,11 +122,64 @@ pub(crate) fn compute_display(usage: &AccountUsage, now: DateTime<Utc>) -> Displ
                     window: BlockingWindow::Weekly,
                     reset,
                 },
-                (None, None) => DisplayState::Usage {
-                    session_pct: usage.session_pct,
-                    weekly_pct: usage.weekly_pct,
+                (None, None) => match room_lock(usage, now) {
+                    Some((until, window)) => DisplayState::Locked { until, window },
+                    None => DisplayState::Usage {
+                        session_pct: usage.session_pct,
+                        weekly_pct: usage.weekly_pct,
+                    },
                 },
             }
+        }
+    }
+}
+
+/// A read account that isn't used up but has too little room to be usable
+/// ([`crate::autoswap::availability::usable`], the engine's own answer — an
+/// Antigravity window at 99.97%) is locked like a used-up one, until the
+/// latest reset among the windows that alone leave it unusable. The engine
+/// never lands there, so no display may offer it as available either.
+/// `None` without a reading, when it is usable, or when a lacking window's
+/// reset is unknown or already passed (the next reading decides).
+fn room_lock(u: &AccountUsage, now: DateTime<Utc>) -> Option<(DateTime<Utc>, BlockingWindow)> {
+    use crate::autoswap::availability::usable;
+    use crate::autoswap::{AccountIn, WindowIn};
+    let fetched_at = Some(u.fetched_at?.timestamp());
+    let window = |pct: Option<f64>, resets_at: Option<DateTime<Utc>>| {
+        pct.map(|pct| WindowIn { pct, resets_at })
+    };
+    let session = window(u.session_pct, u.session_reset);
+    let weekly = window(u.weekly_pct, u.weekly_reset);
+    let account = |session: Option<WindowIn>, weekly: Option<WindowIn>| AccountIn {
+        session,
+        weekly,
+        fetched_at,
+        rate: u.rate,
+        ..AccountIn::new("")
+    };
+    if usable(&account(session.clone(), weekly.clone()), u.model, now) {
+        return None;
+    }
+    let lacking = |alone: AccountIn, reset: Option<DateTime<Utc>>| {
+        (!usable(&alone, u.model, now)).then_some(reset)
+    };
+    let s = session
+        .clone()
+        .and_then(|w| lacking(account(Some(w), None), u.session_reset));
+    let w = weekly.and_then(|w| lacking(account(None, Some(w)), u.weekly_reset));
+    // A lacking window with no future reset gives no unlock time.
+    let until = |r: Option<DateTime<Utc>>| r.filter(|r| *r > now);
+    match (s, w) {
+        (None, None) => None,
+        (Some(s), None) => Some((until(s)?, BlockingWindow::Session)),
+        (None, Some(w)) => Some((until(w)?, BlockingWindow::Weekly)),
+        (Some(s), Some(w)) => {
+            let (s, w) = (until(s)?, until(w)?);
+            Some(if s >= w {
+                (s, BlockingWindow::Session)
+            } else {
+                (w, BlockingWindow::Weekly)
+            })
         }
     }
 }
@@ -348,6 +404,7 @@ mod tests {
             weekly_reset: wr.map(t),
             fetched_at: None,
             model: UsageModel::WHOLE_PERCENT,
+            rate: Default::default(),
         }
     }
 
@@ -366,6 +423,7 @@ mod tests {
             weekly_reset: wr.map(t),
             fetched_at: Some(t(fetched_at)),
             model: UsageModel::WHOLE_PERCENT,
+            rate: Default::default(),
         }
     }
 
@@ -524,6 +582,37 @@ mod tests {
         ));
         u.session_pct = Some(100.0);
         assert!(is_locked_until_reset(&u, t(1000)));
+    }
+
+    /// One answer to "usable?": a read account with too little room to land
+    /// on (the engine never switches there) is locked until that window
+    /// resets, like a used-up one (1.3.0).
+    #[test]
+    fn too_little_room_locks_until_that_windows_reset() {
+        let mut u = usage_with_fetched_at(Some(10.0), Some(2000), Some(99.97), Some(5000), 1000);
+        u.model = UsageModel::EXACT;
+        assert_eq!(
+            compute_display(&u, t(1000)),
+            DisplayState::Locked {
+                until: t(5000),
+                window: BlockingWindow::Weekly,
+            }
+        );
+        // Not used up, so the poll still reads it.
+        assert!(!is_locked_until_reset(&u, t(1000)));
+        // Two points of weekly room is ~8 min at the floored pace: usable.
+        u.weekly_pct = Some(98.0);
+        assert!(matches!(
+            compute_display(&u, t(1000)),
+            DisplayState::Usage { .. }
+        ));
+        // Without a reading there is no room verdict.
+        u.weekly_pct = Some(99.97);
+        u.fetched_at = None;
+        assert!(matches!(
+            compute_display(&u, t(1000)),
+            DisplayState::Usage { .. }
+        ));
     }
 
     #[test]

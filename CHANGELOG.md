@@ -5,7 +5,7 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.2.10] - 2026-12-18
+## [1.3.0] - 2026-12-18
 
 ### Changed
 
@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- With the active Antigravity account used up and another at 99.97% (0.03% left), the menu-bar title said "Switch" forever while auto-swap rightly never switched there. The title now says "Switch" only for an account auto-swap would switch to (one with room to outlast the switch and the next check at its pace); otherwise it counts down to when one is usable again. Auto-swap no longer serves onto such an account either.
+- An account with too little room left to be worth switching to (an Antigravity account at 99.97%, 0.03% left) looked available: its row showed 99.97% and the menu-bar title said "Switch", while auto-swap rightly never switched there. "Usable" is now one answer per account, the swap engine's own: an account that isn't usable shows as locked with a countdown to its reset in its row and the menu bar, and auto-swap no longer serves onto it.
+- The menu-bar title no longer says "Switch". When the active account is used up it shows that account's own countdown; moving to an account with room is auto-swap's job.
+- Picking an account that is used up (or within a point of it) now keeps you on it until it resets. Before, auto-swap switched you away within a couple of minutes as soon as any other account had a sliver of room.
 
 ### Known limits
 

@@ -672,6 +672,7 @@ impl World {
         }
         if d.urgency == Urgency::Blocked
             && !matches!(d.action, Action::Switch { .. })
+            && d.reason != Reason::ManualHold
             && assessed.iter().any(|a| !a.is_active && a.servable)
         {
             self.trace.violations.push(format!(
@@ -1329,21 +1330,22 @@ fn s8_all_blocked_overnight_resets() {
 
 #[test]
 fn s8b_overnight_with_a_manual_pick_on_dev8() {
+    // dev8 is picked while used up: the user's choice stays put all night
+    // (1.3.0), though dev6 resets first and would otherwise be prepared.
     let tr = overnight(true);
-    assert_eq!(active_at(&tr, "dev8", ymd(10, 26, 5, 5, 0)), "dev6");
-    let pick_end = tr
-        .switches
-        .first()
-        .map(|s| s.t)
-        .unwrap_or(ymd(10, 27, 0, 0, 0));
-    let first = tr.switches.first().expect("prepares the earliest reset");
-    assert_eq!(first.kind, Kind::Prepare);
-    assert_eq!(first.from, "dev8");
-    assert_eq!(first.to, "dev6");
+    assert!(
+        tr.switches.is_empty(),
+        "{:?}",
+        tr.switches
+            .iter()
+            .map(|s| (s.t, &s.to, s.kind))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(active_at(&tr, "dev8", ymd(10, 26, 5, 5, 0)), "dev8");
     let dev8_fetches = tr
         .fetches
         .iter()
-        .filter(|f| f.1 == "dev8" && f.0 > ymd(10, 26, 2, 1, 30) && f.0 < pick_end)
+        .filter(|f| f.1 == "dev8" && f.0 > ymd(10, 26, 2, 1, 30))
         .count();
     assert_eq!(dev8_fetches, 0, "0 dev8 fetches while it is lb-blocked");
 }
@@ -1419,18 +1421,14 @@ fn s10_manual_picks_at_79_96_100() {
         .find(|s| s.from == "pick")
         .expect("leaves");
     assert_eq!(out.kind, Kind::Serve, "held until lb-blocked");
-    // 100: prefers a verified server over preparing a blocked account.
+    // 100: picked while used up, so the user's choice stays until it resets
+    // (1.3.0): never served or prepared away, though "tgt" has room.
     let tr = manual_pick_at(100.0);
-    let out = tr
-        .switches
-        .iter()
-        .find(|s| s.from == "pick")
-        .expect("leaves");
-    assert_eq!(out.kind, Kind::Serve);
-    assert!(!tr
-        .switches
-        .iter()
-        .any(|s| s.kind == Kind::Prepare && s.from == "pick"));
+    assert!(
+        !tr.switches.iter().any(|s| s.from == "pick"),
+        "{:?}",
+        tr.switches
+    );
 }
 
 #[test]
@@ -1734,7 +1732,7 @@ fn random_fleets_hold_i1_i2_i4_and_never_nan() {
 }
 
 // ---------------------------------------------------------------------------
-// Runway model (1.2.9): leave just before the account would run out
+// Runway model (1.3.0): leave just before the account would run out
 // ---------------------------------------------------------------------------
 
 /// One modeled run of the runway rule: the active `act` burns at

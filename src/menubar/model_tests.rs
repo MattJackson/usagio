@@ -856,7 +856,10 @@ fn at_risk_tray_falls_back_to_locked_active_when_nothing_else_is_active() {
 }
 
 #[test]
-fn recovery_offers_a_healthy_alternative_and_skips_unusable_ones() {
+fn recovery_shows_the_active_accounts_own_countdown_whatever_the_alternatives() {
+    // The title is the active account's own lock: another account with room
+    // is auto-swap's business (it moves there unless the user picked this
+    // one), so the tray never says "Switch".
     let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
     let healthy = || {
         let mut a = acct("alt@x.com", Some(0.0), Some(0.0), false);
@@ -864,69 +867,68 @@ fn recovery_offers_a_healthy_alternative_and_skips_unusable_ones() {
         a
     };
     let (title, detail) = recovery_with(now, healthy()).expect("recovery info");
-    assert_eq!(title, "Switch");
-    assert_eq!(detail, "alt@x.com · Usage available");
+    assert_eq!(title, "🔒 1h 0m");
+    assert!(
+        detail.starts_with("active@x.com · usable again "),
+        "{detail}"
+    );
 
-    // Every kind of unusable alternative is passed over → the active
-    // account's own lock countdown is what the tray shows.
     type Spoil = fn(&mut AcctView);
-    let kinds: [(&str, Spoil); 4] = [
+    let kinds: [(&str, Spoil); 5] = [
         ("needs re-login", |a| a.needs_relogin = true),
         ("refresh error", |a| a.error = Some("boom".into())),
         ("lapsed plan", |a| a.no_subscription = true),
         ("no data", |a| a.has_data = false),
+        // A reset passed on the alternative: still not the active's business.
+        ("reset pending", |a| {
+            a.windows[0].pct = Some(100.0);
+            a.session_reset_at =
+                Some(Utc.timestamp_opt(1_000_000, 0).unwrap() - chrono::Duration::minutes(10));
+        }),
     ];
     for (what, mutate) in kinds {
         let mut alt = healthy();
         mutate(&mut alt);
         let (title, _) = recovery_with(now, alt).expect("recovery info");
-        assert_eq!(title, "🔒 1h 0m", "{what} alternative must be skipped");
+        assert_eq!(title, "🔒 1h 0m", "{what}");
     }
 }
 
 #[test]
-fn recovery_does_not_offer_an_account_sitting_exactly_at_the_lock_threshold() {
+fn an_account_with_too_little_room_is_locked_everywhere() {
+    // Live: Antigravity at 99.9696% weekly (0.03% left). The engine never
+    // lands there, so it is not usable: its row and the tray both count down
+    // to its reset instead of showing 99.97% / "Switch".
     let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
-    // 100% with a reset that already passed: not locked, but the window is
-    // reset-pending, so (like the engine) the tray waits for a fresh reading
-    // instead of offering it.
-    let mut edge = acct("edge@x.com", Some(100.0), Some(0.0), false);
-    edge.session_reset_at = Some(now - chrono::Duration::minutes(10));
-    edge.fetched_at = Some(now);
-    let (title, _) = recovery_with(now, edge).expect("recovery info");
-    assert_eq!(title, "Refreshing…");
-}
-
-#[test]
-fn recovery_counts_down_past_an_account_with_too_little_room() {
-    // Live: active Antigravity used up, the other at 99.9696% weekly (0.03%
-    // left). The engine never switches there, so the tray must not say
-    // "Switch": it counts down to when that account is usable again.
-    let now = Utc.timestamp_opt(1_000_000, 0).unwrap();
-    let agy = |email: &str, weekly: f64, reset: chrono::Duration, active: bool| {
-        let mut a = acct(email, Some(0.0), Some(weekly), active);
+    let agy = |weekly: f64| {
+        let mut a = acct("thin@x.com", Some(0.0), Some(weekly), true);
         a.provider_id = "antigravity";
         a.model = crate::autoswap::availability::UsageModel::EXACT;
-        a.weekly_reset_at = Some(now + reset);
+        a.weekly_reset_at = Some(now + chrono::Duration::hours(5));
         a.fetched_at = Some(now);
         a
     };
-    let active = agy("active@x.com", 100.0, chrono::Duration::days(3), true);
     let mut sec = claude_section();
     sec.provider_id = "antigravity";
-    sec.accounts = vec![
-        agy("active@x.com", 100.0, chrono::Duration::days(3), true),
-        agy("thin@x.com", 99.9696, chrono::Duration::hours(5), false),
-    ];
+    sec.accounts = vec![agy(99.9696)];
     let (title, detail) =
-        crate::menubar::render::recovery_status(&sec, &active, now).expect("recovery info");
+        crate::menubar::render::recovery_status(&sec, &agy(99.9696), now).expect("recovery info");
     assert_eq!(title, "🔒 5h 0m", "{detail}");
     assert!(detail.contains("thin@x.com"), "{detail}");
-    // 2 points left is 8 minutes at the default weekly pace: worth landing.
-    sec.accounts[1].windows[1].pct = Some(98.0);
-    let (title, _) =
-        crate::menubar::render::recovery_status(&sec, &active, now).expect("recovery info");
-    assert_eq!(title, "Switch");
+    assert!(matches!(
+        crate::countdown::compute_display(&account_usage_for(&agy(99.9696)), now),
+        crate::countdown::DisplayState::Locked { .. }
+    ));
+    // 2 points left is 8 minutes at the default weekly pace: usable.
+    sec.accounts = vec![agy(98.0)];
+    assert_eq!(
+        crate::menubar::render::recovery_status(&sec, &agy(98.0), now),
+        None
+    );
+    assert!(matches!(
+        crate::countdown::compute_display(&account_usage_for(&agy(98.0)), now),
+        crate::countdown::DisplayState::Usage { .. }
+    ));
 }
 
 // --- cached state / snapshot pipeline ----------------------------------

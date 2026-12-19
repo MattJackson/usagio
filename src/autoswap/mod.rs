@@ -443,6 +443,14 @@ impl<'a> Decider<'a> {
         //    when it can run on credits: plan room always comes first (I7).
         let on_credits = act.tier == Tier::Credits;
         if act.tier == Tier::Blocked || on_credits || act.lapsed {
+            // The user picked this account while it was already used up: the
+            // choice is theirs, so it stays until its window resets and the
+            // hold is released, never served or prepared away. A pick made
+            // with room left (settled Ready or Draining) still leaves once it
+            // runs out; a lapsed account never resets, so it is not held.
+            if !act.lapsed && self.pick.is_some_and(|p| p.settled == Tier::Blocked) {
+                return Out::Stay(Reason::ManualHold);
+            }
             let servable = self.sorted(|c| c.servable);
             let t = servable
                 .iter()
@@ -570,8 +578,9 @@ impl<'a> Decider<'a> {
     fn prepare(&self) -> Option<Out> {
         let act = &self.act;
         let act_until = act.blocked_until?;
-        // A confirmed block ends manual protection: prepare an earlier unlock
-        // even after a manual pick, while retaining cooldown and evidence gates.
+        // A pick made while used up never gets here (Serve stays on it); one
+        // made with room that later ran out prepares like any other account,
+        // with the cooldown and evidence gates.
         if act.lapsed || act.tier == Tier::Credits {
             return None;
         }
@@ -715,7 +724,11 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
     };
     let out = d.arms();
     let urgency = d.urgency();
+    // A used-up account the user picked stays until its reset: nothing to
+    // act on, so no fast backstop cadence while it waits.
+    let held_used_up = d.act.blocked && matches!(out, Out::Stay(Reason::ManualHold));
     let actionable = matches!(urgency, Urgency::Draining | Urgency::Blocked)
+        && !held_used_up
         && d.cands
             .iter()
             .any(|c| !c.blocked || c.tier == Tier::Unknown);

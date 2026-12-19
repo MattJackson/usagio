@@ -1,16 +1,16 @@
 //! Turning a snapshot into menu rows: titles, trailing usage, submenu info rows.
 
-use super::binding::{account_in_for, binding_span, binding_title, shown_binding};
+use super::binding::{binding_span, binding_title, shown_binding};
 use super::cross_platform;
 use super::model::{
-    account_usage_for, any_window_used_up, build_snapshot, locked_countdown_for, now_utc,
-    severity_with, summary_pcts, weekly_only, window_is_stale_after_reset, AcctView,
-    ProviderSection, Severity, Snapshot, WindowView,
+    account_usage_for, build_snapshot, locked_countdown_for, now_utc, severity_with, summary_pcts,
+    weekly_only, window_is_stale_after_reset, AcctView, ProviderSection, Severity, Snapshot,
+    WindowView,
 };
 use super::theme::{theme_from_name, tray_options};
 use super::tray::tray_target;
 use crate::countdown;
-use crate::countdown::{AccountUsage, BlockingWindow, DisplayState};
+use crate::countdown::{BlockingWindow, DisplayState};
 use crate::providers::trait_def::{Credits, ReportedUsage, ResetGrant, UsageShare, UsageWindow};
 use crate::providers::SeverityBands;
 use chrono::{DateTime, Utc};
@@ -1085,11 +1085,11 @@ pub(super) fn menu_signature(snap: &Snapshot) -> String {
     s
 }
 
-/// Recovery information for the selected provider. A countdown is the first
-/// account that can clear *all* its blocking windows, not the first reset of
-/// any kind. Expired cached limits remain pending until a successful fetch.
+/// Recovery information for the active account: its own lock countdown when it
+/// is not usable (used up, or too little room — `countdown::compute_display`),
+/// "Refreshing…" when a reset passed and fresh usage is pending.
 pub(super) fn recovery_status(
-    sec: &ProviderSection,
+    _sec: &ProviderSection,
     active: &AcctView,
     now: DateTime<Utc>,
 ) -> Option<(String, String)> {
@@ -1111,93 +1111,47 @@ pub(super) fn recovery_status(
             format!("{} · Refresh error", active.display),
         ));
     }
-    let state = countdown::compute_display(&account_usage_for(active), now);
-    // Plan used up but credits still pay for requests: the account works, so
-    // the title shows what's left to spend, same as the account row.
-    if matches!(state, DisplayState::Locked { .. }) {
-        if let Some(left) = spendable_credits(active) {
-            return Some((
-                format!("{} credits", left.display_whole()),
-                format!("{} · Plan used up · using credits", active.display),
-            ));
-        }
-    }
-    if matches!(state, DisplayState::Usage { .. }) && !any_window_used_up(active) {
-        return None;
-    }
-    let mut earliest: Option<(&AcctView, DateTime<Utc>)> = None;
-    let mut pending = None;
-    for account in &sec.accounts {
-        if account.needs_relogin
-            || account.error.is_some()
-            || account.no_subscription
-            || !account.has_data
-        {
-            continue;
-        }
-        if account.key != active.key && (!sec.supports_switching || sec.env_override_active) {
-            continue;
-        }
-        let usage = account_usage_for(account);
-        // A known reset for one limit cannot establish availability if the
-        // other exhausted limit has no reset time.
-        if countdown::has_indefinite_block(&usage) {
-            continue;
-        }
-        match countdown::compute_display(&usage, now) {
-            DisplayState::Locked { until, .. } => {
-                if earliest.is_none_or(|(_, previous)| until < previous) {
-                    earliest = Some((account, until));
-                }
-            }
-            DisplayState::StaleAfterReset { .. } => pending = Some(account),
-            DisplayState::Usage { .. } => {
-                if worth_switching_to(account, now) {
-                    return Some((
-                        "Switch".into(),
-                        format!("{} · Usage available", account.display),
-                    ));
-                }
-                // Not worth switching to (the engine would not land there
-                // either). A window whose reset passed waits on a fresh
-                // reading; otherwise it is usable again once its fullest
-                // window resets.
-                let reset_passed = [usage.session_reset, usage.weekly_reset]
-                    .into_iter()
-                    .flatten()
-                    .any(|r| r <= now);
-                if reset_passed {
-                    pending = Some(account);
-                } else if let Some(until) = fullest_reset(&usage) {
-                    if earliest.is_none_or(|(_, previous)| until < previous) {
-                        earliest = Some((account, until));
-                    }
-                }
-            }
-        }
-    }
-    if let Some(account) = pending {
+    let usage = account_usage_for(active);
+    // A maxed window with no reset time: no countdown to show.
+    if countdown::has_indefinite_block(&usage) {
         return Some((
-            "Refreshing…".into(),
-            format!("{} · Reset passed; awaiting fresh usage", account.display),
+            "🔒".into(),
+            format!(
+                "{} · Usage blocked · reset time not reported",
+                active.display
+            ),
         ));
     }
-    if let Some((account, until)) = earliest {
-        return Some((
+    match countdown::compute_display(&usage, now) {
+        DisplayState::Usage { .. } => None,
+        DisplayState::StaleAfterReset { .. } => Some((
+            "Refreshing…".into(),
+            format!("{} · Reset passed; awaiting fresh usage", active.display),
+        )),
+        // Plan used up but credits still pay for requests: the account
+        // works, so the title shows what's left to spend, same as the row.
+        DisplayState::Locked { .. } if spendable_credits(active).is_some() => {
+            let left = spendable_credits(active)?;
+            Some((
+                format!("{} credits", left.display_whole()),
+                format!("{} · Plan used up · using credits", active.display),
+            ))
+        }
+        // The active account is not usable: its own countdown, the same one
+        // its row shows. Another account with room is auto-swap's business
+        // (it moves there itself unless the user picked this one), so the
+        // title never offers it.
+        DisplayState::Locked { until, .. } => Some((
             format!("🔒 {}", countdown::format_countdown(until - now)),
             format!(
-                "Next available: {} · {} · awaiting confirmation at reset",
-                account.display,
+                "{} · usable again {}",
+                active.display,
                 until
                     .with_timezone(&chrono::Local)
                     .format("%b %d, %H:%M %Z")
             ),
-        ));
+        )),
     }
-    Some((
-        "🔒".into(),
-        "Usage blocked · reset time not reported".into(),
-    ))
 }
 
 pub(super) fn title_for(snap: &Snapshot) -> String {
@@ -1267,21 +1221,3 @@ pub(super) fn pct(p: Option<f64>) -> String {
 #[cfg(test)]
 #[path = "render_tests.rs"]
 mod tests;
-
-/// The tray's "Switch": the engine's own assessment of `account` as a
-/// target (`autoswap::availability::worth_switching_to`), on its cached
-/// reading.
-fn worth_switching_to(account: &AcctView, now: DateTime<Utc>) -> bool {
-    crate::autoswap::availability::worth_switching_to(&account_in_for(account), account.model, now)
-}
-
-/// The reset of the fuller window (the one that keeps the account from
-/// being worth switching to).
-fn fullest_reset(usage: &AccountUsage) -> Option<DateTime<Utc>> {
-    match (usage.session_pct, usage.weekly_pct) {
-        (Some(s), Some(w)) if s > w => usage.session_reset,
-        (_, Some(_)) => usage.weekly_reset,
-        (Some(_), None) => usage.session_reset,
-        (None, None) => None,
-    }
-}

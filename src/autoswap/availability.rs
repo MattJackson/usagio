@@ -1,6 +1,6 @@
 //! The one availability model (design §14): how a provider's readings map to
-//! room ([`UsageModel`]) and whether an account is worth switching to (the
-//! engine's own assessment, [`worth_switching_to`]). Every reader — engine,
+//! room ([`UsageModel`]) and whether an account is usable (the engine's own
+//! assessment, [`usable`]). Every reader — engine,
 //! countdown, menu rows, tray title, manual picks, poll — asks this module;
 //! none compares a percent to a threshold of its own.
 
@@ -67,10 +67,13 @@ pub(crate) fn worth_landing(used_up: bool, hard_runway: f64) -> bool {
     !used_up && hard_runway >= super::policy::MIN_SERVE_LANDING_MIN
 }
 
-/// Whether account `a` (as last read) is worth switching to: the engine's own
-/// assessment of it as a Serve target, for readers outside the engine (the
-/// tray's "Switch").
-pub(crate) fn worth_switching_to(a: &AccountIn, model: UsageModel, now: DateTime<Utc>) -> bool {
+/// Whether account `a` (as last read) is usable: the one answer every reader
+/// shares. It is the engine's own assessment of `a` as a Serve target — a
+/// reading, not used up, and room worth landing on ([`worth_landing`]). An
+/// account that isn't usable is never a target and every display shows it
+/// locked until its fullest window resets, so a sliver of room (99.97%) is
+/// never "available" in one place and "full" in another.
+pub(crate) fn usable(a: &AccountIn, model: UsageModel, now: DateTime<Utc>) -> bool {
     let mut policy = Policy::new(NO_CAP_PCT, NO_CAP_PCT);
     policy.model = model;
     let memory = SwapMemory::default();
@@ -81,5 +84,5 @@ pub(crate) fn worth_switching_to(a: &AccountIn, model: UsageModel, now: DateTime
         sleep: &[],
     };
     let x = assess(a, false, &ctx);
-    x.has_reading && !x.any_pending && worth_landing(x.blocked, x.hard_runway)
+    x.has_reading && worth_landing(x.blocked, x.hard_runway)
 }
