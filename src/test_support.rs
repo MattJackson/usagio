@@ -713,7 +713,7 @@ pub(crate) fn run_refresh<R>(fx: Fx, check: impl FnOnce(&ProviderRefresh, usize,
             fx.active.as_deref()
         };
         crate::poll::trackers::note_polled_provider_active(CLAUDE_SLUG, polled);
-        let out = refresh_provider_usage_caches(fx.force, crate::watch::cadence::TRIGGER_PCT);
+        let out = refresh_provider_usage_caches(fx.force, crate::autoswap::policy::NO_CAP_PCT);
         crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeUsage, None);
         crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeToken, None);
         let token_hits = token.as_ref().map(|(_, h)| hit_count(h)).unwrap_or(0);

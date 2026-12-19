@@ -215,7 +215,8 @@ pub(crate) fn row_to_account_usage(r: &Row) -> countdown::AccountUsage {
         weekly_pct: r.weekly.pct,
         weekly_reset: r.weekly.resets_at,
         fetched_at: r.fetched_at.and_then(|t| DateTime::from_timestamp(t, 0)),
-        locked_pct: crate::autoswap::policy::blocked_pct_for(&r.provider_id),
+        model: crate::autoswap::availability::UsageModel::of(&r.provider_id),
+        rate: Default::default(),
     }
 }
 
@@ -236,7 +237,8 @@ pub(crate) fn cached_to_account_usage(cu: &CachedUsage, slug: &str) -> countdown
         weekly_pct: cu.weekly_pct,
         weekly_reset: parse(&cu.weekly_reset),
         fetched_at: DateTime::from_timestamp(cu.fetched_at, 0),
-        locked_pct: crate::autoswap::policy::blocked_pct_for(slug),
+        model: crate::autoswap::availability::UsageModel::of(slug),
+        rate: Default::default(),
     }
 }
 

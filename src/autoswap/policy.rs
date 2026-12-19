@@ -3,17 +3,28 @@
 //! Every tunable number the engine uses lives here, named once, so a test or
 //! a review can find the whole policy in one place.
 
-/// The single definition of "blocked": a window at or above this percent.
-/// Providers report whole percents and a reading of 99 can be 99.9, one
-/// request from refusing work (and a refused job in Claude Code doesn't
-/// retry), so 99 already counts as used up: never a target, and a reason to
-/// leave now.
-pub(crate) const BLOCKED_PCT: f64 = 99.0;
-/// Drain exit: leaving a Draining account needs a reading with `lb ≥ 98`
-/// (never a projection), one whole point before it is blocked.
-pub(crate) const DRAIN_EXIT_PCT: f64 = 98.0;
+/// No explicit leave cap (`usagio watch --trigger` sets one): the engine
+/// leaves each account by its runway to the provider's used-up percent.
+pub(crate) const NO_CAP_PCT: f64 = 100.0;
+/// Seconds a switch takes to land (keychain write, client handoff): runway
+/// the active account still needs once the engine decides to leave.
+pub(crate) const SWAP_LATENCY_S: u64 = 5;
+/// A whole-percent reading of `p` is a true value below `p + 1`: the
+/// estimate at the reading's time never goes past `p + 1 − STEP_TOP_GAP`.
+pub(crate) const STEP_TOP_GAP: f64 = 0.001;
+/// Whole-percent step rates look back this many minutes, so a slow trickle
+/// (a point every hour or two) still has two step edges to measure.
+pub(crate) const STEP_LOOKBACK_MIN: i64 = 360;
+/// A manual pick within this many points of the used-up percent holds: the
+/// user owns that choice until it runs out (I6).
+pub(crate) const PICK_HOLD_PTS: f64 = 1.0;
 /// A candidate needs this many minutes of runway (floored rate) to be Ready.
 pub(crate) const MIN_LANDING_MIN: f64 = 15.0;
+/// A Serve target (the active account is already used up) needs at least
+/// this many minutes of hard runway (floored rate) to be worth landing on:
+/// enough to outlast the switch and the next (fast) check. An account at
+/// 99.97% would be refused again within seconds.
+pub(crate) const MIN_SERVE_LANDING_MIN: f64 = (ACTIVE_DRAIN_FLOOR_S + SWAP_LATENCY_S) as f64 / 60.0;
 /// Drain targets need at least this much hard runway…
 pub(crate) const MIN_DRAIN_LANDING_MIN: f64 = 5.0;
 /// …and this many minutes more than the active account (the real-gain rule).
@@ -61,7 +72,7 @@ pub(crate) const VERIFY_MIN_INTERVAL_S: i64 = 120;
 pub(crate) const SWAP_COOLDOWN_S: i64 = 300;
 /// A manual pick's first reading within this window re-settles its tier.
 pub(crate) const MANUAL_PICK_SETTLE_S: i64 = 300;
-/// A Real post-leave reading this far under the trigger clears `trigger_left`.
+/// A Real post-leave reading this far under the limit clears `trigger_left`.
 pub(crate) const LATCH_CLEAR_PTS: f64 = 5.0;
 /// Two readings whose reported `resets_at` differ by at most this many seconds
 /// are the same reset epoch. Codex derives `resets_at` from `now +
@@ -97,7 +108,8 @@ pub(crate) const MAX_LOCKED_STALENESS_S: i64 = 12 * 3600;
 /// engine off.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Policy {
-    /// Auto-swap trigger percent (Settings ▸ Auto-swap).
+    /// An explicit leave cap (`usagio watch --trigger`); [`NO_CAP_PCT`] by
+    /// default, so the limit is the provider's used-up percent.
     pub(crate) trigger: f64,
     /// Session ceiling (`usagio watch --ceiling`); only sets `limit_session`.
     session_ceiling: f64,
@@ -107,8 +119,8 @@ pub(crate) struct Policy {
     pub(crate) enabled: bool,
     /// The provider's env override is set (a switch would be ignored).
     pub(crate) env_override: bool,
-    /// This provider's "blocked" percent ([`blocked_pct_for`]).
-    pub(crate) blocked: f64,
+    /// How this provider's readings map to room (`L`, whole percents).
+    pub(crate) model: super::availability::UsageModel,
 }
 
 impl Policy {
@@ -119,23 +131,19 @@ impl Policy {
             use_credits: false,
             enabled: trigger <= 100.0,
             env_override: false,
-            blocked: BLOCKED_PCT,
+            model: super::availability::UsageModel::WHOLE_PERCENT,
         }
     }
 
-    /// `limit_session = min(trigger, ceiling)`.
+    /// `limit_session = min(cap, ceiling, L)`.
     pub(crate) fn limit_session(&self) -> f64 {
-        self.trigger.min(self.session_ceiling)
-    }
-
-    /// `limit_weekly = trigger`.
-    pub(crate) fn limit_weekly(&self) -> f64 {
         self.trigger
+            .min(self.session_ceiling)
+            .min(self.model.used_up)
     }
-}
 
-/// The percent at which `slug`'s windows count as blocked: [`BLOCKED_PCT`]
-/// unless the provider reports exact fractions (`Provider::blocked_pct`).
-pub(crate) fn blocked_pct_for(slug: &str) -> f64 {
-    crate::providers::get(slug).map_or(BLOCKED_PCT, |p| p.blocked_pct())
+    /// `limit_weekly = min(cap, L)`.
+    pub(crate) fn limit_weekly(&self) -> f64 {
+        self.trigger.min(self.model.used_up)
+    }
 }

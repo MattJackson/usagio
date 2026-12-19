@@ -102,9 +102,7 @@ pub(crate) fn v2_active_fetch_skip(
 ) -> Option<&'static str> {
     let now = Utc::now();
     let age = now_ts - cu.fetched_at;
-    if active_cache_lb_blocked(cu, now, autoswap::policy::blocked_pct_for(slug))
-        && age < MAX_LOCKED_STALENESS_SECS
-    {
+    if active_cache_lb_blocked(cu, slug, now) && age < MAX_LOCKED_STALENESS_SECS {
         return Some("lb_blocked");
     }
     if cache_crossed_reset(cu, now) {
@@ -115,7 +113,11 @@ pub(crate) fn v2_active_fetch_skip(
         (s, w) => s.or(w),
     };
     let floor = v2_active_floor_secs(max_pct, trigger, WATCH_INTERVAL_SECS) as i64;
-    if age >= 0 && age < floor {
+    // The engine's runway check (half the runway to the limit) may ask for
+    // a reading before the tier floor, never faster than the fast floor.
+    let runway_due =
+        active_check_due(slug, now_ts) && age >= autoswap::policy::ACTIVE_DRAIN_FLOOR_S as i64;
+    if age >= 0 && age < floor && !runway_due {
         return Some("fresh");
     }
     if active_fetch_in_backoff(slug, key, now_ts) {
@@ -124,20 +126,35 @@ pub(crate) fn v2_active_fetch_skip(
     None
 }
 
-/// The cached reading has a window at the limit that hasn't reset yet (a
-/// lower bound, valid at any age): an lb-blocked account.
-fn active_cache_lb_blocked(cu: &CachedUsage, now: DateTime<Utc>, blocked: f64) -> bool {
-    let parse = |s: &Option<String>| {
-        s.as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc))
+/// Per provider: when the engine wants the active account read again by its
+/// runway (`Decision::active_check_at`, unix secs).
+static ACTIVE_CHECK_AT: std::sync::Mutex<Option<std::collections::HashMap<String, i64>>> =
+    std::sync::Mutex::new(None);
+
+/// Record (or clear) `slug`'s runway check time.
+pub(crate) fn set_active_check_at(slug: &str, at: Option<i64>) {
+    let mut g = ACTIVE_CHECK_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(Default::default);
+    match at {
+        Some(t) => map.insert(slug.to_string(), t),
+        None => map.remove(slug),
     };
-    [
-        (cu.session_pct, parse(&cu.session_reset)),
-        (cu.weekly_pct, parse(&cu.weekly_reset)),
-    ]
-    .into_iter()
-    .any(|(p, r)| p.is_some_and(|p| p >= blocked) && r.is_none_or(|r| r > now))
+}
+
+/// Whether `slug`'s runway check time has come.
+fn active_check_due(slug: &str, now_ts: i64) -> bool {
+    let g = ACTIVE_CHECK_AT.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref()
+        .and_then(|m| m.get(slug))
+        .is_some_and(|t| now_ts >= *t)
+}
+
+/// The cached reading has a used-up window that hasn't reset yet (a lower
+/// bound, valid at any age): an lb-blocked account. The countdown's lock, by
+/// the provider's availability model.
+fn active_cache_lb_blocked(cu: &CachedUsage, slug: &str, now: DateTime<Utc>) -> bool {
+    let u = crate::rows::cached_to_account_usage(cu, slug);
+    crate::countdown::is_locked_until_reset(&u, now) || crate::countdown::has_indefinite_block(&u)
 }
 
 /// v2's active fetch floor: 30 s at or over the trigger (Draining: the move

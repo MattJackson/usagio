@@ -6,9 +6,9 @@
 
 use chrono::{DateTime, Duration, Utc};
 
+use super::availability::UsageModel;
 use super::policy::{
-    BIND_MIN_DWELL_S, BIND_NO_RATE_LEAD_PTS, BIND_OVERRIDE_MIN, BIND_SWITCH_MARGIN, BLOCKED_PCT,
-    RATE_EPSILON,
+    BIND_MIN_DWELL_S, BIND_NO_RATE_LEAD_PTS, BIND_OVERRIDE_MIN, BIND_SWITCH_MARGIN, RATE_EPSILON,
 };
 use super::{AccountIn, WindowId};
 
@@ -54,7 +54,7 @@ struct DisplayWin {
     binds: bool,
 }
 
-fn display_windows(a: &AccountIn, now: DateTime<Utc>) -> Vec<DisplayWin> {
+fn display_windows(a: &AccountIn, now: DateTime<Utc>, model: UsageModel) -> Vec<DisplayWin> {
     let mut out = Vec::new();
     for (id, w, rate) in [
         (
@@ -73,7 +73,7 @@ fn display_windows(a: &AccountIn, now: DateTime<Utc>) -> Vec<DisplayWin> {
         if w.resets_at.is_some_and(|r| r <= now) {
             continue;
         }
-        let ttb = time_to(w.pct, 100.0, rate.unwrap_or(0.0));
+        let ttb = time_to(w.pct, model.used_up, rate.unwrap_or(0.0));
         let binds = match w.resets_at {
             Some(r) if ttb.is_finite() => r >= now + minutes(ttb),
             _ => true,
@@ -95,15 +95,15 @@ fn minutes(m: f64) -> Duration {
     Duration::milliseconds((m * 60_000.0) as i64)
 }
 
-/// The binding window of `a` at `now` (§4), with no trigger known: see
+/// The binding window of a whole-percent account (§4): see
 /// [`binding_window_at`].
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn binding_window(a: &AccountIn, now: DateTime<Utc>) -> Option<Binding> {
-    binding_window_at(a, now, f64::INFINITY)
+    binding_window_at(a, now, UsageModel::WHOLE_PERCENT)
 }
 
-/// The binding window of `a` at `now` (§4): a window at or over `trigger`
-/// first (higher pct); else the binding window with the shorter time to block
+/// The binding window of `a` at `now` (§4): a used-up window (by the
+/// provider's availability `model`) first (higher pct); else the binding window with the shorter time to block
 /// at the account's own rate — unless a window with no rate (flat or unknown)
 /// shows a higher pct, which then binds; with nothing rated, the higher pct
 /// (ties go to weekly). A reset-pending window is skipped. `None` when no
@@ -111,9 +111,9 @@ pub(crate) fn binding_window(a: &AccountIn, now: DateTime<Utc>) -> Option<Bindin
 pub(crate) fn binding_window_at(
     a: &AccountIn,
     now: DateTime<Utc>,
-    trigger: f64,
+    model: UsageModel,
 ) -> Option<Binding> {
-    let wins = display_windows(a, now);
+    let wins = display_windows(a, now, model);
     let highest = |ws: Vec<&DisplayWin>| -> Option<Binding> {
         ws.into_iter()
             .max_by(|x, y| {
@@ -128,7 +128,7 @@ pub(crate) fn binding_window_at(
                 by_rate: false,
             })
     };
-    let over: Vec<&DisplayWin> = wins.iter().filter(|w| w.pct >= trigger).collect();
+    let over: Vec<&DisplayWin> = wins.iter().filter(|w| model.is_used_up(w.pct)).collect();
     if !over.is_empty() {
         return highest(over);
     }
@@ -156,8 +156,13 @@ pub(crate) fn binding_window_at(
 
 /// Time to block for one window at the account's own rate (display), if it
 /// binds. Used by the hysteresis to compare the shown window with the other.
-fn window_ttb(a: &AccountIn, id: WindowId, now: DateTime<Utc>) -> Option<(f64, f64, bool)> {
-    display_windows(a, now)
+fn window_ttb(
+    a: &AccountIn,
+    id: WindowId,
+    now: DateTime<Utc>,
+    model: UsageModel,
+) -> Option<(f64, f64, bool)> {
+    display_windows(a, now, model)
         .into_iter()
         .find(|w| w.id == id)
         .map(|w| (w.pct, w.ttb, w.binds))
@@ -173,15 +178,15 @@ pub(crate) struct BindingShown {
 
 impl BindingShown {
     /// Fold a new `binding_window` result into the shown window, applying the
-    /// display hysteresis (§4). `trigger` is the auto-swap trigger (a window at
-    /// or over it overrides the dwell). Returns the window to display.
+    /// display hysteresis (§4). A used-up window (by `model`) overrides the
+    /// dwell. Returns the window to display.
     pub(crate) fn update(
         prev: Option<BindingShown>,
         a: &AccountIn,
         now: DateTime<Utc>,
-        trigger: f64,
+        model: UsageModel,
     ) -> Option<BindingShown> {
-        let fresh = binding_window_at(a, now, trigger)?;
+        let fresh = binding_window_at(a, now, model)?;
         let Some(prev) = prev else {
             return Some(BindingShown {
                 window: fresh.window,
@@ -196,26 +201,19 @@ impl BindingShown {
             since: now,
         };
         // The shown window reset (now pending) or is gone: switch at once.
-        let Some((cur_pct, cur_ttb, cur_binds)) = window_ttb(a, prev.window, now) else {
+        let Some((cur_pct, cur_ttb, cur_binds)) = window_ttb(a, prev.window, now, model) else {
             return Some(switch);
         };
-        let Some((oth_pct, oth_ttb, _)) = window_ttb(a, fresh.window, now) else {
+        let Some((oth_pct, oth_ttb, _)) = window_ttb(a, fresh.window, now, model) else {
             return Some(prev);
         };
         // Became blocked, or no longer binds (resets before it could block).
-        if cur_pct >= BLOCKED_PCT || !cur_binds {
+        if model.is_used_up(cur_pct) || !cur_binds {
             return Some(switch);
         }
-        // A window at or over the trigger is kept unless the other window is
-        // also over it and higher, or about to block (the §4 override).
-        if cur_pct >= trigger {
-            let other_first = (oth_pct >= trigger && oth_pct > cur_pct)
-                || (oth_ttb.is_finite() && oth_ttb < BIND_OVERRIDE_MIN);
-            return Some(if other_first { switch } else { prev });
-        }
-        // Override, no dwell: the other window is about to block or already at
-        // the trigger.
-        if (oth_ttb.is_finite() && oth_ttb < BIND_OVERRIDE_MIN) || oth_pct >= trigger {
+        // Override, no dwell: the other window is about to block or already
+        // used up.
+        if (oth_ttb.is_finite() && oth_ttb < BIND_OVERRIDE_MIN) || model.is_used_up(oth_pct) {
             return Some(switch);
         }
         let dwell = (now - prev.since).num_seconds() >= BIND_MIN_DWELL_S;
