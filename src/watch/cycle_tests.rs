@@ -339,7 +339,9 @@ fn watch_cycle_reports_the_claude_429_and_swaps_claude_accounts() {
         // Flipped for v2 (design §8.4, D1): the active reading is 61 s old
         // (due for a fetch, not yet blind), the fetch 429s. A 429 is no
         // information (I8): it is reported, and nobody moves.
-        let active = account_with_cache(&a, Some(cu(93.0, 10.0, 61)));
+        // 92 whole (92.5 mid-step) at the default 1/min stays clear of the
+        // 95 cap through the next check.
+        let active = account_with_cache(&a, Some(cu(92.0, 10.0, 61)));
         prime_active_account(&active);
         seed_claude_state(
             vec![active, account_with_cache(&b, Some(cu(10.0, 10.0, 10)))],

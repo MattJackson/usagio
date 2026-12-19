@@ -4,6 +4,12 @@ Status: **design v3.1, final spec** (round-3 fixes R3-B1–B3, R3-M1 and build n
 authoritative and §9/§11 are history). Earlier: design v3. It revises v2 after the round-2 review (R2-B1–B3, R2-M1–M4, R2-m1–m5, 9 open decisions).
 The resolutions are in §11. v3 changes are marked **[v3]**. No code changed.
 
+**1.3.0: the runway leave rule (§13) supersedes the fixed trigger.** There is no 99% trigger and no 98% drain
+exit any more: the active account leaves once its runway to the provider's used-up percent `L` is shorter than
+the next check plus the swap. Where §2–§8 say "trigger", read "limit" (`min(cap, ceiling, L)`, with no cap by
+default); where they say "drain exit at ≥ 98/99", read "the hard leave" of §13. Whole-percent providers are used
+up at 100.
+
 **[v3] Model principle: usage only goes up within a window until that window resets.**
 
 - A reading that says a window is full (≥ X%) is a *lower bound*. It stays true until that window's `resets_at`,
@@ -86,7 +92,7 @@ The same runway function drives the new tray/menu feature: show the **binding wi
 
 | # | Invariant |
 |---|---|
-| **I1 Serve** | If the active account is lb-blocked (latest reading ≥ `BLOCKED_PCT` in a window that is not reset-pending, any age; or lapsed), and some account is *servable* (§3.4 arm 1: verified not blocked, or a post-leave and post-reset reading < 99.5), switch to it this cycle. Reset-pending accounts are read first (§5.7, exempt from the storm guard). Nothing overrides I1 except autoswap disabled or an env override. |
+| **I1 Serve** | If the active account is lb-blocked (latest reading used up (`UsageModel::is_used_up`, §14) in a window that is not reset-pending, any age; or lapsed), and some account is *servable* (§3.4 arm 1: verified not blocked, or a post-leave and post-reset reading < 99.5), switch to it this cycle. Reset-pending accounts are read first (§5.7, exempt from the storm guard). Nothing overrides I1 except autoswap disabled or an env override. |
 | **I2 No downgrade** | Trigger and Drain moves never land on an account with less runway than the active account's (floored rate). Exempt: Serve and Rebalance (§3.6). |
 | **I3 Leave at trigger** | If the active account's binding window reaches the trigger (Real reading, estimate within the 10 min cap, or blind projection §3.3), and a verified `Ready` candidate exists, switch now (Trigger). No cooldown applies. Not for a manual pick unless the reading is Real (I6). |
 | **I4 Bounded churn** | Per reset epoch, an account is left by Trigger at most once and by Drain/Serve at most once (latches §3.5). Optional moves (Rebalance, Prepare) are ≥ `SWAP_COOLDOWN` apart. Proptest with per-account 429 masks (§8.3). |
@@ -165,7 +171,7 @@ For window `w` of account `a`:
 - **[v3.1] lower bound `lb_w`** = the pct of the **latest successful reading**, not a running maximum (usage
   only rises within an epoch, so the latest reading is the maximum). It is valid at any age until the window
   turns reset-pending or a newer reading arrives.
-  - `blocked_w` ⇔ `lb_w ≥ BLOCKED_PCT` and not reset-pending. No age condition, active or candidate.
+  - `blocked_w` ⇔ `lb_w` is used up (`UsageModel::is_used_up`, §14) and not reset-pending. No age condition, active or candidate.
     `blocked_until = resets_at_w`. With no `resets_at`, `until = None`: still blocked, but Prepare excludes it, and
     v1's 12 h `MAX_LOCKED_STALENESS` refetch applies.
   - `drain_eligible_w` ⇔ `lb_w ≥ DRAIN_EXIT_PCT` and not reset-pending.
@@ -349,7 +355,7 @@ be a Trigger or Rebalance target. Its room is logged as `latched_pts` in the str
 - An account left by **Trigger** is not a Ready target again until its binding window resets, or until a Real
   post-leave reading shows it ≥ `LATCH_CLEAR_PTS` (5) under the trigger.
 - An account left by **Drain/Serve** is not a drain target until it resets. It can be a Serve target only when
-  every other switchable account is Blocked, and only on a post-leave reading < `BLOCKED_PCT`.
+  every other switchable account is Blocked, and only on a post-leave reading that is not used up.
 - Entries are pruned when their epoch's reset passes, or after 8 days.
 
 ### 3.6 Named rules
@@ -367,8 +373,9 @@ be a Trigger or Rebalance target. Its room is logged as `latched_pts` in the str
 
 | Name | Value | Note |
 |---|---|---|
-| `BLOCKED_PCT` | 99.5 | the single definition of blocked |
-| `DRAIN_EXIT_PCT` | 99 | drain exit needs a reading with `lb ≥ 99` (never a projection) |
+| `UsageModel::WHOLE_PERCENT` / `EXACT` | `L` = 100 / 99.99 (1.3.0) | the used-up percent `L` and whole-percent flag per provider (`Provider::usage_model`, §14); replaces `BLOCKED_PCT` |
+| `NO_CAP_PCT`, `SWAP_LATENCY_S`, `STEP_TOP_GAP`, `STEP_LOOKBACK_MIN`, `PICK_HOLD_PTS` | 100, 5, 0.001, 360, 1 | 1.3.0 runway rule (§13). `DRAIN_EXIT_PCT` and `TRIGGER_PCT` are deleted |
+| `MIN_SERVE_LANDING_MIN` | (30 s + 5 s)/60 | minutes of hard runway a Serve target needs (`worth_landing`, §14); also the tray's "Switch" |
 | `MIN_LANDING_MIN` | 15 | Ready entry (owner Q2) |
 | `MIN_DRAIN_LANDING_MIN`, `DRAIN_GAIN_MIN` | 5, 5 | the real-gain rule. It supersedes 0.8.8's 5-point gain: 1 weekly point at the default rate is 4 min, which is under the gain |
 | `REAL_MAX_AGE_S`, `EST_MAX_AGE_S` | 180, 600 | evidence classes |
@@ -903,3 +910,114 @@ is no 10-minute cutoff. This is T27 / S14.
 - The only **projection** use is arm 3P Trigger.
 - Every **fetch rule** is in §5.7.
 - Tests T18, T26, T32, T35 and T36 were rewritten to match. T37–T39 and S8b were added. The gate list is updated.
+
+---
+
+## 13. 1.3.0: leave by runway, not at a fixed percent
+
+**Why.** A fixed trigger is wrong at both ends. At a slow weekly trickle, 99% still has a lot of quota left; at a
+fast session burn, the percent was always past the trigger by the time a check ran, and a refused request stalls
+Claude Code (it does not retry). The goal: use every account to the end and never hit the wall.
+
+**Used-up percent `L`** (`Provider::usage_model`, read via `UsageModel::of`, §14): 100 for whole-percent providers
+(Claude, Codex), 99.99 for Antigravity (exact fractions). Blocked ⇔ `lb ≥ L` (unchanged rule, new value). A
+whole-percent reading `p` is a true value in `[p, p + 1)`, so a reading of 99 has up to a point of room: it is
+not blocked and not a reason to leave by itself. A reading of 100 means requests are refused.
+
+**Limit.** `limit_w = min(cap, ceiling (session only), L)`. The cap (`usagio watch --trigger`) defaults to
+`NO_CAP_PCT` (100), so the limit is `L`.
+
+**Lead rate `r`** (`AccountRate::lead`): `max(30-min rate, 5-min peak)`, not floored (an idle account is not
+pushed off early). For whole-percent providers the short-window rates are mostly rounding noise (one step in
+5 min reads as 0.2/min when the true pace is a point an hour), so `r` is measured between **step edges** (the
+first reading of each new value): the rate between the latest edge and the latest edge ≥ 30 min before it
+(within 6 h), and the peak over edge pairs ≥ 5 min apart in the last hour. A drop or a sampling gap > 15 min
+breaks the edge chain. With fewer than two edges it falls back to the sample rates.
+
+**True-now estimate** (active account):
+
+- exact providers: `now% = p + r·(now − t_read)`;
+- whole percents: at the reading, `e = clamp(p + r·(t_read − t_below), p, p + 1 − 0.001)`, where `t_below` is
+  the last reading that showed a lower value (the step crossed after it; conservative by up to one poll).
+  Unknown `t_below` (no lower reading in the log, or the reading is newer than the log): `e = p + 0.5`.
+  Then `now% = e + r·(now − t_read)` (awake age, capped at `EST_MAX_AGE_S`).
+
+**Leave rule** (per binding window): leave iff `lb ≥ limit` or
+`now% + r·SAFETY·(Δcheck + Δswap) ≥ limit`, with `Δcheck = ACTIVE_DRAIN_FLOOR_S` (30 s) and
+`Δswap = SWAP_LATENCY_S` (5 s). Blind (§3.3), `now%` is the projection and `r` the blind rate. The account is
+then Draining and the Draining arm runs as before (Trigger onto a verified Ready target; a manual pick leaves
+only on a Real reading).
+
+**Hard leave** (replaces the drain exit at 98): the same rule against `L`, on the estimate of a Real reading
+(≤ 180 s old), never the blind projection or an older estimate (R3-M1). It gates Drain moves; without a cap it
+coincides with the leave rule.
+
+**Cadence.** The next active check is due at `now + max(30 s, Rs/2)`, where
+`Rs = (limit − now%) / (r·SAFETY)` (`Decision::active_check_at`, part of `next_check_at`). The poller fetches the
+active account when that time has come even inside its tier floor (never sooner than 30 s after the last
+reading). With checks at most `max(30 s, Rs/2)` apart, the rule above fires at the last check with
+`Rs ≤ 35 s`, so the move lands before `L` while the rate holds. "Approaching" (one more check from leaving)
+sets urgency Band and pre-verifies the best Ready target (arm 3P), so the move needs no read.
+
+**Targets** are unchanged: Ready needs `MIN_LANDING_MIN` of runway to its limit at the floored rate, earliest
+weekly reset first. With none, the active stays and Serve moves the moment it is refused. Runway to `L` replaces
+runway to 98 for `hard_runway`, `binds` and Drain targets.
+
+**Manual picks** hold within `PICK_HOLD_PTS` (1) of `L` (`UsageModel::pick_tier`): at 99 for whole percents.
+
+**Accepted risk.** An account with no measured pace (idle, then a large burst) has `r ≈ 0`: nothing projects the
+burst, so it can be refused once, after which Serve leaves at once. A whole-percent account idle after a burn
+keeps its last step rate (there is no way to tell idle from a slow trickle within one step), so it leaves once the
+estimate reaches the top of the step.
+
+**Modeled** (`autoswap::sim`, `runway_*` tests; whole percents floor the true value, Antigravity reads exact
+hundredths): see the PR for the table. Gates: a 0.01/min weekly trickle leaves at ≥ 99.9% for both kinds;
+0.5/min and 2/min session burns leave late (≥ 98.5% and ≥ 96–97%) with no refusal and one switch; a burst from
+idle is refused at most once and then served; with no target the account is used to the end (one refusal, no
+move).
+
+---
+
+## 14. 1.3.0: one availability model, consumed by every reader
+
+**Problem.** "Is this account used up / worth switching to?" was answered in many places, each with its own
+threshold: the engine (`Policy.blocked`), the countdown (`AccountUsage.locked_pct`), the menu rows
+(`WindowView.blocked`), the tray title (`blocking_pct(a) < blocked_pct_for(..)` → "Switch"), manual-pick tiers
+(`tier_for(pct, trigger, blocked)`), the poll (`active_cache_lb_blocked(.., blocked)`) and the old fixed trigger
+(`State::trigger` / `TRIGGER_PCT`). They drifted: with an Antigravity account at 99.9696% weekly (0.03% left) the
+engine rightly never switched there, while the tray said "Switch" forever.
+
+**Model.** Two layers, both in `autoswap::availability`; every reader asks them and none compares a percent to a
+number of its own.
+
+1. **`UsageModel`** — how a provider's readings map to room (`Provider::usage_model()`, replacing
+   `blocked_pct()` and `whole_percent()`):
+   - `used_up` = `L` (100 for whole-percent providers, 99.99 for Antigravity) and `whole_percent`.
+   - `is_used_up(pct)` ⇔ `pct ≥ L` — the only "blocked / locked" test in the code base (engine lower bound,
+     countdown lock, menu row lock, poll skip of an lb-blocked account, recovery title).
+   - `pick_tier(pct, cap)` — a manual pick is Blocked when used up, held (Draining) at or over an explicit
+     `watch --trigger` cap or within `PICK_HOLD_PTS` of `L`, else Ready.
+   - `UsageModel::of(slug)` looks it up; tests use the `WHOLE_PERCENT` / `EXACT` constants.
+2. **Account availability** — the engine's assessment (`assess`, §3.3 and §13) of one account: the true-now
+   estimate, runway at its rate, "leave now" (active) and **"worth switching to"**:
+   `worth_landing = !used_up && runway to L at the floored rate ≥ MIN_SERVE_LANDING_MIN` (the fast check plus the swap latency, 35 s). The engine's Serve
+   targets (`servable`) require it, and `availability::usable(&AccountIn, model, now)` exposes the
+   same assessment as the one answer to "usable?" (1.3.0). Ready targets keep the stricter `MIN_LANDING_MIN`.
+
+**Readers.**
+
+| Reader | Asks |
+|---|---|
+| Engine (`assess`, `Policy.model`) | `UsageModel` for `L` and whole percents; computes the availability |
+| Countdown (`AccountUsage.model`, `.rate`) | `is_used_up` for Locked / StaleAfterReset / indefinite blocks; a read account that is not `usable` is Locked too, until the latest reset among the windows that alone leave it unusable (`room_lock`) |
+| Menu rows (`WindowView::used_up()` from its `model`) and binding display (`AcctView.model`) | `is_used_up`; the binding window's time to block is to `L` |
+| Tray title (`recovery_status`) | the active account only: its own 🔒 countdown when it is not usable (the same lock its row shows), "Refreshing…" when its reset passed. Never "Switch": moving to an account with room is auto-swap's job |
+| Manual pick (`pick_tier`, settle, release) | `UsageModel::pick_tier`; a held pick (settled Draining or Blocked) stays when used up: Serve and Prepare never move it, until its reset releases the hold (1.3.0) |
+| Poll (active fetch skip of an lb-blocked account) | the countdown's lock (`is_locked_until_reset` / `has_indefinite_block`) |
+| Cadence / poll floor | the engine's `active_check_at` (§13) |
+
+Deleted: `policy::BLOCKED_PCT`, `blocked_pct_for`, `whole_percent_for`, `pick_hold_pct_for`,
+`Provider::blocked_pct`, `Provider::whole_percent`, `AccountUsage.locked_pct`, `WindowView.blocked`,
+`AcctView.trigger`, `manual_pick::tier_for`, `poll::active_cache_lb_blocked`'s threshold parameter,
+`State::trigger`, `TRIGGER_PCT`, the menu's `blocking_pct`. The serve rule gains `worth_landing` (an account at
+99.97% is no longer a Serve target), and the 3P pre-verify skips accounts without that room.

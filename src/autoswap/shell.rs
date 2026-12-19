@@ -469,7 +469,7 @@ pub(crate) fn build_snapshot(
     let mut policy = Policy::new(trigger, ceiling);
     policy.use_credits = state.use_credits_when_exhausted;
     policy.env_override = env_override;
-    policy.blocked = super::policy::blocked_pct_for(slug);
+    policy.model = super::availability::UsageModel::of(slug);
     Snapshot {
         now,
         provider: slug.to_string(),
@@ -762,6 +762,17 @@ pub(crate) fn run_cycle(
             ));
         }
     }
+
+    // The runway check for the account active after this cycle (a switch
+    // reads the new account at once anyway).
+    crate::poll::set_active_check_at(
+        slug,
+        if swapped.is_some() {
+            None
+        } else {
+            d.active_check_at.map(|t| t.timestamp())
+        },
+    );
 
     // Dual-write the v1 hold while v1 exists (rollback, §3.5).
     dual_write_hold(slug);

@@ -300,7 +300,7 @@ pub(super) fn run_cycle_checked(
 ) -> (std::result::Result<CycleOutcome, String>, f64) {
     let st = State::load().unwrap_or_default();
     let autoswap = !st.autoswap_disabled;
-    let threshold = opts.trigger.unwrap_or_else(|| st.trigger());
+    let threshold = opts.trigger.unwrap_or(crate::autoswap::policy::NO_CAP_PCT);
     // With auto-swap off, use an unreachable trigger so we only observe.
     let trigger = if autoswap { threshold } else { 101.0 };
     // The target ceiling follows the trigger (see `Row::eligible_target`).

@@ -37,10 +37,16 @@ pub(crate) fn cmd_watch(args: &[String]) -> Result<()> {
         eprintln!("usagio watch: could not read state.json ({e:#}); the banner below shows defaults, not your saved settings");
         State::default()
     });
-    let trigger = opts.trigger.unwrap_or_else(|| state.trigger());
-    let ceiling = opts.ceiling.unwrap_or(trigger).min(trigger);
+    let swap_at = match opts.trigger {
+        Some(t) => format!("swap by {t:.0}%"),
+        None => "swap just before an account runs out".to_string(),
+    };
+    let ceiling = match opts.ceiling {
+        Some(c) => format!(", session ceiling {:.0}%", c.min(opts.trigger.unwrap_or(c))),
+        None => String::new(),
+    };
     eprintln!(
-        "usagio watch: every {}s, swap at {trigger:.0}%, target < {ceiling:.0}%{}",
+        "usagio watch: every {}s, {swap_at}{ceiling}{}",
         opts.base,
         if state.autoswap_disabled {
             " (auto-swap is off in settings: observing only)"

@@ -5,6 +5,26 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-18
+
+### Changed
+
+- Auto-swap no longer switches at a fixed 99%. It watches how fast each account is being used and switches just before it would run out: it estimates where usage really is right now, adds what the next check and the switch itself will use (with a 25% safety margin), and leaves when that reaches the limit. A slow weekly trickle now uses the account to about 99.9% instead of leaving a point or more unused, and a fast session burn leaves a little earlier, so Claude Code is not stopped mid-task by a refused request.
+- Claude and Codex report whole percents, so a reading of 99% can still have up to a point of room. An account at 99% is no longer treated as used up; it is when it reads 100%. The menu shows it as locked only at 100%.
+- Near the end of an account that is burning fast, usagio reads its usage more often (as often as every 30 seconds) and checks the account it will switch to ahead of time.
+- The Auto-swap setting now reads "On (switch just before an account runs out)". `usagio watch --trigger <pct>` still sets an explicit lower switch point.
+- One model decides whether an account is used up or worth switching to, and the swap engine, the menu rows, the menu-bar title, manual picks and the usage poll all ask it, instead of each comparing percentages to its own cutoff.
+
+### Fixed
+
+- An account with too little room left to be worth switching to (an Antigravity account at 99.97%, 0.03% left) looked available: its row showed 99.97% and the menu-bar title said "Switch", while auto-swap rightly never switched there. "Usable" is now one answer per account, the swap engine's own: an account that isn't usable shows as locked with a countdown to its reset in its row and the menu bar, and auto-swap no longer serves onto it.
+- The menu-bar title no longer says "Switch". When the active account is used up it shows that account's own countdown; moving to an account with room is auto-swap's job.
+- Picking an account that is used up (or within a point of it) now keeps you on it until it resets. Before, auto-swap switched you away within a couple of minutes as soon as any other account had a sliver of room.
+
+### Known limits
+
+- An account that sat idle and then suddenly gets a very large burst has no recent pace to go on: its first refused request switches it at once, as before.
+
 ## [1.2.9] - 2026-12-16
 
 ### Fixed

@@ -60,7 +60,7 @@ pub(crate) fn select_account(state: &State, slug: &str, selector: Option<&str>) 
         Some(sel) => state.resolve_in(slug, sel),
         None => {
             let rows = provider_rows(state, slug);
-            let trigger = state.trigger();
+            let trigger = crate::autoswap::policy::NO_CAP_PCT;
             auto_pick_for(state, &rows, trigger, trigger)
         }
     }
