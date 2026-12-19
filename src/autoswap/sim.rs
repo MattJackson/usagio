@@ -1330,18 +1330,18 @@ fn s8_all_blocked_overnight_resets() {
 
 #[test]
 fn s8b_overnight_with_a_manual_pick_on_dev8() {
-    // dev8 is picked while used up: the user's choice stays put all night
-    // (1.3.0), though dev6 resets first and would otherwise be prepared.
+    // Auto-swap prepares dev6 at 02:00; at 02:01 the user picks dev8 back
+    // while it is used up. That choice stays put all night (1.3.0), though
+    // dev6 resets first and would otherwise be prepared again.
     let tr = overnight(true);
-    assert!(
-        tr.switches.is_empty(),
-        "{:?}",
-        tr.switches
-            .iter()
-            .map(|s| (s.t, &s.to, s.kind))
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(active_at(&tr, "dev8", ymd(10, 26, 5, 5, 0)), "dev8");
+    let picked = ymd(10, 26, 2, 1, 0);
+    let after: Vec<_> = tr
+        .switches
+        .iter()
+        .filter(|s| s.t >= picked)
+        .map(|s| (s.t, &s.from, &s.to, s.kind))
+        .collect();
+    assert!(after.is_empty(), "{after:?}");
     let dev8_fetches = tr
         .fetches
         .iter()

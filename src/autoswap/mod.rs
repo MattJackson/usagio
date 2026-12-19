@@ -282,6 +282,10 @@ struct CandDiag {
     trigger_latched: bool,
     weekly_reset: Option<DateTime<Utc>>,
     soft_runway: f64,
+    hard_runway: f64,
+    lb: f64,
+    est: f64,
+    servable: bool,
 }
 
 /// `decide`'s result.
@@ -754,6 +758,10 @@ pub(crate) fn decide(s: &Snapshot) -> Decision {
                 trigger_latched: c.trigger_latched,
                 weekly_reset: c.weekly_reset,
                 soft_runway: c.soft_runway,
+                hard_runway: c.hard_runway,
+                lb: c.max_lb(),
+                est: c.max_est(),
+                servable: c.servable,
             })
             .collect(),
     };
