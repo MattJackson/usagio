@@ -126,8 +126,12 @@ fn pick(p: &Point, w: WindowId) -> Option<f64> {
     }
 }
 
-/// Rate over `[now − 30 min, now]`: Σ valid Δpct / Σ valid Δt.
-fn window_rate(points: &[Point], w: WindowId, now_ts: i64) -> Option<f64> {
+/// Rate over `[now − 30 min, now]`: Σ valid Δpct / Σ valid Δt, once the valid
+/// spans add up to `min_dt` minutes. Whole-percent readings a few seconds
+/// apart are rounding noise (97 → 98 in 30 s reads as 2 pct/min at a true
+/// 0.75), so those need `PEAK_SPAN_MIN` of readings; until then the default
+/// applies and the step edges measure the pace.
+fn window_rate(points: &[Point], w: WindowId, now_ts: i64, min_dt: f64) -> Option<f64> {
     let from = now_ts - RATE_WINDOW_MIN * 60;
     let pts: Vec<(i64, f64)> = points
         .iter()
@@ -144,7 +148,7 @@ fn window_rate(points: &[Point], w: WindowId, now_ts: i64) -> Option<f64> {
         dp += v1 - v0;
         dt += gap as f64 / 60.0;
     }
-    (dt > 0.0).then(|| (dp / dt).max(0.0))
+    (dt > 0.0 && dt >= min_dt).then(|| (dp / dt).max(0.0))
 }
 
 /// Highest rate over spans of at least 5 minutes within the last 60 min,
@@ -266,6 +270,7 @@ pub(crate) fn rates_from_points(points: &[Point], now: DateTime<Utc>, whole: boo
     let mut pts: Vec<Point> = points.to_vec();
     pts.sort_by_key(|p| p.t);
     pts.dedup_by_key(|p| p.t);
+    let min_dt = if whole { PEAK_SPAN_MIN as f64 } else { 0.0 };
     let step = |w| {
         if whole {
             step_info(&pts, w, now_ts)
@@ -274,8 +279,8 @@ pub(crate) fn rates_from_points(points: &[Point], now: DateTime<Utc>, whole: boo
         }
     };
     AccountRate {
-        session: window_rate(&pts, WindowId::Session, now_ts),
-        weekly: window_rate(&pts, WindowId::Weekly, now_ts),
+        session: window_rate(&pts, WindowId::Session, now_ts, min_dt),
+        weekly: window_rate(&pts, WindowId::Weekly, now_ts, min_dt),
         peak_session: window_peak(&pts, WindowId::Session, now_ts),
         peak_weekly: window_peak(&pts, WindowId::Weekly, now_ts),
         step_session: step(WindowId::Session),

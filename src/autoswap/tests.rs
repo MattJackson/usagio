@@ -2430,6 +2430,30 @@ fn whole_percent_step_rate_is_measured_between_edges() {
     );
 }
 
+/// Two whole-percent readings 30 s apart (97 → 98) are rounding noise, not a
+/// 2 pct/min pace: no raw rate until five minutes of readings. Exact
+/// readings are trusted at once.
+#[test]
+fn whole_percent_raw_rate_needs_five_minutes_of_readings() {
+    let t0 = at(17, 50, 30);
+    let pt = |s: i64, w: f64| Point {
+        t: (t0 + Duration::seconds(s)).timestamp(),
+        session: Some(70.0),
+        weekly: Some(w),
+    };
+    let short = [pt(0, 97.0), pt(30, 98.0)];
+    let now = t0 + Duration::seconds(30);
+    assert_eq!(rates_from_points(&short, now, true).weekly, None);
+    let exact = rates_from_points(&short, now, false).weekly.expect("exact");
+    assert!((exact - 2.0).abs() < 1e-9, "{exact}");
+    // Five minutes of readings: measured.
+    let long: Vec<Point> = (0..=10)
+        .map(|i| pt(i * 30, 97.0 + (i / 4) as f64))
+        .collect();
+    let now = t0 + Duration::seconds(300);
+    assert!(rates_from_points(&long, now, true).weekly.is_some());
+}
+
 /// The whole-percent estimate starts from when the reading first showed its
 /// value: a fresh 99 has a point of room, a 99 held for most of a step at
 /// the measured pace is about to run out.
