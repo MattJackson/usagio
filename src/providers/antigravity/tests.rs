@@ -210,8 +210,9 @@ fn user_agent_names_antigravity() {
     assert!(ua.ends_with("; auth_method=consumer)"), "{ua}");
     assert!(!ua.contains("os_type=macos"), "Go spelling: {ua}");
     let body = api::load_code_assist_body();
-    assert_eq!(body["metadata"]["ideType"], "ANTIGRAVITY");
-    assert_eq!(body["metadata"]["pluginType"], "GEMINI");
+    assert_eq!(body, json!({"metadata": {"ideType": "ANTIGRAVITY"}}));
+    // Without it Google refuses every login made by agy 1.6's unified sign-in.
+    assert_eq!(api::ACCOUNT_TRACK, ("X-Aicode-Account-Track", "consumer"));
 }
 
 #[test]
@@ -273,8 +274,8 @@ fn load_code_assist_yields_project_and_plan() {
         Some("Mystery")
     );
 
-    // An ineligible account (what a non-Antigravity UA sees) has no plan.
-    let ineligible = json!({"ineligibleTiers": [{"reasonCode": "UNSUPPORTED_CLIENT"}]});
+    // An account Google itself rules out has no plan.
+    let ineligible = json!({"ineligibleTiers": [{"reasonCode": "INELIGIBLE_ACCOUNT"}]});
     assert_eq!(api::project_of(&ineligible), None);
     assert!(!api::parse_plan(&ineligible).unwrap().active);
     assert!(api::parse_plan(&json!({})).is_none());
@@ -893,4 +894,105 @@ fn restart_notice_names_the_account_and_agy_c() {
     let msg = restart_notice_text("next@example.com");
     assert!(msg.contains("next@example.com"));
     assert!(msg.contains("`agy -c`"));
+}
+
+/// Live 2026-12-23: an Ultra account signed in through agy 1.6 was answered
+/// "client not supported" and usagio called it unsubscribed, then swapped off
+/// it. A refused client says nothing about the plan.
+#[test]
+fn a_refused_client_is_not_a_lapsed_plan() {
+    for reason in ["GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT", "UNSUPPORTED_CLIENT"] {
+        let load = json!({"ineligibleTiers": [{"tierId": "free-tier", "reasonCode": reason}]});
+        assert!(api::parse_plan(&load).is_none(), "{reason}");
+        let msg = api::no_project_error(&load).to_string();
+        assert!(msg.contains(reason) && msg.contains("update"), "{msg}");
+    }
+    let msg = api::no_project_error(&json!({})).to_string();
+    assert!(msg.contains("run `agy` once"), "{msg}");
+}
+
+#[test]
+fn only_transient_rpc_failures_are_retried() {
+    let run = |answers: Vec<PResult<u8>>| {
+        let mut left = answers.into_iter();
+        let mut calls = 0;
+        let got = api::with_retries(Duration::ZERO, || {
+            calls += 1;
+            left.next().unwrap()
+        });
+        (got, calls)
+    };
+    let hung = || Err(ProviderError::Transient("timed out".into()));
+
+    let (got, calls) = run(vec![hung(), hung(), Ok(7)]);
+    assert!(matches!(got, Ok(7)));
+    assert_eq!(calls, 3);
+
+    let (got, calls) = run((0..api::RPC_ATTEMPTS).map(|_| hung()).collect());
+    assert!(matches!(got, Err(ProviderError::Transient(_))));
+    assert_eq!(calls, api::RPC_ATTEMPTS);
+
+    let (got, calls) = run(vec![Err(ProviderError::Auth)]);
+    assert!(matches!(got, Err(ProviderError::Auth)));
+    assert_eq!(calls, 1);
+    let limited = ProviderError::RateLimited {
+        retry_after_secs: None,
+    };
+    assert_eq!(run(vec![Err(limited)]).1, 1);
+}
+
+#[test]
+fn client_ids_are_found_in_binary_bytes() {
+    let suffix = ".apps.googleusercontent.com";
+    let a = format!("30060185654-{}{suffix}", "a1".repeat(16));
+    let b = format!("1071006060591-{}{suffix}", "z".repeat(32));
+    let short_body = format!("1071006060591-{}{suffix}", "z".repeat(31));
+    let short_number = format!("123-{}{suffix}", "z".repeat(32));
+    let bytes = format!("\x00x{a}https://x{b}\x01{a}\x00{short_body}\x00{short_number}{suffix}");
+    assert_eq!(
+        api::scan_client_ids(bytes.as_bytes()),
+        [a.clone(), b.clone()]
+    );
+    assert!(api::scan_client_ids(b"").is_empty());
+    assert!(api::scan_client_ids(suffix.as_bytes()).is_empty());
+    // An ID whose number may be cut off by a chunk boundary is not trusted.
+    assert!(api::scan_client_ids(a.as_bytes()).is_empty());
+
+    // Known clients first, then whatever else the installed agy carries.
+    let ids = api::refresh_clients(&[a.clone(), api::UNIFIED_CLIENT_ID.to_string()]);
+    assert_eq!(ids, [api::CLIENT_ID, api::UNIFIED_CLIENT_ID, a.as_str()]);
+}
+
+/// A later agy's sign-in client, unknown to this source, still refreshes; and
+/// a login is only called dead once every client has turned it down.
+#[test]
+fn refresh_finds_the_client_a_token_belongs_to() {
+    use api::{refresh_via, Attempt, Refreshed};
+    let ids: Vec<String> = ["old", "new"].map(String::from).to_vec();
+    let secrets = |_: &str| ["s-old", "s-new"].map(String::from).to_vec();
+    let fresh = || Refreshed {
+        access_token: "ya29.n".into(),
+        refresh_token: None,
+        expires_in: 3599,
+    };
+
+    let got = refresh_via(&ids, secrets, |id, secret| match (id, secret) {
+        ("old", "s-old") => Attempt::WrongClient,
+        ("new", "s-new") => Attempt::Done(Ok(fresh())),
+        _ => Attempt::WrongSecret,
+    });
+    assert_eq!(got.unwrap(), fresh());
+
+    let refused = refresh_via(&ids, secrets, |_, _| Attempt::WrongClient);
+    assert!(matches!(refused, Err(ProviderError::Auth)));
+
+    // "new" could not be asked, so the login may be fine.
+    let unsure = refresh_via(&ids, secrets, |id, _| match id {
+        "old" => Attempt::WrongClient,
+        _ => Attempt::WrongSecret,
+    });
+    assert!(matches!(unsure, Err(ProviderError::Other(_))));
+
+    let no_agy = refresh_via(&ids, |_| Vec::new(), |_, _| Attempt::WrongSecret);
+    assert!(no_agy.unwrap_err().to_string().contains("not installed"));
 }
