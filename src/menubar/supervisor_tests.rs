@@ -110,3 +110,41 @@ fn launchd_restart_is_allowed_once_per_incident() {
     assert!(!may_kickstart(Duration::from_secs(599)));
     assert!(may_kickstart(Duration::from_secs(600)));
 }
+
+/// Registering the job again must outlast launchd refusing while the old job
+/// is still going away, and stop as soon as it takes.
+#[cfg(unix)]
+#[test]
+fn reload_registers_the_job_again_until_it_takes() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let calls = tmp.path().join("calls");
+    let fake = tmp.path().join("launchctl");
+    // Refuses the first two `bootstrap`s.
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{0}'\n[ \"$1\" = bootstrap ] || exit 0\n\
+             [ \"$(grep -c '^bootstrap' '{0}')\" -ge 3 ]\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", RELOAD_AGENT, "usagio-reload", "501", "the.label"])
+        .arg("/a dir/the.plist")
+        .env("PATH", format!("{}:/usr/bin:/bin", tmp.path().display()))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let (out, up) = (
+        "bootout gui/501/the.label",
+        "bootstrap gui/501 /a dir/the.plist",
+    );
+    let calls = std::fs::read_to_string(calls).unwrap();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [out, up, out, up, out, up]
+    );
+}
