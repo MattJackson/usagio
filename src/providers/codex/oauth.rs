@@ -203,13 +203,15 @@ pub(crate) fn refresh_token_grant(refresh_token: &str) -> Result<CodexRefreshGra
         Ok(r) => r
             .into_json()
             .map_err(|e| RefreshError::Transient(format!("parsing codex refresh response: {e}")))?,
-        Err(ureq::Error::Status(400, _)) => return Err(RefreshError::InvalidGrant),
-        Err(ureq::Error::Status(401, _)) => return Err(RefreshError::InvalidGrant),
         // 403 is not an RFC 6749 error status: it is usually a WAF/CDN block
         // (transient). Only treat it as a dead grant when the body says so.
-        Err(ureq::Error::Status(403, r)) => {
+        Err(ureq::Error::Status(code @ (400 | 401 | 403), r)) => {
             let body = r.into_string().unwrap_or_default();
-            return Err(if forbidden_body_is_terminal(&body) {
+            return Err(if crate::providers::oauth_client_refused(&body) {
+                RefreshError::Transient(format!(
+                    "codex token endpoint refused usagio's client (HTTP {code}); usagio needs an update"
+                ))
+            } else if code != 403 || forbidden_body_is_terminal(&body) {
                 RefreshError::InvalidGrant
             } else {
                 RefreshError::Transient("codex token endpoint returned HTTP 403".into())
