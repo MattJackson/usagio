@@ -5,6 +5,14 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-23
+
+### Fixed
+
+- An Antigravity account signed in with agy 1.6 showed as "no subscription" and auto-swap left it, although it had a plan and room. Google refuses requests for these logins unless they carry a header agy 1.6 sends; usagio now sends it. If Google ever turns down usagio's request again, the account keeps its last reading and plan instead of being called unsubscribed.
+- Google's quota service often accepts a request and never answers. usagio waited 15 seconds and gave up until the next poll; it now gives up after 4 seconds and asks again, up to four times.
+- Refreshing an Antigravity login no longer depends only on sign-in client IDs built into usagio: it also tries the ones in the installed `agy`, and reads them again when agy updates itself.
+
 ## [1.3.0] - 2026-12-18
 
 ### Changed

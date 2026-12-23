@@ -1,8 +1,8 @@
 //! Google Code Assist ("cloudcode-pa") calls `agy` itself makes, and the pure
 //! parsers that turn their JSON into usagio's usage shapes.
 //!
-//! Request shapes, verified 2026-12-08 against agy 1.5.26 (its own
-//! `agy -p /usage --output-format json` is the oracle the parse matches):
+//! Request shapes, verified 2026-12-23 against agy 1.6.3's captured requests
+//! (`agy -p /usage --output-format json` is the oracle the parse matches):
 //!
 //! - Every call is `POST https://daily-cloudcode-pa.googleapis.com/v1internal:<rpc>`
 //!   with `Authorization: Bearer <access_token>`, `Content-Type:
@@ -15,10 +15,15 @@
 //!   darwin/arm64`) is answered, but `retrieveUserQuotaSummary` then omits the
 //!   "Gemini Models" group, so agy's default models look unused (verified
 //!   2026-12-09 against agy 1.5.27's captured request).
-//! - `loadCodeAssist` body: `{"metadata":{"ideType":"ANTIGRAVITY","platform":
-//!   "<PLATFORM>","pluginType":"GEMINI"}}`. Returns `currentTier`, `paidTier`
-//!   (`id` "free-tier" on the free plan) and `cloudaicompanionProject`, the
-//!   project every quota RPC needs.
+//! - `X-Aicode-Account-Track: consumer`: required for a login made by agy's
+//!   unified sign-in (`"unified": true` blobs, agy 1.6). Without it
+//!   `loadCodeAssist` answers `GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT` with no tier
+//!   or project, although the account has a plan. Older logins accept it too.
+//! - `loadCodeAssist` body: `{"metadata":{"ideType":"ANTIGRAVITY"}}`. Returns
+//!   `currentTier`, `paidTier` (`id` "free-tier" on the free plan) and
+//!   `cloudaicompanionProject`, the project every quota RPC needs. Never send
+//!   `"mode":"HEALTH_CHECK"`: it returns a project whose quota summary is a
+//!   placeholder reading 100% remaining.
 //! - `retrieveUserQuotaSummary` body: `{"project":"<cloudaicompanionProject>"}`
 //!   (without `project` it is 403 SUBSCRIPTION_REQUIRED). Response
 //!   (`google.internal.cloud.code.v1internal.RetrieveUserQuotaSummaryResponse`):
@@ -45,8 +50,12 @@ use crate::providers::trait_def::{
 /// The Code Assist host agy talks to (its logs show every call going here).
 const API_BASE: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
 
-/// agy version we present as. Keep it a real agy release.
-const AGY_VERSION: &str = "1.5.27";
+/// agy version we present as. Keep it a real agy release. The backend does not
+/// gate on it (1.5.27 and 1.6.3 get the same answers).
+const AGY_VERSION: &str = "1.6.3";
+
+/// The account track agy names on its Code Assist calls (see the module doc).
+pub(super) const ACCOUNT_TRACK: (&str, &str) = ("X-Aicode-Account-Track", "consumer");
 
 /// Google's token endpoint, used for refresh grants.
 pub(super) const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -68,14 +77,24 @@ pub(super) const CLIENT_ID: &str =
 pub(super) const UNIFIED_CLIENT_ID: &str =
     "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com";
 
-/// Every client a stored agy refresh token may belong to, consumer first.
-const REFRESH_CLIENTS: &[&str] = &[CLIENT_ID, UNIFIED_CLIENT_ID];
+/// The clients tried first for a stored refresh token. Any other client ID
+/// found in the installed agy is tried after these (see `refresh_clients`), so
+/// a sign-in client a later agy adds works without a usagio release.
+const KNOWN_CLIENTS: &[&str] = &[CLIENT_ID, UNIFIED_CLIENT_ID];
 
 /// Google's OpenID userinfo endpoint (email fallback when a blob lacks
 /// `id_token_email`).
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Code Assist often accepts a request and never answers it (up to a third of
+/// polls some hours, 2026-12-23), while a healthy answer takes well under a
+/// second and a second attempt normally gets one. So give up on an attempt
+/// early and ask again, rather than spend one long timeout on a dead request.
+const RPC_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+pub(super) const RPC_ATTEMPTS: u32 = 4;
+const RPC_RETRY_PAUSE: Duration = Duration::from_millis(250);
 
 fn http_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
@@ -118,26 +137,8 @@ pub(super) fn user_agent() -> String {
     )
 }
 
-/// `ClientMetadata.Platform` enum value for this host.
-fn platform_enum() -> &'static str {
-    match go_os_arch() {
-        ("darwin", "arm64") => "DARWIN_ARM64",
-        ("darwin", "amd64") => "DARWIN_AMD64",
-        ("linux", "arm64") => "LINUX_ARM64",
-        ("linux", "amd64") => "LINUX_AMD64",
-        ("windows", "amd64") => "WINDOWS_AMD64",
-        _ => "PLATFORM_UNSPECIFIED",
-    }
-}
-
 pub(super) fn load_code_assist_body() -> Value {
-    json!({
-        "metadata": {
-            "ideType": "ANTIGRAVITY",
-            "platform": platform_enum(),
-            "pluginType": "GEMINI",
-        }
-    })
+    json!({ "metadata": { "ideType": "ANTIGRAVITY" } })
 }
 
 fn status_error(rpc: &str, code: u16, resp: ureq::Response) -> ProviderError {
@@ -166,18 +167,41 @@ fn status_error(rpc: &str, code: u16, resp: ureq::Response) -> ProviderError {
     }
 }
 
+/// Run `call` until it answers, up to [`RPC_ATTEMPTS`] times. Only transient
+/// failures (a timeout, a dropped connection, a 5xx) are asked again; a 429 or
+/// a rejected token is an answer.
+pub(super) fn with_retries<T>(pause: Duration, mut call: impl FnMut() -> PResult<T>) -> PResult<T> {
+    let mut result = call();
+    for _ in 1..RPC_ATTEMPTS {
+        if !matches!(result, Err(ProviderError::Transient(_))) {
+            break;
+        }
+        std::thread::sleep(pause);
+        result = call();
+    }
+    result
+}
+
+/// Call a read-only RPC (safe to repeat).
 fn post_rpc(rpc: &str, access_token: &str, body: &Value) -> PResult<Value> {
+    with_retries(RPC_RETRY_PAUSE, || post_rpc_once(rpc, access_token, body))
+}
+
+fn post_rpc_once(rpc: &str, access_token: &str, body: &Value) -> PResult<Value> {
     let url = format!("{API_BASE}:{rpc}");
     match http_agent()
         .post(&url)
+        .timeout(RPC_ATTEMPT_TIMEOUT)
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("Content-Type", "application/json")
         .set("User-Agent", &user_agent())
+        .set(ACCOUNT_TRACK.0, ACCOUNT_TRACK.1)
         .send_json(body.clone())
     {
+        // A body cut off by the timeout is as retryable as no answer.
         Ok(r) => r
             .into_json()
-            .map_err(|e| ProviderError::Other(format!("parsing antigravity {rpc}: {e}"))),
+            .map_err(|e| ProviderError::Transient(format!("reading antigravity {rpc}: {e}"))),
         Err(ureq::Error::Status(code, resp)) => Err(status_error(rpc, code, resp)),
         Err(e) => Err(ProviderError::Transient(e.to_string())),
     }
@@ -244,7 +268,7 @@ pub(super) fn parse_refresh_response(v: &Value) -> PResult<Refreshed> {
     })
 }
 
-// --- Client secret, read from the installed agy ------------------------------
+// --- OAuth clients, read from the installed agy -------------------------------
 
 /// Google installed-app client secrets: this prefix plus 28 URL-safe chars.
 const SECRET_PREFIX: &[u8] = b"GOCSPX-";
@@ -283,6 +307,50 @@ pub(super) fn scan_client_secrets(bytes: &[u8]) -> Vec<String> {
     out
 }
 
+/// A Google OAuth client ID: `<project number>-<32 chars>` and this suffix.
+const CLIENT_ID_SUFFIX: &[u8] = b".apps.googleusercontent.com";
+const CLIENT_ID_BODY_LEN: usize = 32;
+const PROJECT_NUMBER_MIN: usize = 10;
+const PROJECT_NUMBER_MAX: usize = 14;
+
+/// Every distinct OAuth client ID in `bytes`, in order.
+pub(super) fn scan_client_ids(bytes: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while let Some(pos) = bytes[i..]
+        .windows(CLIENT_ID_SUFFIX.len())
+        .position(|w| w == CLIENT_ID_SUFFIX)
+    {
+        let body_end = i + pos;
+        i = body_end + CLIENT_ID_SUFFIX.len();
+        let Some(dash) = body_end.checked_sub(CLIENT_ID_BODY_LEN + 1) else {
+            continue;
+        };
+        let body_ok = bytes[dash + 1..body_end]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        if bytes[dash] != b'-' || !body_ok {
+            continue;
+        }
+        let digits = bytes[..dash]
+            .iter()
+            .rev()
+            .take(PROJECT_NUMBER_MAX)
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        // Digits running into the start of `bytes` may be cut short by a chunk
+        // boundary; the previous chunk held that ID whole.
+        if digits < PROJECT_NUMBER_MIN || digits == dash {
+            continue;
+        }
+        let id = String::from_utf8_lossy(&bytes[dash - digits..i]).into_owned();
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 /// Where the `agy` binary may be: every `$PATH` entry, then `~/.local/bin`
 /// (agy's installer default).
 fn agy_binary_paths() -> Vec<std::path::PathBuf> {
@@ -298,13 +366,29 @@ fn agy_binary_paths() -> Vec<std::path::PathBuf> {
     paths
 }
 
-/// Scan a file for client secrets without loading it whole (agy is ~250MB).
-fn scan_file(path: &std::path::Path) -> std::io::Result<Vec<String>> {
+/// The OAuth clients embedded in an agy binary. Which secret belongs to which
+/// ID isn't recorded there; the token endpoint tells (`refresh_via`).
+#[derive(Debug, Clone, Default)]
+struct AgyClients {
+    ids: Vec<String>,
+    secrets: Vec<String>,
+}
+
+/// Scan a file for OAuth clients without loading it whole (agy is ~300MB).
+fn scan_file(path: &std::path::Path) -> std::io::Result<AgyClients> {
     use std::io::Read;
     const CHUNK: usize = 8 << 20;
-    const OVERLAP: usize = 64;
+    // Longer than any ID or secret.
+    const OVERLAP: usize = 128;
+    fn add(to: &mut Vec<String>, found: Vec<String>) {
+        for s in found {
+            if !to.contains(&s) {
+                to.push(s);
+            }
+        }
+    }
     let mut f = std::fs::File::open(path)?;
-    let mut out: Vec<String> = Vec::new();
+    let mut out = AgyClients::default();
     let mut buf: Vec<u8> = Vec::with_capacity(CHUNK + OVERLAP);
     let mut chunk = vec![0u8; CHUNK];
     loop {
@@ -313,53 +397,87 @@ fn scan_file(path: &std::path::Path) -> std::io::Result<Vec<String>> {
             break;
         }
         buf.extend_from_slice(&chunk[..n]);
-        for s in scan_client_secrets(&buf) {
-            if !out.contains(&s) {
-                out.push(s);
-            }
-        }
-        // Keep a tail so a secret straddling two chunks is still seen whole.
+        add(&mut out.secrets, scan_client_secrets(&buf));
+        add(&mut out.ids, scan_client_ids(&buf));
+        // Keep a tail so a match straddling two chunks is still seen whole.
         let keep = buf.len().min(OVERLAP);
         buf.drain(..buf.len() - keep);
     }
     Ok(out)
 }
 
-/// The secret that last worked, and the candidates read from agy (scanned
-/// once per process; agy updates are picked up on the next launch).
-static WORKING_SECRET: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
 /// The installed `agy` binary, if any (first of `agy_binary_paths`).
 pub(super) fn agy_binary() -> Option<std::path::PathBuf> {
     agy_binary_paths().into_iter().find(|p| p.is_file())
 }
 
-/// Client secrets to try, the one that last worked first (login exchange
-/// and refresh share them).
-pub(super) fn client_secrets() -> Vec<String> {
-    let mut out: Vec<String> = WORKING_SECRET
+/// A binary's path, modification time and size: agy updates itself in place
+/// while the menu-bar app keeps running, so a change means scan again.
+type BinaryStamp = (std::path::PathBuf, Option<std::time::SystemTime>, u64);
+
+/// The installed agy's OAuth clients, scanned once per agy version.
+fn installed_clients() -> AgyClients {
+    static CACHE: std::sync::Mutex<Option<(BinaryStamp, AgyClients)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    for path in agy_binary_paths() {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let stamp = (path.clone(), meta.modified().ok(), meta.len());
+        if let Some((seen, clients)) = cache.as_ref() {
+            if *seen == stamp {
+                return clients.clone();
+            }
+        }
+        if let Ok(clients) = scan_file(&path) {
+            if !clients.secrets.is_empty() {
+                *cache = Some((stamp, clients.clone()));
+                return clients;
+            }
+        }
+    }
+    AgyClients::default()
+}
+
+/// Client ID -> its secret, once the token endpoint has accepted the pair.
+static CONFIRMED_SECRETS: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Secrets to try for `client_id`: its confirmed one first, then the rest.
+fn secrets_for(client_id: &str, found: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = CONFIRMED_SECRETS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
+        .get(client_id)
+        .cloned()
         .into_iter()
         .collect();
-    for c in client_secret_candidates() {
-        if !out.contains(c) {
-            out.push(c.clone());
+    for s in found {
+        if !out.contains(s) {
+            out.push(s.clone());
         }
     }
     out
 }
 
-fn client_secret_candidates() -> &'static [String] {
-    static CANDIDATES: OnceLock<Vec<String>> = OnceLock::new();
-    CANDIDATES.get_or_init(|| {
-        agy_binary_paths()
-            .iter()
-            .filter(|p| p.is_file())
-            .find_map(|p| scan_file(p).ok().filter(|v| !v.is_empty()))
-            .unwrap_or_default()
-    })
+/// Client secrets to try for the browser login, which uses `CLIENT_ID`.
+pub(super) fn client_secrets() -> Vec<String> {
+    secrets_for(CLIENT_ID, &installed_clients().secrets)
+}
+
+/// Every client a stored refresh token may belong to: the known ones, then
+/// any other the installed agy carries.
+pub(super) fn refresh_clients(found: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = KNOWN_CLIENTS.iter().map(|s| (*s).to_string()).collect();
+    for id in found {
+        if !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    out
 }
 
 pub(super) enum Attempt {
@@ -415,48 +533,64 @@ pub(super) fn classify_rejection(body: &str) -> Attempt {
     }
 }
 
-/// POST a refresh-token grant to Google's token endpoint with each of agy's
-/// clients a stored login may belong to (consumer, then unified sign-in),
-/// using the client secrets read from the installed agy.
+/// POST a refresh-token grant to Google's token endpoint with each OAuth client
+/// a stored login may belong to, using what the installed agy carries.
 pub(super) fn refresh(refresh_token: &str) -> PResult<Refreshed> {
     if refresh_token.trim().is_empty() {
         return Err(ProviderError::Auth);
     }
-    // The secret that worked last time first, then the rest from agy.
-    let candidates = client_secrets();
-    if candidates.is_empty() {
+    let installed = installed_clients();
+    refresh_via(
+        &refresh_clients(&installed.ids),
+        |id| secrets_for(id, &installed.secrets),
+        |id, secret| {
+            let attempt = refresh_with(id, refresh_token, secret);
+            // `unauthorized_client` is about the token: the secret was right.
+            if matches!(attempt, Attempt::WrongClient | Attempt::Done(Ok(_))) {
+                CONFIRMED_SECRETS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.to_string(), secret.to_string());
+            }
+            attempt
+        },
+    )
+}
+
+/// Find the client (and its secret) that a refresh token belongs to.
+pub(super) fn refresh_via(
+    client_ids: &[String],
+    secrets: impl Fn(&str) -> Vec<String>,
+    mut attempt: impl FnMut(&str, &str) -> Attempt,
+) -> PResult<Refreshed> {
+    let mut tried = false;
+    let mut without_secret = false;
+    'clients: for id in client_ids {
+        for secret in secrets(id) {
+            tried = true;
+            match attempt(id, &secret) {
+                Attempt::WrongSecret => continue,
+                Attempt::WrongClient => continue 'clients,
+                Attempt::Done(result) => return result,
+            }
+        }
+        without_secret = true;
+    }
+    if !tried {
         return Err(ProviderError::Other(
             "cannot refresh Antigravity login: agy is not installed (its OAuth client secret is read from the agy binary)".into(),
         ));
     }
-    let mut wrong_client = false;
-    'clients: for &client_id in REFRESH_CLIENTS {
-        for secret in &candidates {
-            match refresh_with(client_id, refresh_token, secret) {
-                Attempt::WrongSecret => continue,
-                Attempt::WrongClient => {
-                    wrong_client = true;
-                    continue 'clients;
-                }
-                Attempt::Done(result) => {
-                    // Remembered for the consumer client only: the login
-                    // flow uses it too.
-                    if result.is_ok() && client_id == CLIENT_ID {
-                        *WORKING_SECRET.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(secret.clone());
-                    }
-                    return result;
-                }
-            }
-        }
+    if without_secret {
+        // The token may belong to a client that couldn't be asked, so this
+        // says nothing about the login: don't flag it for re-login.
+        return Err(ProviderError::Other(
+            "cannot refresh Antigravity login: no client secret in the installed agy matched"
+                .into(),
+        ));
     }
-    if wrong_client {
-        // No client of agy's accepts this token: it can't be refreshed.
-        return Err(ProviderError::Auth);
-    }
-    Err(ProviderError::Other(
-        "cannot refresh Antigravity login: no client secret in the installed agy matched".into(),
-    ))
+    // Every client was asked and none accepts this token.
+    Err(ProviderError::Auth)
 }
 
 // ---------------------------------------------------------------------------
@@ -522,12 +656,42 @@ pub(super) fn parse_credits(load: &Value) -> Option<Credits> {
     credits.is_meaningful().then_some(credits)
 }
 
+/// Why `loadCodeAssist` gave the account no tier (its reason codes).
+fn ineligible_reasons(load: &Value) -> Vec<&str> {
+    load["ineligibleTiers"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|t| t["reasonCode"].as_str()).collect())
+        .unwrap_or_default()
+}
+
+/// Whether Google turned down the *client* (`UNSUPPORTED_CLIENT`,
+/// `GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT`): usagio's request is out of date. That
+/// says nothing about the account's plan.
+fn client_refused(load: &Value) -> bool {
+    ineligible_reasons(load)
+        .iter()
+        .any(|r| r.contains("CLIENT"))
+}
+
+/// What to report when `loadCodeAssist` names no project.
+pub(super) fn no_project_error(load: &Value) -> ProviderError {
+    let reasons = ineligible_reasons(load).join(",");
+    ProviderError::Other(if client_refused(load) {
+        format!("Google refused usagio's Antigravity request ({reasons}); usagio needs an update")
+    } else if reasons.is_empty() {
+        "Antigravity has no Code Assist project for this account; run `agy` once".into()
+    } else {
+        format!("Antigravity is not available for this account ({reasons})")
+    })
+}
+
 pub(super) fn parse_plan(load: &Value) -> Option<PlanStatus> {
     let Some(id) = tier_id(load) else {
-        // An ineligible account: no tier, a reason code instead.
+        // An ineligible account: no tier, a reason code instead. A refused
+        // client leaves the plan unknown, never lapsed.
         return load["ineligibleTiers"]
             .as_array()
-            .filter(|a| !a.is_empty())
+            .filter(|a| !a.is_empty() && !client_refused(load))
             .map(|_| PlanStatus {
                 label: None,
                 active: false,
@@ -773,11 +937,7 @@ pub(super) const WATCHED_FIELDS: &[&str] = &["buckets", "modelAvailabilities", "
 pub(super) fn fetch_usage(access_token: &str) -> PResult<UsageSnapshot> {
     let load = load_code_assist(access_token)?;
     let plan = parse_plan(&load);
-    let project = project_of(&load).ok_or_else(|| {
-        ProviderError::Other(
-            "Antigravity has no Code Assist project for this account; run `agy` once".into(),
-        )
-    })?;
+    let project = project_of(&load).ok_or_else(|| no_project_error(&load))?;
     let body = retrieve_quota_summary(access_token, &project)?;
     crate::providers::log_watched_fields("antigravity", &body, WATCHED_FIELDS);
     let (windows, mut reported) = parse_quota_summary(&body, is_free_tier(&load));
