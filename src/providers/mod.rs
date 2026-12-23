@@ -65,6 +65,42 @@ pub(crate) fn init() {
     let _ = REGISTRY.set(build());
 }
 
+/// Whether a token endpoint's error body turns down the *client* (its ID, or
+/// the request itself) rather than the login. Vendors answer both with 400/401,
+/// but only a rejected login needs a new sign-in: a refused client means
+/// usagio's own request is out of date, and flagging on it would ask for a new
+/// sign-in on every account usagio refreshes. Seen live 2026-12-23 with an
+/// unknown client ID:
+/// Claude `{"error":{"type":"invalid_request_error","message":"Client with id
+/// … not found"}}`, Codex `{"error":{"code":"invalid_client",…}}`.
+///
+/// Anything unrecognised is not a refused client, so a dead login is still
+/// flagged.
+pub(crate) fn oauth_client_refused(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let error = &v["error"];
+    let codes: Vec<&str> = [error, &error["code"], &error["type"]]
+        .into_iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    // RFC 6749 §5.2: the grant itself was rejected, whatever the text says.
+    if codes.contains(&"invalid_grant") {
+        return false;
+    }
+    let refused = [
+        "invalid_client",
+        "unauthorized_client",
+        "unsupported_grant_type",
+    ];
+    codes.iter().any(|c| refused.contains(c))
+        || error["message"]
+            .as_str()
+            .or_else(|| v["error_description"].as_str())
+            .is_some_and(|m| m.to_ascii_lowercase().starts_with("client "))
+}
+
 /// All registered providers in registration order.
 ///
 /// If `init` has not been called yet (e.g. from a unit test that only exercises

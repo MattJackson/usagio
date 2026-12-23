@@ -581,3 +581,29 @@ fn refresh_error_display_texts() {
         "transient: boom"
     );
 }
+
+/// Codex answers 401 both to a dead login (`token_expired`) and to a client ID
+/// it doesn't know (`invalid_client`). Bodies are the live ones (2026-12-23).
+#[test]
+fn a_refused_client_is_not_a_dead_login() {
+    let refresh_against = |body: &str| {
+        let (url, handle) = spawn_mock_token_server(401, body.into(), || {});
+        let mut got = None;
+        crate::env_lock::scoped_env_var("CODEX_REFRESH_TOKEN_URL_OVERRIDE", Some(&url), || {
+            got = Some(refresh_token_grant("rt").unwrap_err());
+        });
+        let _ = handle.join();
+        got.unwrap()
+    };
+    let refused = refresh_against(
+        r#"{"error":{"message":"Invalid client specified.","type":"invalid_request_error","param":null,"code":"invalid_client"}}"#,
+    );
+    assert!(
+        matches!(refused, RefreshError::Transient(_)),
+        "got {refused:?}"
+    );
+    let dead = refresh_against(
+        r#"{"error":{"message":"Could not validate your token. Please try signing in again.","type":"invalid_request_error","param":null,"code":"token_expired"}}"#,
+    );
+    assert!(matches!(dead, RefreshError::InvalidGrant), "got {dead:?}");
+}

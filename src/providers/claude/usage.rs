@@ -312,12 +312,12 @@ pub(crate) fn fetch(access_token: &str) -> std::result::Result<Usage, FetchError
     let resp = super::http_agent()
         .get(&usage_url())
         // Ask for the `cedar_ember` reset-grant block; the CLI user-agent is
-        // what makes the account eligible to see it (see `config::CLI_USER_AGENT`).
+        // what makes the account eligible to see it (see `config::cli_user_agent`).
         .query("cedar_ember", "1")
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("anthropic-beta", config::OAUTH_BETA)
         .set("anthropic-version", "2023-06-01")
-        .set("User-Agent", config::CLI_USER_AGENT)
+        .set("User-Agent", &config::cli_user_agent())
         .set("Content-Type", "application/json")
         .call();
     match resp {
@@ -381,7 +381,7 @@ pub(crate) fn probe(access_token: &str) -> std::result::Result<Probe, FetchError
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("anthropic-beta", config::OAUTH_BETA)
         .set("anthropic-version", "2023-06-01")
-        .set("User-Agent", config::CLI_USER_AGENT)
+        .set("User-Agent", &config::cli_user_agent())
         .set("Content-Type", "application/json")
         .send_json(body);
     let r = match resp {
@@ -487,7 +487,7 @@ pub(crate) fn claim_reset(
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("anthropic-beta", config::OAUTH_BETA)
         .set("anthropic-version", "2023-06-01")
-        .set("User-Agent", config::CLI_USER_AGENT)
+        .set("User-Agent", &config::cli_user_agent())
         .set("Content-Type", "application/json")
         .send_json(body);
     match resp {
@@ -571,7 +571,7 @@ pub(crate) fn fetch_prepaid_balance(access_token: &str, org_uuid: &str) -> Optio
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("anthropic-beta", config::OAUTH_BETA)
         .set("anthropic-version", "2023-06-01")
-        .set("User-Agent", config::CLI_USER_AGENT)
+        .set("User-Agent", &config::cli_user_agent())
         .call()
         .ok()?
         .into_json()

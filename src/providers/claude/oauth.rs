@@ -125,8 +125,17 @@ fn post_token(body: &serde_json::Value) -> Result<TokenResponse, RefreshError> {
         Ok(r) => r
             .into_json::<TokenResponse>()
             .map_err(|e| RefreshError::Transient(format!("parsing token response: {e}"))),
-        Err(ureq::Error::Status(400, _)) => Err(RefreshError::InvalidGrant),
-        Err(ureq::Error::Status(401, _)) => Err(RefreshError::InvalidGrant),
+        Err(ureq::Error::Status(code @ (400 | 401), r)) => {
+            // Read for its error code only; never logged (see below).
+            let body = r.into_string().unwrap_or_default();
+            Err(if crate::providers::oauth_client_refused(&body) {
+                RefreshError::Transient(format!(
+                    "token endpoint refused usagio's client (HTTP {code}); usagio needs an update"
+                ))
+            } else {
+                RefreshError::InvalidGrant
+            })
+        }
         Err(ureq::Error::Status(429, _)) => Err(RefreshError::RateLimited),
         Err(ureq::Error::Status(code, _)) => {
             // Don't include the raw response body — it can echo submitted request
