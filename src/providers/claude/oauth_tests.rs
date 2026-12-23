@@ -87,3 +87,33 @@ fn token_response_allows_missing_refresh_token() {
             .unwrap();
     assert_eq!(r2.refresh_token.as_deref(), Some("r2"));
 }
+
+/// Claude answers 400 both to a dead login and to a client ID it doesn't know.
+/// Only the first may flag the account for a new sign-in.
+#[test]
+fn a_refused_client_is_not_a_dead_login() {
+    let refresh_against = |status: u16, body: &str| {
+        let (url, _hits) = crate::test_support::spawn_mock_usage_server(status, body.into());
+        crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeToken, Some(&url));
+        let err = refresh_grant("rt").err().expect("must fail");
+        crate::endpoints::set_test_override(crate::endpoints::Endpoint::ClaudeToken, None);
+        err
+    };
+    // The live answer to an unknown client ID (2026-12-23).
+    let refused = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Client with id dead not found"}}"#;
+    let err = refresh_against(400, refused);
+    assert!(matches!(err, RefreshError::Transient(_)), "got {err:?}");
+    assert!(err.to_string().contains("needs an update"), "{err}");
+
+    for (status, body) in [
+        (400, r#"{"error":"invalid_grant"}"#),
+        (400, "{}"),
+        (401, "not json"),
+    ] {
+        let err = refresh_against(status, body);
+        assert!(
+            matches!(err, RefreshError::InvalidGrant),
+            "HTTP {status} {body}: {err:?}"
+        );
+    }
+}
