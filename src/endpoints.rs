@@ -19,6 +19,9 @@ pub(crate) enum Endpoint {
     ClaudeMessages,
     /// Codex's ChatGPT-backend usage endpoint.
     CodexUsage,
+    /// Google Code Assist, up to the `:<rpc>` part.
+    #[cfg(feature = "antigravity")]
+    AntigravityApi,
 }
 
 impl Endpoint {
@@ -29,6 +32,8 @@ impl Endpoint {
             Endpoint::ClaudeProfile => crate::providers::claude::config::PROFILE_URL,
             Endpoint::ClaudeMessages => crate::providers::claude::config::MESSAGES_URL,
             Endpoint::CodexUsage => crate::providers::codex::USAGE_URL,
+            #[cfg(feature = "antigravity")]
+            Endpoint::AntigravityApi => crate::providers::antigravity::API_BASE,
         }
     }
 }

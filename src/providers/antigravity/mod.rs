@@ -42,6 +42,8 @@ mod context;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use api::API_BASE;
+
 use std::path::PathBuf;
 use std::time::Duration;
 

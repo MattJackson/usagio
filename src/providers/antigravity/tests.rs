@@ -996,3 +996,89 @@ fn refresh_finds_the_client_a_token_belongs_to() {
     let no_agy = refresh_via(&ids, |_| Vec::new(), |_, _| Attempt::WrongSecret);
     assert!(no_agy.unwrap_err().to_string().contains("not installed"));
 }
+
+/// A poll and a swap-target check both store what Google answers now: used is
+/// `1 - remainingFraction`, also when that is lower than the last reading and
+/// the reset time hasn't moved. Google can lower an account's usage mid-week.
+#[test]
+fn usage_is_one_minus_the_remaining_fraction_even_when_it_fell() {
+    use crate::endpoints::{set_test_override, Endpoint};
+    use crate::store::{CachedUsage, ProviderAccount, State};
+    use crate::test_support::{spawn_mock_usage_server, uniq, with_claude_home, POLL_ACTIVE_LOCK};
+
+    const REMAINING: f64 = 0.6740741729736328;
+    let weekly_reset = (chrono::Utc::now() + chrono::Duration::days(4)).to_rfc3339();
+    let session_reset = (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
+    // One body answers both RPCs: each reads only its own fields.
+    let body = json!({
+        "cloudaicompanionProject": "p",
+        "paidTier": { "id": "g1-ultra-tier" },
+        "groups": [{
+            "displayName": "Gemini Models",
+            "buckets": [
+                { "bucketId": "gemini-weekly", "window": "weekly",
+                  "remainingFraction": REMAINING, "resetTime": weekly_reset },
+                { "bucketId": "gemini-5h", "window": "5h",
+                  "remainingFraction": 0.75, "resetTime": session_reset },
+            ],
+        }],
+    })
+    .to_string();
+
+    let _poll = POLL_ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for path in ["poll", "swap check"] {
+        with_claude_home("scratch-json@e.com", |_| {
+            let key = uniq("agy-fell");
+            let mut st = State::default();
+            st.upsert_provider_account(
+                "antigravity",
+                ProviderAccount {
+                    key: key.clone(),
+                    secret_blob: agy_blob(&key, "ya29.fake", "1//fake-rt", &far_future()),
+                    access_token: "ya29.fake".into(),
+                    refresh_token: "1//fake-rt".into(),
+                    expires_at: chrono::Utc::now().timestamp() + 86_400,
+                    identity_email: Some(key.clone()),
+                    cached_usage: Some(CachedUsage {
+                        session_pct: Some(40.0),
+                        weekly_pct: Some(43.34027),
+                        session_reset: Some(session_reset.clone()),
+                        weekly_reset: Some(weekly_reset.clone()),
+                        fetched_at: chrono::Utc::now().timestamp() - 3_600,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+            st.save().unwrap();
+
+            let (url, _hits) = spawn_mock_usage_server(200, body.clone());
+            set_test_override(Endpoint::AntigravityApi, Some(&format!("{url}/v1internal")));
+            if path == "poll" {
+                crate::poll::providers::refresh_provider_usage_caches(true, 95.0);
+            } else {
+                assert!(
+                    crate::watch::cycle::verify_swap_target_detailed("antigravity", &key).is_ok()
+                );
+            }
+            set_test_override(Endpoint::AntigravityApi, None);
+
+            let st = State::load().unwrap();
+            let got = st
+                .find_provider_account("antigravity", &key)
+                .and_then(|a| a.cached_usage.clone())
+                .unwrap();
+            let near = |got: Option<f64>, want: f64| got.is_some_and(|g| (g - want).abs() < 1e-6);
+            assert!(
+                near(got.weekly_pct, (1.0 - REMAINING) * 100.0),
+                "{path}: weekly {:?}",
+                got.weekly_pct
+            );
+            assert!(
+                near(got.session_pct, 25.0),
+                "{path}: session {:?}",
+                got.session_pct
+            );
+        });
+    }
+}
