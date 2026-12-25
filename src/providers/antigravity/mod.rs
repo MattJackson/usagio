@@ -42,6 +42,8 @@ mod context;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use api::API_BASE;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -313,14 +315,6 @@ impl Provider for AntigravityProvider {
     /// only a window within a hundredth of a point of the limit is used up.
     fn usage_model(&self) -> crate::autoswap::availability::UsageModel {
         crate::autoswap::availability::UsageModel::EXACT
-    }
-
-    /// Google answers `retrieveUserQuotaSummary` from replicas that lag:
-    /// seconds apart the same account reads used up (weekly 0 left, 5h
-    /// disabled) and then 99.45% from an older copy. Within one reset a
-    /// bucket only fills, so the lower reading is the stale one.
-    fn usage_only_rises(&self) -> bool {
-        true
     }
 
     /// A running agy CLI keeps its login in memory: it never re-reads the
