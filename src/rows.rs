@@ -163,45 +163,6 @@ pub(crate) fn cached_from_usage_snapshot(snap: &UsageSnapshot) -> CachedUsage {
     cu
 }
 
-/// A fresh reading `cu` for `slug`, with any window that fell below `prev`
-/// for the same reset time put back to `prev`'s value, when the provider's
-/// usage can only rise until a reset (`Provider::usage_only_rises`). A lower
-/// value for the same reset is a lagging replica's answer, not usage coming
-/// back; a real reset changes the reset time, so it always comes through.
-pub(crate) fn keep_higher_same_window(
-    slug: &str,
-    prev: Option<&CachedUsage>,
-    mut cu: CachedUsage,
-) -> CachedUsage {
-    let Some(prev) = prev else {
-        return cu;
-    };
-    if !crate::providers::get(slug).is_some_and(|p| p.usage_only_rises()) {
-        return cu;
-    }
-    let same_reset = |a: &Option<String>, b: &Option<String>| {
-        let parse = |s: &Option<String>| {
-            s.as_deref()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        };
-        matches!((parse(a), parse(b)), (Some(x), Some(y)) if x == y)
-    };
-    let hold = |new: &mut Option<f64>, old: Option<f64>| {
-        if let (Some(n), Some(o)) = (*new, old) {
-            if o > n {
-                *new = Some(o);
-            }
-        }
-    };
-    if same_reset(&cu.weekly_reset, &prev.weekly_reset) {
-        hold(&mut cu.weekly_pct, prev.weekly_pct);
-    }
-    if same_reset(&cu.session_reset, &prev.session_reset) {
-        hold(&mut cu.session_pct, prev.session_pct);
-    }
-    cu
-}
-
 // ---------------------------------------------------------------------------
 // watch — auto-swap daemon
 // ---------------------------------------------------------------------------

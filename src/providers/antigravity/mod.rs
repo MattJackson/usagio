@@ -317,14 +317,6 @@ impl Provider for AntigravityProvider {
         crate::autoswap::availability::UsageModel::EXACT
     }
 
-    /// Google answers `retrieveUserQuotaSummary` from replicas that lag:
-    /// seconds apart the same account reads used up (weekly 0 left, 5h
-    /// disabled) and then 99.45% from an older copy. Within one reset a
-    /// bucket only fills, so the lower reading is the stale one.
-    fn usage_only_rises(&self) -> bool {
-        true
-    }
-
     /// A running agy CLI keeps its login in memory: it never re-reads the
     /// keychain mid-session (only agy's IDE language server does), so it stays
     /// on the old account until restarted.
