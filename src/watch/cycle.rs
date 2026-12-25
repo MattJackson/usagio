@@ -112,11 +112,7 @@ pub(crate) fn verify_swap_target_detailed(slug: &str, key: &str) -> std::result:
         match require(provider_by_slug(slug).map_err(|_| false)?.usage_source())
             .and_then(|usage| usage.fetch_account_usage(&acct.access_token, acct))
         {
-            Ok(snap) => Ok(crate::rows::keep_higher_same_window(
-                slug,
-                previous.as_ref(),
-                cached_from_usage_snapshot(&snap),
-            )),
+            Ok(snap) => Ok(cached_from_usage_snapshot(&snap)),
             Err(e) => {
                 if matches!(e, ProviderError::RateLimited { .. }) {
                     rate_limited = true;

@@ -48,7 +48,7 @@ use crate::providers::trait_def::{
 };
 
 /// The Code Assist host agy talks to (its logs show every call going here).
-const API_BASE: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
+pub(crate) const API_BASE: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
 
 /// agy version we present as. Keep it a real agy release. The backend does not
 /// gate on it (1.5.27 and 1.6.3 get the same answers).
@@ -188,7 +188,8 @@ fn post_rpc(rpc: &str, access_token: &str, body: &Value) -> PResult<Value> {
 }
 
 fn post_rpc_once(rpc: &str, access_token: &str, body: &Value) -> PResult<Value> {
-    let url = format!("{API_BASE}:{rpc}");
+    let base = crate::endpoints::url(crate::endpoints::Endpoint::AntigravityApi);
+    let url = format!("{base}:{rpc}");
     match http_agent()
         .post(&url)
         .timeout(RPC_ATTEMPT_TIMEOUT)

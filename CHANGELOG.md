@@ -5,6 +5,12 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.4] - 2026-12-25
+
+### Fixed
+
+- An Antigravity account could show too much usage for days: 43% of the week used while Google and `agy` said 33%. Since 1.2.8 usagio ignored any reading lower than the last one until the reset time changed, but Google can lower an account's usage without moving its reset. usagio now always shows what Google reports now: used is 100% minus the remaining share.
+
 ## [1.3.3] - 2026-12-23
 
 ### Fixed
