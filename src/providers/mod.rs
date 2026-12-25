@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 #[cfg(feature = "amazon-q")]
 mod amazon_q;
 #[cfg(feature = "antigravity")]
-mod antigravity;
+pub(crate) mod antigravity;
 #[cfg(feature = "claude")]
 pub(crate) mod claude;
 #[cfg(feature = "cline")]
